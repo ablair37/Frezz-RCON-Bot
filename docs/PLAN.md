@@ -8,7 +8,7 @@ The goal is full feature parity with the Schweppes bot (see `docs/audit/README.m
 | Runtime | Node 22 LTS + TypeScript (strict) | Same language as the old bot, so features port directly |
 | Discord | discord.js v14 | Maintained, native slash commands, autocomplete, modals and buttons. Replaces eris 0.15 + slash-create 5 |
 | RCON | Our own small client, with tests | Proper id/type correlation, real timeouts, multi-packet handling, backoff, no replaying of queued commands |
-| Database | MongoDB (mongoose 8) | Keeps the existing Atlas punishment history importable as-is. All JSON state files (whitelist, teleports, activity, stats) move into collections, with indexes |
+| Database | MongoDB (mongoose 9) | Keeps the existing Atlas punishment history importable as-is. All JSON state files (whitelist, teleports, activity, stats) move into collections, with indexes |
 | Config | `.env` for secrets + a validated `config.json` (zod) for everything else | Secrets never in git |
 | Tests | vitest + fixtures of real Mordhau broadcast lines | Parsers are where the old bot breaks |
 | Ops | pm2 or Docker; structured logs; crash guards | |
@@ -19,6 +19,7 @@ These are recommendations. Chezz and Adam pick.
 - **2026-12-14 Database:** MongoDB Atlas **free tier (M0)** on Adam's own Atlas account (org "Adam's Org", Project 0). This is for now.
   - The existing `FredsLoggerCluster` is paused; resume it or create a new cluster when Frezz first connects.
   - The old bot's `fredrcon` cluster belongs to someone else's account. Importing its history needs that owner's help, and its password must be changed because it is in leaked git history.
+- **2026-12-14 mongoose 9, not 8** (Adam): every mongoose 8 release bundles a MongoDB driver with critical advisories (GHSA-qmhq-mh7j-xr7c, GHSA-77w5-j825-v4qm); mongoose 9.13.5 is patched. Logger is pino (+ pino-roll for rotation). Prettier formats code; its check runs in `npm run lint`.
 
 ## Layout
 ```

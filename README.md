@@ -1,1 +1,34 @@
 # Frezz-RCON-Bot
+
+Discord + RCON bot for the Fred's Fights Mordhau servers. It replaces the old "Schweppes" bot.
+
+- What we're building and how: [`docs/PLAN.md`](docs/PLAN.md)
+- What the old bot did, and its bugs: [`docs/audit/`](docs/audit/)
+- Rules for everyone working on the repo (humans and AI agents): [`AGENTS.md`](AGENTS.md)
+
+## Setup
+
+1. Install Node.js 22 (see `.nvmrc`).
+2. Install dependencies:
+   ```sh
+   npm ci
+   ```
+3. Copy `.env.example` to `.env` and fill in the real values. `.env` is git-ignored: never commit it.
+4. Run the bot in watch mode while developing:
+   ```sh
+   npm run dev
+   ```
+
+## Scripts
+
+| Command             | What it does                                         |
+| ------------------- | ---------------------------------------------------- |
+| `npm run dev`       | Run from source, restarting on changes               |
+| `npm run build`     | Compile TypeScript to `dist/`                        |
+| `npm start`         | Run the compiled bot from `dist/`                    |
+| `npm run lint`      | ESLint, plus a Prettier formatting check             |
+| `npm run format`    | Fix formatting with Prettier                         |
+| `npm run typecheck` | Type-check without building                          |
+| `npm test`          | Run the tests once (`npm run test:watch` to keep on) |
+
+`lint`, `typecheck` and `test` must pass before opening a PR; CI runs them on every PR.

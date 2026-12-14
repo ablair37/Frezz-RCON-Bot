@@ -11,7 +11,8 @@
     "build": "tsc -p tsconfig.build.json",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
-    "lint": "eslint . --max-warnings 0",
+    "lint": "eslint . --max-warnings 0 && prettier --check .",
+    "format": "prettier --write .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"
@@ -20,9 +21,18 @@
     "@eslint/js": "10.0.1",
     "@types/node": "22.20.8",
     "eslint": "10.17.0",
+    "prettier": "3.10.3",
     "tsx": "4.23.16",
     "typescript": "6.0.3",
     "typescript-eslint": "8.76.0",
     "vitest": "5.1.2"
+  },
+  "dependencies": {
+    "discord.js": "14.28.1",
+    "dotenv": "18.0.10",
+    "mongoose": "9.13.5",
+    "pino": "10.4.0",
+    "pino-roll": "4.0.0",
+    "zod": "4.6.7"
   }
 }
