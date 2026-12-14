@@ -14,6 +14,8 @@ Discord + RCON bot for the Fred's Fights Mordhau servers. It replaces the old "S
    npm ci
    ```
 3. Copy `.env.example` to `.env` and fill in the real values. `.env` is git-ignored: never commit it.
+   Copy `config.example.json` to `config.json` and edit it for your servers (also git-ignored).
+   Each server needs an `RCON_PASSWORD_<SERVER ID>` line in `.env`; the bot lists anything missing at startup.
 4. Run the bot in watch mode while developing:
    ```sh
    npm run dev
