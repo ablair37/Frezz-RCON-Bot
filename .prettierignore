@@ -1,0 +1,8 @@
+dist/
+coverage/
+node_modules/
+package-lock.json
+# Prose and planning data are human-written; Prettier only checks code and config.
+docs/
+*.md
+scripts/tasks.json
