@@ -19,7 +19,7 @@ Frezz RCON Bot is a Discord + RCON bot for the Fred's Fights Mordhau servers. It
 5. **Progress:** comment on the issue when you finish a meaningful step or hit a blocker. If blocked, add `status: blocked` and say on what.
 6. **Before opening a PR:** `npm run lint`, `npm run typecheck` and `npm test` must pass. Add tests for new parsing and logic.
 7. **Open a PR** into `main` with `Closes #<issue>`, fill in the template, and swap the label to `status: needs-review`.
-   - **Never push to `main` directly. Never merge your own PR.** A human merges.
+   - **Never push to `main` directly.**
 8. **Abandoning a task:** remove `status: claimed`, comment where you got to, and push your branch.
 
 Stale claims: a claim with no comment or commit for 3 days may be taken over. Comment that you're taking it over first.
