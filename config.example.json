@@ -1,0 +1,99 @@
+{
+  "discord": {
+    "guildId": "100000000000000001",
+    "roles": [
+      {
+        "name": "Owner",
+        "ids": ["100000000000000002"],
+        "commands": ["*"],
+        "receiveMentions": true
+      },
+      {
+        "name": "Moderator",
+        "ids": ["100000000000000003"],
+        "commands": ["ban", "kick", "mute", "unban", "unmute", "warn", "history", "players"],
+        "receiveMentions": true
+      },
+      {
+        "name": "EU moderator",
+        "ids": ["100000000000000004"],
+        "commands": ["kick", "mute", "unmute"],
+        "servers": ["eu_1"]
+      }
+    ]
+  },
+  "timezone": "UTC",
+  "ingamePrefix": "!",
+  "syncServerPunishments": true,
+  "adminListSaving": { "rollbackAdmins": false },
+  "killstreaks": {
+    "messages": {
+      "5": "{player} is on a 5 kill streak!",
+      "10": "{player} is unstoppable: 10 kills!"
+    }
+  },
+  "automod": {
+    "adminsBypass": true,
+    "infiniteDurationScaling": false,
+    "infractionDecayDays": 30,
+    "thresholds": [
+      { "at": 1, "action": "message", "message": "Watch your language." },
+      { "at": 3, "action": "mute", "durationMinutes": 10 },
+      { "at": 5, "action": "kick" },
+      { "at": 8, "action": "ban", "durationMinutes": 1440 }
+    ]
+  },
+  "warns": {
+    "infiniteDurationScaling": false,
+    "resetAfterDays": 30,
+    "thresholds": [
+      { "at": 2, "action": "kick" },
+      { "at": 3, "action": "ban", "durationMinutes": 1440 },
+      { "at": 5, "action": "globalban", "durationMinutes": 0 }
+    ]
+  },
+  "servers": [
+    {
+      "id": "eu_1",
+      "name": "Fred's Fights EU #1",
+      "rcon": { "host": "203.0.113.10", "port": 27020 },
+      "ignoreGlobalPunishments": false,
+      "adminListSaving": true,
+      "saveAdminActivity": true,
+      "teleportSystem": true,
+      "automod": true,
+      "killstreaks": { "enabled": true, "countBotKills": false },
+      "status": { "channel": "100000000000000010", "updateIntervalSeconds": 60 },
+      "mapVote": {
+        "enabled": true,
+        "voteDurationSeconds": 60,
+        "cooldownSeconds": 600,
+        "initialDelaySeconds": 120,
+        "threshold": 0.5,
+        "maps": ["Contraband", "Camp", "Grad"]
+      },
+      "serverDown": {
+        "afterMinutes": 5,
+        "channel": "100000000000000011",
+        "pingRoles": ["100000000000000002"]
+      },
+      "logChannels": {
+        "chat": "100000000000000012",
+        "punishments": "100000000000000013",
+        "activity": "100000000000000014",
+        "wanted": "100000000000000015",
+        "permanent": "100000000000000016",
+        "automod": "100000000000000017",
+        "killstreak": "100000000000000018",
+        "adminCalls": "100000000000000019",
+        "warns": "100000000000000020"
+      },
+      "ingameCommands": ["timeleft", "requestadmin", "killstreak", "votemap", "tp"]
+    },
+    {
+      "id": "na_1",
+      "name": "Fred's Fights NA #1",
+      "rcon": { "host": "203.0.113.20", "port": 27020 }
+    }
+  ]
+}
