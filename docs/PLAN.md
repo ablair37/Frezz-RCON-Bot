@@ -15,6 +15,11 @@ The goal is full feature parity with the Schweppes bot (see `docs/audit/README.m
 
 These are recommendations. Chezz and Adam pick.
 
+## Decisions
+- **2026-12-14 Database:** MongoDB Atlas **free tier (M0)** on Adam's own Atlas account (org "Adam's Org", Project 0). This is for now.
+  - The existing `FredsLoggerCluster` is paused; resume it or create a new cluster when Frezz first connects.
+  - The old bot's `fredrcon` cluster belongs to someone else's account. Importing its history needs that owner's help, and its password must be changed because it is in leaked git history.
+
 ## Layout
 ```
 src/
