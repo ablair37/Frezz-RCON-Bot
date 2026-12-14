@@ -35,12 +35,19 @@ switch (mode) {
     });
     break;
   case 'rejection':
-    void Promise.reject(new Error('asynchronous fixture failure'));
-    break;
   case 'string-rejection':
-    // Verify the crash guard also handles JavaScript's non-Error rejection reasons.
-    // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-    void Promise.reject('non-Error fixture failure');
+    if (mode === 'rejection') {
+      void Promise.reject(new Error('asynchronous fixture failure'));
+    } else {
+      // Verify the guard also handles JavaScript's non-Error rejection reasons.
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+      void Promise.reject('non-Error fixture failure');
+    }
+    // The process must survive the rejection; prove it, then stop normally.
+    setTimeout(() => {
+      logging.logger.info('Still running after rejection');
+      process.emit('SIGTERM');
+    }, 100);
     break;
   case 'hang':
     void handlers.shutdown('test');

@@ -1,7 +1,9 @@
 import type { EventEmitter } from 'node:events';
+import { writeSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Logger } from 'pino';
+import { ConfigError, loadConfig, type AppConfig } from './config/index.js';
 import { createLogger, emergencyLog } from './logger.js';
 
 export interface ShutdownHandler {
@@ -119,7 +121,13 @@ export function installProcessHandlers(options: ProcessHandlerOptions): ProcessH
     logger.warn({ err: warning }, 'Process warning');
   }
   function onUnhandledRejection(reason: unknown): void {
-    fatal('unhandledRejection', reason);
+    // One failed Discord or RCON promise must not take every server offline. The rejected
+    // promise has already settled, so no stack is left half-unwound: log it and keep running.
+    try {
+      logger.error({ event: 'unhandledRejection', err: reason }, 'Unhandled promise rejection');
+    } catch (loggingError) {
+      emergency('Could not log unhandled rejection', loggingError);
+    }
   }
   function onUncaughtException(error: Error): void {
     fatal('uncaughtException', error);
@@ -134,7 +142,43 @@ export function installProcessHandlers(options: ProcessHandlerOptions): ProcessH
   return { shutdown, dispose };
 }
 
-export async function main(): Promise<void> {
+/** Writes config problems to stderr. ConfigError lists paths and reasons, never values. */
+export function reportConfigFailure(
+  error: unknown,
+  write: (text: string) => void = (text) => {
+    writeSync(2, text);
+  },
+): void {
+  const lines =
+    error instanceof ConfigError
+      ? ['Frezz cannot start: invalid configuration.', ...error.problems.map((p) => `  - ${p}`)]
+      : [
+          // Not a ConfigError: print only the type, since an unknown error's text may hold a secret.
+          `Frezz cannot start: loading configuration failed (${error instanceof Error ? error.name : typeof error}).`,
+        ];
+  try {
+    write(`${lines.join('\n')}\n`);
+  } catch {
+    // Nothing else to report to if stderr is closed.
+  }
+}
+
+export interface MainOptions {
+  /** Directory holding .env and config.json. Default: the current directory. */
+  cwd?: string;
+}
+
+export async function main(options: MainOptions = {}): Promise<void> {
+  // Load and validate config before anything else, so a bad config never starts half a bot.
+  let config: AppConfig;
+  try {
+    config = loadConfig({ cwd: options.cwd });
+  } catch (error) {
+    reportConfigFailure(error);
+    process.exitCode = 1;
+    return;
+  }
+
   const logging = createLogger({
     onError: () => {
       void handlers.shutdown('loggerFailure', 1);
@@ -143,7 +187,10 @@ export async function main(): Promise<void> {
   const handlers = installProcessHandlers({ logger: logging.logger, closeLogger: logging.close });
   try {
     await logging.ready;
-    logging.logger.info('Frezz started (no services are wired up yet)');
+    logging.logger.info(
+      { servers: config.servers.map((server) => server.id) },
+      'Frezz started (no services are wired up yet)',
+    );
   } catch (error) {
     emergencyLog('Startup failed', error);
     await handlers.shutdown('startupFailure', 1);

@@ -1,29 +1,77 @@
 import { once } from 'node:events';
 import { writeSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { pino, type LevelWithSilent, type Logger } from 'pino';
+import {
+  pino,
+  type Bindings,
+  type ChildLoggerOptions,
+  type LevelWithSilent,
+  type Logger,
+} from 'pino';
+
+export const REDACTED = '[Redacted]';
+
+/**
+ * Keys whose values are secrets at any depth, e.g. `env.DISCORD_TOKEN`, `env.MONGODB_URI`,
+ * `servers[0].rcon.password`, `headers.authorization`. Matched against the key's end.
+ */
+const SECRET_KEY = /(password|passwd|token|secret|api_?key|authorization|cookie|uri|custom_?id)$/i;
+const MAX_DEPTH = 10;
+
+function isPlainObject(value: object): value is Record<string, unknown> {
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Returns a copy of `value` with every secret-named key replaced by `[Redacted]`, however deeply
+ * it is nested in plain objects and arrays. Errors and other class instances are left for pino's
+ * serializers. Callers must still keep secrets out of message strings.
+ */
+export function redactSecrets(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (!Array.isArray(value) && !isPlainObject(value)) return value;
+  if (seen.has(value)) return '[Circular]';
+  if (depth >= MAX_DEPTH) return '[Truncated]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.map((item) => redactSecrets(item, depth + 1, seen));
+    const copy: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value)) {
+      copy[key] = SECRET_KEY.test(key) ? REDACTED : redactSecrets(child, depth + 1, seen);
+    }
+    return copy;
+  } finally {
+    seen.delete(value);
+  }
+}
 
 const loggerOptions = {
   name: 'frezz',
   timestamp: pino.stdTimeFunctions.isoTime,
-  // Redact structured fields. Callers must still keep secrets out of message strings.
-  redact: [
-    'token',
-    'password',
-    'apiKey',
-    'secret',
-    'authorization',
-    '*.token',
-    '*.password',
-    '*.apiKey',
-    '*.secret',
-    '*.authorization',
-    'req.headers.authorization',
-    'DISCORD_TOKEN',
-    'MONGODB_URI',
-    'STEAM_API_KEY',
-  ],
+  // Path-based `redact` only covers keys we list. The config is nested (env.*, servers[].rcon.*),
+  // so walk every logged object instead. Child bindings are handled in redactChildBindings().
+  formatters: {
+    log: (object: Record<string, unknown>) => redactSecrets(object) as Record<string, unknown>,
+  },
 };
+
+/**
+ * pino skips `formatters.bindings` for child loggers, so redact in child() itself. Children are
+ * created with Object.create(parent), so grandchildren inherit this override too.
+ */
+type ChildFn = (this: Logger, bindings: Bindings, options?: ChildLoggerOptions) => Logger;
+
+function redactChildBindings(logger: Logger): Logger {
+  // Called with each child as `this` below, so it is never unbound.
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  const baseChild = logger.child as unknown as ChildFn;
+  const child: ChildFn = function (bindings, options) {
+    return baseChild.call(this, redactSecrets(bindings) as Bindings, options);
+  };
+  logger.child = child as unknown as Logger['child'];
+  return logger;
+}
 
 // Synchronous stderr remains usable if the file transport fails or shutdown times out.
 const emergencyLogger = pino(loggerOptions, {
@@ -90,7 +138,7 @@ export function createLogger(options: LoggerOptions = {}): Logging {
   });
 
   const ready = once(transport, 'ready').then(() => undefined);
-  const logger = pino({ ...loggerOptions, level }, transport);
+  const logger = redactChildBindings(pino({ ...loggerOptions, level }, transport));
   let closing: Promise<void> | undefined;
 
   function throwIfFailed(): void {

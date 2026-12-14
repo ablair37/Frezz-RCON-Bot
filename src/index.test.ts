@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import { pino } from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { installProcessHandlers, type ShutdownHandler } from './index.js';
+import { ConfigError } from './config/index.js';
+import { installProcessHandlers, reportConfigFailure, type ShutdownHandler } from './index.js';
 
 afterEach(() => vi.useRealTimers());
 
@@ -68,18 +69,62 @@ describe('process lifecycle', () => {
     expect(state.host.exit).toHaveBeenCalledExactlyOnceWith(1);
   });
 
-  it.each(['unhandledRejection', 'uncaughtException'])(
-    'logs %s and upgrades an in-flight shutdown to failure',
-    async (event) => {
+  it('logs uncaughtException, flushes logs, then exits nonzero', async () => {
+    const state = setup();
+    state.host.emit('uncaughtException', new Error('fatal test failure'));
+    await state.shutdown('again');
+    expect(state.lines.join('')).toContain('fatal test failure');
+    expect(state.lines.join('')).toContain('uncaughtException');
+    expect(state.closeLogger).toHaveBeenCalledOnce();
+    expect(state.host.exit).toHaveBeenCalledExactlyOnceWith(1);
+  });
+
+  it('upgrades an in-flight signal shutdown to failure on uncaughtException', async () => {
+    const state = setup();
+    state.host.emit('SIGTERM');
+    state.host.emit('uncaughtException', new Error('fatal test failure'));
+    await state.shutdown('again');
+    expect(state.host.exit).toHaveBeenCalledExactlyOnceWith(1);
+  });
+
+  it.each([new Error('rcon promise failed'), 'non-Error rcon failure'])(
+    'logs unhandledRejection (%s) and keeps running',
+    async (reason) => {
       const state = setup();
-      state.host.emit('SIGTERM');
-      state.host.emit(event, new Error('fatal test failure'));
-      await state.shutdown('again');
-      expect(state.lines.join('')).toContain('fatal test failure');
-      expect(state.lines.join('')).toContain(event);
-      expect(state.host.exit).toHaveBeenCalledExactlyOnceWith(1);
+      state.host.emit('unhandledRejection', reason);
+      state.host.emit('unhandledRejection', reason);
+      await new Promise((resolve) => setImmediate(resolve));
+      const output = state.lines.join('');
+      expect(output).toContain('rcon');
+      expect(output).toContain('Unhandled promise rejection');
+      expect(state.lines).toHaveLength(2);
+      expect(state.host.exit).not.toHaveBeenCalled();
+      expect(state.closeLogger).not.toHaveBeenCalled();
+      // Handlers stay installed so later failures are still caught.
+      expect(state.host.listenerCount('unhandledRejection')).toBe(1);
+      // A later clean shutdown still exits 0: a logged rejection is not a failure exit.
+      await state.shutdown('SIGTERM');
+      expect(state.host.exit).toHaveBeenCalledExactlyOnceWith(0);
     },
   );
+
+  it('prints config problems without values, and hides unknown error text', () => {
+    let output = '';
+    const write = (text: string) => {
+      output += text;
+    };
+    reportConfigFailure(
+      new ConfigError(['env DISCORD_TOKEN: is missing', 'config.json: bad']),
+      write,
+    );
+    expect(output).toBe(
+      'Frezz cannot start: invalid configuration.\n  - env DISCORD_TOKEN: is missing\n  - config.json: bad\n',
+    );
+    output = '';
+    reportConfigFailure(new Error('mongodb://user:hunter2@db'), write);
+    expect(output).not.toContain('hunter2');
+    expect(output).toContain('loading configuration failed (Error)');
+  });
 
   it('logs warnings without stopping and preserves beforeExit failure codes', async () => {
     const state = setup();
