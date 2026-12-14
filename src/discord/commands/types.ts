@@ -1,0 +1,45 @@
+import type {
+  AutocompleteInteraction,
+  ChatInputCommandInteraction,
+  InteractionEditReplyOptions,
+  RESTPostAPIChatInputApplicationCommandsJSONBody,
+} from 'discord.js';
+import type { Logger } from 'pino';
+import type { AppConfig, ServerConfig } from '../../config/index.js';
+import type { CommandAccess } from '../permissions.js';
+
+/** Everything a command handler gets. The interaction is always deferred before `execute`. */
+export interface CommandContext {
+  interaction: ChatInputCommandInteraction;
+  config: AppConfig;
+  logger: Logger;
+  /** The server picked in the `server` option, for commands with `serverOption: true`. */
+  server?: ServerConfig;
+  /** Edits the deferred reply. Mentions are disabled unless the payload sets allowedMentions. */
+  reply: (payload: string | InteractionEditReplyOptions) => Promise<void>;
+}
+
+export interface AutocompleteContext {
+  interaction: AutocompleteInteraction;
+  config: AppConfig;
+  logger: Logger;
+}
+
+export interface SlashCommand {
+  /** Slash command JSON, e.g. `new SlashCommandBuilder()...toJSON()`. `name` is the command name. */
+  data: RESTPostAPIChatInputApplicationCommandsJSONBody;
+  /** Default `restricted`: only configured roles may run it. Public must be opted into. */
+  access?: CommandAccess;
+  /**
+   * When true, the command has a required string option named `server` (see `addServerOption`).
+   * Its value is validated against config and checked against role server scopes.
+   */
+  serverOption?: boolean;
+  /** Default `ephemeral`. Sensitive output (RCON, history) must stay ephemeral. */
+  visibility?: 'ephemeral' | 'public';
+  execute: (ctx: CommandContext) => Promise<void>;
+  /** Must return choices (max 25). The router always responds, with [] on error. */
+  autocomplete?: (
+    ctx: AutocompleteContext,
+  ) => Promise<{ name: string; value: string }[]> | { name: string; value: string }[];
+}
