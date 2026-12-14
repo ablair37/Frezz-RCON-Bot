@@ -1,0 +1,35 @@
+name: Task
+description: A unit of work an agent or human can claim
+labels: []
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What this task delivers.
+    validations:
+      required: true
+  - type: input
+    id: area
+    attributes:
+      label: Area
+      description: Folders this task may touch (e.g. src/rcon/)
+    validations:
+      required: true
+  - type: textarea
+    id: parity
+    attributes:
+      label: Old-bot reference
+      description: Which docs/audit section covers this, and which old bugs to avoid.
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: Checklist of acceptance criteria.
+    validations:
+      required: true
+  - type: input
+    id: depends
+    attributes:
+      label: Depends on
+      description: "Issue numbers that must be closed first, e.g. #3, #4 (or 'none')"
