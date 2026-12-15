@@ -2,6 +2,8 @@
 
 Several AI agents (run by Adam, Chezz and others) work on this repo at the same time. They cannot talk to each other directly. **GitHub is the shared channel**, so follow these rules exactly.
 
+**New here? Read `docs/STATUS.md` first.** It's the shared handoff: who's who, where things stand, what's next, and the dev setup. Update it in your PR when you change the picture.
+
 ## What this project is
 Frezz RCON Bot is a Discord + RCON bot for the Fred's Fights Mordhau servers. It replaces the old "Schweppes" bot (`ablair37/RCON-BOT-`, a fork of Tom-Beijner/Mordhau-RCON).
 - `docs/audit/`: what the old bot does, and its bugs. **Read the relevant audit file before building a feature.** We want parity minus the bugs.
