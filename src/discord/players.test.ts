@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { matchPlayers, playerChoices, playerLabel, resolvePlayer } from './players.js';
+import { matchPlayers, pickPlayer, playerChoices, playerLabel, resolvePlayer } from './players.js';
 
 const bob = { id: 'AAAA111122223333', name: 'Bob' };
 const bobby = { id: 'BBBB111122223333', name: 'Bobby' };
@@ -69,6 +69,38 @@ describe('resolvePlayer', () => {
     expect(resolvePlayer('ffff111122223333', players)).toEqual({
       kind: 'id',
       id: 'FFFF111122223333',
+    });
+  });
+
+  it('never resolves an offline id to a player whose name is that id', () => {
+    const offline = 'AAAAAAAAAAAAAAAA';
+    const impostor = { id: 'BBBBBBBBBBBBBBBB', name: offline };
+    const lookalike = { id: 'CCCCCCCCCCCCCCCC', name: `${offline} fan` };
+    // Typed, any case, and as an autocomplete value whose player has since left.
+    for (const input of [offline, offline.toLowerCase(), ` ${offline} `]) {
+      expect(resolvePlayer(input, [impostor, lookalike])).toEqual({ kind: 'id', id: offline });
+    }
+    // 15-character ids (as in the old bot's logs) are ids too.
+    expect(
+      resolvePlayer('909275ECE8FEDDB', [{ id: 'B'.repeat(16), name: '909275ECE8FEDDB' }]),
+    ).toEqual({ kind: 'id', id: '909275ECE8FEDDB' });
+  });
+
+  it('pickPlayer hands the offline id back instead of acting on the impostor', async () => {
+    const impostor = { id: 'BBBBBBBBBBBBBBBB', name: 'AAAAAAAAAAAAAAAA' };
+    // No prompt may run on this path: an empty owner would throw if one did.
+    await expect(pickPlayer({} as never, 'AAAAAAAAAAAAAAAA', [impostor])).resolves.toEqual({
+      kind: 'id',
+      id: 'AAAAAAAAAAAAAAAA',
+    });
+  });
+
+  it('still prefers an online player whose id matches over a name collision', () => {
+    const real = { id: 'AAAAAAAAAAAAAAAA', name: 'Real' };
+    const impostor = { id: 'BBBBBBBBBBBBBBBB', name: 'AAAAAAAAAAAAAAAA' };
+    expect(resolvePlayer('AAAAAAAAAAAAAAAA', [impostor, real])).toEqual({
+      kind: 'exact',
+      player: real,
     });
   });
 

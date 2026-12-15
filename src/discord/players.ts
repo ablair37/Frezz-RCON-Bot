@@ -75,6 +75,10 @@ export function resolvePlayer(input: string, players: readonly PlayerRef[]): Res
   const lower = query.toLowerCase();
   const byId = players.find((p) => p.id.toLowerCase() === lower);
   if (byId) return { kind: 'exact', player: byId };
+  // A full id that is not online means that (offline) player, never someone whose name equals
+  // it: names are free text, so a player could otherwise name themselves after another's id.
+  // An autocompleted id whose player has since left lands here too.
+  if (PLAYFAB_ID.test(query)) return { kind: 'id', id: query.toUpperCase() };
 
   const exactNames = players.filter((p) => p.name.toLowerCase() === lower);
   if (exactNames.length === 1 && exactNames[0]) return { kind: 'exact', player: exactNames[0] };
@@ -85,7 +89,6 @@ export function resolvePlayer(input: string, players: readonly PlayerRef[]): Res
   const matches = matchPlayers(query, players);
   if (matches.length === 1 && matches[0]) return { kind: 'fuzzy', player: matches[0] };
   if (matches.length > 1) return { kind: 'ambiguous', candidates: matches.slice(0, MAX_CHOICES) };
-  if (PLAYFAB_ID.test(query)) return { kind: 'id', id: query.toUpperCase() };
   return { kind: 'none' };
 }
 

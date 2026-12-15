@@ -9,8 +9,9 @@ import {
 import type { Logger } from 'pino';
 import type { AppConfig, ServerConfig } from '../config/index.js';
 import { SERVER_OPTION, type CommandRegistry } from './commands/registry.js';
+import type { SlashCommand } from './commands/types.js';
 import { isExpiredPrompt, isPromptComponent } from './components/prompt.js';
-import { canUseCommand, memberRoleIds } from './permissions.js';
+import { canUseCommand, memberRoleIds, serversAllowed } from './permissions.js';
 
 /*
  * One entry point for every interaction. Rule: each interaction gets exactly one answer, even
@@ -140,17 +141,59 @@ async function handleAutocomplete(
 ): Promise<void> {
   const command = deps.registry.get(interaction.commandName);
   let choices: { name: string; value: string }[] = [];
-  // Autocomplete never runs anything, but still hide suggestions (player names) from outsiders.
-  if (command?.autocomplete && interaction.guildId === deps.config.discord.guildId) {
+  // Suggestions (player names, ids) and the lookups behind them follow the command's own rules.
+  const servers =
+    command?.autocomplete && interaction.guildId === deps.config.discord.guildId
+      ? autocompleteServers(interaction, command, deps.config)
+      : [];
+  if (command?.autocomplete && servers.length > 0) {
     try {
       choices = (
-        await command.autocomplete({ interaction, config: deps.config, logger: deps.logger })
+        await command.autocomplete({
+          interaction,
+          config: deps.config,
+          logger: deps.logger,
+          servers,
+        })
       ).slice(0, 25);
     } catch (error) {
       deps.logger.warn({ err: error, command: interaction.commandName }, 'Autocomplete failed');
     }
   }
   if (!interaction.responded) await interaction.respond(choices);
+}
+
+/**
+ * The servers the member may get suggestions for; empty means refuse. Same rules as
+ * handleCommand: a selected server must exist and be allowed. With no server selected yet, the
+ * member gets suggestions only from servers they could run the command on.
+ */
+function autocompleteServers(
+  interaction: AutocompleteInteraction,
+  command: SlashCommand,
+  config: AppConfig,
+): ServerConfig[] {
+  const check = {
+    roles: config.discord.roles,
+    memberRoleIds: memberRoleIds(interaction.member),
+    command: command.data.name,
+    access: command.access ?? 'restricted',
+  };
+  if (!command.serverOption) {
+    return canUseCommand(check) ? [...config.servers] : [];
+  }
+  const selected = interaction.options.getString(SERVER_OPTION);
+  if (selected) {
+    const server = config.servers.find((s) => s.id === selected);
+    return server && canUseCommand({ ...check, serverId: server.id }) ? [server] : [];
+  }
+  const allowed = new Set(
+    serversAllowed(
+      check,
+      config.servers.map((s) => s.id),
+    ),
+  );
+  return config.servers.filter((s) => allowed.has(s.id));
 }
 
 async function handleComponent(interaction: MessageComponentInteraction): Promise<void> {

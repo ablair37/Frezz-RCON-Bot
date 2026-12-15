@@ -19,10 +19,16 @@ export interface CommandContext {
   reply: (payload: string | InteractionEditReplyOptions) => Promise<void>;
 }
 
+/** Only built after the member passed the same role and server checks as running the command. */
 export interface AutocompleteContext {
   interaction: AutocompleteInteraction;
   config: AppConfig;
   logger: Logger;
+  /**
+   * The servers to suggest from: the selected server, or (none selected yet) every server the
+   * member may run this command on. Never suggest from servers outside this list.
+   */
+  servers: ServerConfig[];
 }
 
 export interface SlashCommand {

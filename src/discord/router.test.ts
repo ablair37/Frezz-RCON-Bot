@@ -195,11 +195,13 @@ describe('slash commands', () => {
   });
 });
 
-function autocomplete(guildId = GUILD) {
+function autocomplete(guildId = GUILD, roles: string[] = [MOD], server: string | null = null) {
   return {
     id: 'a1',
     commandName: 'kick',
     guildId,
+    member: { roles },
+    options: { getString: () => server },
     responded: false,
     isChatInputCommand: () => false,
     isAutocomplete: () => true,
@@ -231,6 +233,73 @@ describe('autocomplete', () => {
     await run([makeCommand('kick', ok, { autocomplete: handler })], interaction);
     expect(handler).not.toHaveBeenCalled();
     expect(interaction.respond).toHaveBeenCalledWith([]);
+  });
+
+  const suggestions = [{ name: 'Bob (AAAA111122223333)', value: 'AAAA111122223333' }];
+  type Server = { id: string };
+  const serverIds = (handler: ReturnType<typeof vi.fn>) =>
+    (handler.mock.calls[0]?.[0] as { servers: Server[] } | undefined)?.servers.map((s) => s.id);
+
+  it.each([
+    ['a member with no roles', [], null, false],
+    ['a member with no roles, server selected', [], 'eu_1', false],
+    ['an EU-only moderator selecting NA', [EU_MOD], 'na_1', true],
+    ['anyone selecting an unknown server', [MOD], 'xx_9', true],
+  ] as const)(
+    'refuses %s without running the handler',
+    async (_label, roles, server, serverOption) => {
+      const interaction = autocomplete(GUILD, [...roles], server);
+      const handler = vi.fn(() => suggestions);
+      await run([makeCommand('kick', ok, { autocomplete: handler, serverOption })], interaction);
+      expect(handler).not.toHaveBeenCalled();
+      expect(interaction.respond).toHaveBeenCalledWith([]);
+    },
+  );
+
+  it('limits an EU-only moderator with no server selected to EU', async () => {
+    const interaction = autocomplete(GUILD, [EU_MOD], null);
+    const handler = vi.fn(() => suggestions);
+    await run(
+      [makeCommand('kick', ok, { autocomplete: handler, serverOption: true })],
+      interaction,
+    );
+    expect(serverIds(handler)).toEqual(['eu_1']);
+    expect(interaction.respond).toHaveBeenCalledWith(suggestions);
+  });
+
+  it('passes only the selected server when it is allowed', async () => {
+    const interaction = autocomplete(GUILD, [EU_MOD], 'eu_1');
+    const handler = vi.fn(() => suggestions);
+    await run(
+      [makeCommand('kick', ok, { autocomplete: handler, serverOption: true })],
+      interaction,
+    );
+    expect(serverIds(handler)).toEqual(['eu_1']);
+  });
+
+  it('gives an unscoped moderator every server', async () => {
+    const interaction = autocomplete(GUILD, [MOD], null);
+    const handler = vi.fn(() => suggestions);
+    await run(
+      [makeCommand('kick', ok, { autocomplete: handler, serverOption: true })],
+      interaction,
+    );
+    expect(serverIds(handler)).toEqual(['eu_1', 'na_1']);
+  });
+
+  it('refuses a server-scoped role on a command without a server option', async () => {
+    const interaction = autocomplete(GUILD, [EU_MOD], null);
+    const handler = vi.fn(() => suggestions);
+    await run([makeCommand('kick', ok, { autocomplete: handler })], interaction);
+    expect(handler).not.toHaveBeenCalled();
+    expect(interaction.respond).toHaveBeenCalledWith([]);
+  });
+
+  it('lets anyone in the guild use a public command’s autocomplete', async () => {
+    const interaction = autocomplete(GUILD, [], null);
+    const handler = vi.fn(() => suggestions);
+    await run([makeCommand('kick', ok, { autocomplete: handler, access: 'public' })], interaction);
+    expect(interaction.respond).toHaveBeenCalledWith(suggestions);
   });
 });
 
