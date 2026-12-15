@@ -2,6 +2,7 @@ import { addAdminCommand } from './addadmin.js';
 import { adminsCommand } from './admins.js';
 import { globalAddAdminCommand } from './globaladdadmin.js';
 import { globalRemoveAdminCommand } from './globalremoveadmin.js';
+import { historyCommands } from './history/index.js';
 import {
   chatlogCommand,
   infoCommand,
@@ -39,6 +40,7 @@ export {
 export { createGlobalAddAdminCommand, globalAddAdminCommand } from './globaladdadmin.js';
 export { createGlobalRemoveAdminCommand, globalRemoveAdminCommand } from './globalremoveadmin.js';
 export * from './info/index.js';
+export * from './history/index.js';
 export {
   canManageAdminLinks,
   createLinkCommand,
@@ -66,6 +68,7 @@ export type {
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
 export const commands: readonly SlashCommand[] = [
+  ...historyCommands,
   adminsCommand,
   addAdminCommand,
   removeAdminCommand,

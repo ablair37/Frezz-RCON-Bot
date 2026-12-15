@@ -63,6 +63,7 @@ interface AuditorInput {
   server: ServerConfig | undefined;
   options: RconCommandOptions;
   logger: Logger;
+  allowAuditPost: (entry: RconAuditEntry) => boolean;
 }
 
 function readAdminActor(interaction: ChatInputCommandInteraction): AdminActor {
@@ -110,24 +111,12 @@ function describeSendError(
   secrets: readonly string[],
 ): string {
   const err = error instanceof Error ? error : new Error(String(error));
-  const name = err.name;
-  const raw = err.message || name;
-  if (
-    error instanceof RconDisconnectedError ||
-    name === 'RconDisconnectedError' ||
-    /not connected|disconnected|not started|not authenticated/i.test(raw)
-  ) {
-    return `Server "${serverName}" is disconnected; the command was not sent.`;
+  const raw = err.message || err.name;
+  if (error instanceof RconDisconnectedError) {
+    return `Server "${serverName}" is disconnected; the command may still have run on the server.`;
   }
-  if (
-    error instanceof RconTimeoutError ||
-    name === 'RconTimeoutError' ||
-    /timeout|timed out/i.test(raw)
-  ) {
-    return `RCON command timed out after ${timeoutMs}ms.`;
-  }
-  if (/unknown server/i.test(raw)) {
-    return `Server "${serverName}" is not managed by the RCON manager.`;
+  if (error instanceof RconTimeoutError) {
+    return `RCON command timed out after ${timeoutMs}ms. The command may still have run on the server; check before retrying.`;
   }
   const safe = sanitizeAuditText(raw, secrets, 500);
   return `RCON command failed: ${safe || 'unknown error'}`;
@@ -168,10 +157,11 @@ function createRconAuditor(input: AuditorInput): RconAuditor {
       response,
     };
     dispatchRconAudit(entry, {
-      sink:
-        input.options.auditSink ??
-        getDefaultRconAuditSink() ??
-        getFallbackRconAuditSink(input.config.env?.DISCORD_TOKEN),
+      sink: input.allowAuditPost(entry)
+        ? (input.options.auditSink ??
+          getDefaultRconAuditSink() ??
+          getFallbackRconAuditSink(input.config.env?.DISCORD_TOKEN))
+        : undefined,
       store: input.options.auditStore ?? getDefaultRconAuditStore(),
       logger: input.logger,
     });
@@ -209,14 +199,32 @@ function createRconAuditor(input: AuditorInput): RconAuditor {
  *   with an explicit `timeoutMs` plus an outer timeout guard.
  * - Replies are always sanitized/redacted (never leak configured RCON/env secrets) and bounded to
  *   Discord's message limit.
- * - Every invocation (allowed success/error and denied/invalid, including router-level rejections)
- *   is dispatched to the injectable/default audit sink and store without awaiting them, so
- *   auditing never blocks the reply.
+ * - Every invocation is logged. Denied/invalid channel posts are limited per user to one per
+ *   minute, and only owner success/error outcomes count in admin statistics. Audit delivery
+ *   never blocks the reply.
  */
 export function createRconCommand(options: RconCommandOptions = {}): SlashCommand {
+  // Shared by execute and router rejections, across all servers for this command instance.
+  // Bound memory without evicting active users (which would let them bypass the cooldown).
+  const denialExpiry = new Map<string, number>();
+  const allowAuditPost = (entry: RconAuditEntry): boolean => {
+    if (entry.outcome === 'success' || entry.outcome === 'error') return true;
+    const now = Date.parse(entry.timestamp);
+    const expires = denialExpiry.get(entry.adminDiscordId);
+    if (expires !== undefined && now < expires) return false;
+    if (denialExpiry.size >= 10_000) {
+      for (const [userId, expiry] of denialExpiry) {
+        if (expiry <= now) denialExpiry.delete(userId);
+      }
+      if (denialExpiry.size >= 10_000) return false;
+    }
+    denialExpiry.set(entry.adminDiscordId, now + 60_000);
+    return true;
+  };
   const maxCommandLength = options.maxCommandLength ?? MAX_RCON_COMMAND_LENGTH;
   const builder = new SlashCommandBuilder()
     .setName('rcon')
+    .setDefaultMemberPermissions(0)
     .setDescription('Run an RCON command on a server (owner only)');
   addServerOption(builder);
   builder.addStringOption((option) =>
@@ -253,6 +261,7 @@ export function createRconCommand(options: RconCommandOptions = {}): SlashComman
         server,
         options,
         logger: rejection.logger,
+        allowAuditPost,
       });
       const outcome: RconAuditOutcome =
         rejection.reason === 'unknown_server' ? 'invalid' : 'denied';
@@ -274,6 +283,7 @@ export function createRconCommand(options: RconCommandOptions = {}): SlashComman
         server,
         options,
         logger: ctx.logger,
+        allowAuditPost,
       });
       const { secrets, replyAndAudit } = auditor;
       const reply = (message: string) => ctx.reply(message);
@@ -308,14 +318,6 @@ export function createRconCommand(options: RconCommandOptions = {}): SlashComman
         return;
       }
 
-      const manager: RconServerManagerLike | undefined =
-        options.manager ?? getDefaultRconServerManager();
-      if (!manager) {
-        const message = 'RCON manager is not configured.';
-        await replyAndAudit(reply, formatRconErrorReply(message, secrets), 'error', false, message);
-        return;
-      }
-
       const validation = validateRconCommand(rawCommand, maxCommandLength);
       if (!validation.ok) {
         await replyAndAudit(
@@ -328,6 +330,13 @@ export function createRconCommand(options: RconCommandOptions = {}): SlashComman
         return;
       }
       const command = validation.command;
+      const manager: RconServerManagerLike | undefined =
+        options.manager ?? getDefaultRconServerManager();
+      if (!manager) {
+        const message = 'RCON manager is not configured.';
+        await replyAndAudit(reply, formatRconErrorReply(message, secrets), 'error', false, message);
+        return;
+      }
       const timeoutMs = resolveTimeoutMs(options.timeoutMs, server);
 
       let result: string;

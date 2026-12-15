@@ -272,7 +272,7 @@ const adminGuardServerSchema = z.strictObject({
   punishmentDebounceMs: nonNegativeInt.default(5000),
   /** Grace window after a server connects before flagging non-admin punishments (ms). */
   punishmentGraceMs: nonNegativeInt.default(2000),
-  /** Admin IDs or names ignored as server/bot console identities. */
+  /** Trusted actor/console IDs only (case-insensitive), never display names. */
   ignoredPunishmentAdmins: z.array(z.string().min(1)).default(['RCON']),
   /** Minimum interval between rollback attempts per server (ms). */
   rollbackCooldownMs: nonNegativeInt.default(5000),
