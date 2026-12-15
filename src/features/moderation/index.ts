@@ -112,6 +112,7 @@ export {
   buildServerCommand,
   formatGlobalResult,
   isPunishmentFailureResponse,
+  isPunishmentSuccessResponse,
   outlasts,
   type ActivePunishmentLookup,
   type ActiveUntil,

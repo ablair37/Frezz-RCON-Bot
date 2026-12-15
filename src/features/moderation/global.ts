@@ -8,11 +8,14 @@ import type {
   RecordPunishmentInput,
   RecordPunishmentResult,
 } from './types.js';
+import { isPunishmentFailureResponse } from './rcon-response.js';
 import {
   PunishmentValidationError,
   normalizePlayFabId,
   parseAdminIdentifiers,
 } from './validation.js';
+
+export { isPunishmentFailureResponse, isPunishmentSuccessResponse } from './rcon-response.js';
 
 /** Server id used for punishment rows that apply to every server. */
 export const GLOBAL_SERVER_ID = 'GLOBAL';
@@ -130,17 +133,6 @@ export const DEFAULT_PER_SERVER_TIMEOUT_MS = 5000;
 export const DEFAULT_MAX_CONCURRENCY = 5;
 const MAX_REASON_LENGTH = 200;
 const MAX_DETAIL_LENGTH = 300;
-
-const FAILURE_RE =
-  /\b(unknown\s+command|invalid|failed|failure|error|not\s+connected|not\s+authenticated|denied|not\s+found|no\s+such|no\s+player|not\s+banned|not\s+muted|already)\b/i;
-const SUCCESS_RE = /processed\s+successfully/i;
-
-/** True when an RCON reply says the punishment did not happen. Empty and "processed successfully" are success. */
-export function isPunishmentFailureResponse(response: string): boolean {
-  const trimmed = response.replace(/\0+$/g, '').trim();
-  if (!trimmed || SUCCESS_RE.test(trimmed)) return false;
-  return FAILURE_RE.test(trimmed);
-}
 
 /** One-line RCON-safe text. */
 export function sanitizeRconText(value: string | null | undefined, maxLength: number): string {
@@ -414,7 +406,11 @@ export class GlobalPunishmentService {
     const reply = await this.manager.send(server.id, command, { timeoutMs });
     const text = typeof reply === 'string' ? reply : '';
     if (isPunishmentFailureResponse(text)) {
-      return { ...base, outcome: 'failed', detail: detailOf(text) };
+      return {
+        ...base,
+        outcome: 'failed',
+        detail: detailOf(text) || 'empty reply (not confirmed)',
+      };
     }
     const detail = detailOf(text);
     return { ...base, outcome: 'ok', ...(detail ? { detail } : {}) };

@@ -5,6 +5,7 @@ import {
   buildServerCommand,
   formatGlobalResult,
   isPunishmentFailureResponse,
+  isPunishmentSuccessResponse,
   outlasts,
   type ActivePunishmentLookup,
   type GlobalPunishmentConfig,
@@ -16,6 +17,7 @@ import type { RecordPunishmentInput } from './types.js';
 const PLAYER = 'aabbccddeeff0011';
 const ID = PLAYER.toUpperCase();
 const NOW = Date.parse('2026-12-15T12:00:00Z');
+const OK = 'Command processed successfully';
 const ADMIN = { source: 'discord' as const, discordId: '123456789012345678', name: 'Mod' };
 
 const config: GlobalPunishmentConfig = {
@@ -44,7 +46,7 @@ function setup(
   const manager: GlobalServerManagerLike = {
     send: (serverId, command) => {
       sent.push({ serverId, command });
-      return opts.reply ? opts.reply(serverId, command) : Promise.resolve('');
+      return opts.reply ? opts.reply(serverId, command) : Promise.resolve(OK);
     },
     getServerState: (serverId) => ({ connected: !(opts.disconnected ?? []).includes(serverId) }),
   };
@@ -135,7 +137,7 @@ describe('GlobalPunishmentService.apply', () => {
         peak = Math.max(peak, active);
         await new Promise((resolve) => setTimeout(resolve, 5));
         active -= 1;
-        return '';
+        return OK;
       },
     });
     await t.service.apply({ type: 'globalunban', playFabId: PLAYER, admin: ADMIN });
@@ -176,7 +178,7 @@ describe('GlobalPunishmentService.apply', () => {
       reply: (serverId) =>
         serverId === 'eu2'
           ? Promise.reject(new Error('Server "eu2" is not started'))
-          : Promise.resolve(''),
+          : Promise.resolve(OK),
     });
     const result = await t.service.apply({
       type: 'globalban',
@@ -264,6 +266,28 @@ describe('GlobalPunishmentService.apply', () => {
     expect(t.sent.map((s) => s.serverId).sort()).toEqual(['eu2', 'na2']);
   });
 
+  it('treats empty, rejected and unconfirmed replies as failures and records nothing', async () => {
+    const replies: Record<string, string> = {
+      eu1: '',
+      eu2: 'Could not ban player',
+      na2: 'Player banned', // no explicit "processed successfully" confirmation
+    };
+    const t = setup({ reply: (serverId) => Promise.resolve(replies[serverId] ?? OK) });
+    const result = await t.service.apply({
+      type: 'globalban',
+      playFabId: PLAYER,
+      durationMinutes: 5,
+      admin: ADMIN,
+    });
+    expect(result.results.filter((r) => r.outcome === 'failed').map((r) => r.serverId)).toEqual([
+      'eu1',
+      'eu2',
+      'na2',
+    ]);
+    expect(result).toMatchObject({ succeeded: 0, failed: 3, recorded: false });
+    expect(t.records).toEqual([]);
+  });
+
   it('reports applied-but-not-recorded', async () => {
     const t = setup({ recordFails: true });
     const result = await t.service.apply({
@@ -319,10 +343,25 @@ describe('helpers', () => {
   });
 
   it('reads RCON replies', () => {
-    expect(isPunishmentFailureResponse('')).toBe(false);
-    expect(isPunishmentFailureResponse('Ban processed successfully')).toBe(false);
-    expect(isPunishmentFailureResponse('Player is already banned')).toBe(true);
-    expect(isPunishmentFailureResponse('Unknown command')).toBe(true);
+    expect(isPunishmentSuccessResponse('Ban processed successfully')).toBe(true);
+    expect(isPunishmentSuccessResponse('Command processed successfully\0')).toBe(true);
+    for (const reply of [
+      '',
+      '   \0',
+      'Player is already banned',
+      'Unknown command',
+      'Could not ban player',
+      'Cannot ban player',
+      'Not authorized',
+      'Unauthorized to ban',
+      'Command rejected',
+      'Permission denied',
+      'Error: processed successfully?',
+      'Player banned',
+    ]) {
+      expect(isPunishmentSuccessResponse(reply), reply).toBe(false);
+      expect(isPunishmentFailureResponse(reply), reply).toBe(true);
+    }
   });
 
   it('compares punishment ends', () => {
