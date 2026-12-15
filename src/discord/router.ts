@@ -9,7 +9,7 @@ import {
 import type { Logger } from 'pino';
 import type { AppConfig, ServerConfig } from '../config/index.js';
 import { SERVER_OPTION, type CommandRegistry } from './commands/registry.js';
-import type { SlashCommand } from './commands/types.js';
+import type { CommandRejectionContext, SlashCommand } from './commands/types.js';
 import { isExpiredPrompt, isPromptComponent } from './components/prompt.js';
 import { canUseCommand, memberRoleIds, serversAllowed } from './permissions.js';
 
@@ -61,6 +61,70 @@ async function ephemeral(
   await interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: NO_MENTIONS });
 }
 
+function readRequestedServerId(
+  interaction: ChatInputCommandInteraction,
+  command: SlashCommand | undefined,
+): string | undefined {
+  if (!command?.serverOption) return undefined;
+  try {
+    return interaction.options.getString(SERVER_OPTION) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function notifyCommandRejected(
+  command: SlashCommand | undefined,
+  context: CommandRejectionContext,
+  logger: Logger,
+): void {
+  const hook = command?.onRejected;
+  if (!hook) return;
+  try {
+    const result = hook(context);
+    if (result && typeof result.then === 'function') {
+      void Promise.resolve(result).catch((error: unknown) => {
+        logger.warn({ err: error, command: command?.data.name }, 'Command rejection hook failed');
+      });
+    }
+  } catch (error) {
+    logger.warn({ err: error, command: command?.data.name }, 'Command rejection hook failed');
+  }
+}
+
+async function rejectWithHook(
+  interaction: ChatInputCommandInteraction,
+  content: string,
+  command: SlashCommand | undefined,
+  details: {
+    config: AppConfig;
+    logger: Logger;
+    reason: CommandRejectionContext['reason'];
+    server?: ServerConfig;
+    requestedServerId?: string;
+  },
+): Promise<void> {
+  try {
+    await ephemeral(interaction, content);
+  } finally {
+    notifyCommandRejected(
+      command,
+      {
+        interaction,
+        config: details.config,
+        logger: details.logger,
+        reason: details.reason,
+        message: content,
+        ...(details.server ? { server: details.server } : {}),
+        ...(details.requestedServerId !== undefined
+          ? { requestedServerId: details.requestedServerId }
+          : {}),
+      },
+      details.logger,
+    );
+  }
+}
+
 async function handleCommand(
   interaction: ChatInputCommandInteraction,
   deps: RouterDeps,
@@ -72,11 +136,16 @@ async function handleCommand(
     interactionId: interaction.id,
   });
 
+  const command = registry.get(interaction.commandName);
   if (!interaction.inGuild() || interaction.guildId !== config.discord.guildId) {
-    await ephemeral(interaction, MESSAGES.wrongGuild);
+    await rejectWithHook(interaction, MESSAGES.wrongGuild, command, {
+      config,
+      logger,
+      reason: 'wrong_guild',
+      requestedServerId: readRequestedServerId(interaction, command),
+    });
     return;
   }
-  const command = registry.get(interaction.commandName);
   if (!command) {
     await ephemeral(interaction, MESSAGES.unknownCommand);
     return;
@@ -87,7 +156,12 @@ async function handleCommand(
     const serverId = interaction.options.getString(SERVER_OPTION, true);
     server = config.servers.find((s) => s.id === serverId);
     if (!server) {
-      await ephemeral(interaction, MESSAGES.unknownServer);
+      await rejectWithHook(interaction, MESSAGES.unknownServer, command, {
+        config,
+        logger,
+        reason: 'unknown_server',
+        requestedServerId: serverId,
+      });
       return;
     }
   }
@@ -101,7 +175,18 @@ async function handleCommand(
   });
   if (!allowed) {
     logger.info({ serverId: server?.id }, 'Command refused: missing permission');
-    await ephemeral(interaction, server ? MESSAGES.forbiddenServer : MESSAGES.forbidden);
+    await rejectWithHook(
+      interaction,
+      server ? MESSAGES.forbiddenServer : MESSAGES.forbidden,
+      command,
+      {
+        config,
+        logger,
+        reason: 'forbidden',
+        ...(server ? { server } : {}),
+        requestedServerId: server?.id ?? readRequestedServerId(interaction, command),
+      },
+    );
     return;
   }
 

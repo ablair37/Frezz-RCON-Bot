@@ -31,6 +31,8 @@ export const envSchema = z.object({
   PLAYFAB_CUSTOM_ID: secret,
   /** Optional: only Steam avatar/profile lookups need it. */
   STEAM_API_KEY: secret.optional(),
+  /** Optional: Discord user ID allowed to run owner-only commands such as `/rcon`. */
+  OWNER_DISCORD_ID: snowflake.optional(),
   /** Path to the non-secret config file. */
   CONFIG_PATH: z.string().trim().min(1).default('config.json'),
 });

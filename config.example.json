@@ -1,6 +1,7 @@
 {
   "discord": {
     "guildId": "100000000000000001",
+    "ownerId": "100000000000000099",
     "roles": [
       {
         "name": "Owner",
@@ -110,9 +111,17 @@
       "rcon": { "host": "203.0.113.10", "port": 27020 },
       "ignoreGlobalPunishments": false,
       "adminListSaving": true,
+      "adminGuard": {
+        "pingRoles": ["100000000000000003"],
+        "punishmentDebounceMs": 5000,
+        "punishmentGraceMs": 2000,
+        "ignoredPunishmentAdmins": ["RCON"],
+        "rollbackCooldownMs": 5000
+      },
       "saveAdminActivity": true,
       "teleportSystem": true,
       "automod": true,
+      "whitelist": { "enabled": false, "kickOnlineOnEnable": true },
       "killstreaks": { "enabled": true, "countBotKills": false },
       "status": { "channel": "100000000000000010", "updateIntervalSeconds": 60 },
       "mapVote": {
