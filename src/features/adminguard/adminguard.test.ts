@@ -1,0 +1,1229 @@
+import { EventEmitter } from 'node:events';
+import { describe, expect, it } from 'vitest';
+import { configSchema } from '../../config/index.js';
+import type { PunishmentAction } from '../../rcon/index.js';
+import {
+  normalizePlayerId,
+  type ServerAdminListDiffEvent,
+  type ServerLiveState,
+  type ServerManagerEvents,
+  type ServerPunishmentEvent,
+  type ServerStateChangeEvent,
+} from '../../servers/index.js';
+import {
+  AdminGuard,
+  buildRoleMentions,
+  escapeDiscordText,
+  formatAdminGuardAlert,
+  type AdminGuardAlert,
+  type AdminGuardConfig,
+  type AdminGuardManager,
+  type AdminGuardServerConfig,
+  type AdminGuardTimers,
+} from './index.js';
+
+const ADMIN_1 = '1122334455667788';
+const ADMIN_2 = '8877665544332211';
+const ADMIN_3 = 'AABBCCDDEEFF0011';
+const NON_ADMIN = '909275ECE8F12345';
+const TARGET = '7443E1C34D59DDEC';
+const ROLE_MOD = '100000000000000003';
+const ROLE_SCOPED_OUT = '100000000000000004';
+const ROLE_ALL = '100000000000000005';
+const CHANNEL_AUDIT = '100000000000000021';
+const CHANNEL_PUNISH = '100000000000000013';
+
+type SendHandler = (command: string) => string | Promise<string>;
+
+class FakeManager extends EventEmitter<ServerManagerEvents> {
+  readonly states = new Map<string, ServerLiveState>();
+  readonly sent: { serverId: string; command: string }[] = [];
+  private readonly handlers = new Map<string, SendHandler>();
+  private readonly forcedLookups = new Map<string, boolean | null>();
+
+  setServerState(
+    serverId: string,
+    options: {
+      connected?: boolean;
+      admins?: Iterable<string>;
+      adminsKnown?: boolean;
+      adminsRefreshedAt?: Date | null;
+      lastConnectedAt?: Date | null;
+    },
+  ): void {
+    const previous = this.states.get(serverId);
+    const connected = options.connected ?? previous?.connected ?? true;
+    const adminsKnown =
+      options.adminsKnown ?? (connected ? (previous?.adminsKnown ?? true) : false);
+    const admins = new Set([...(options.admins ?? previous?.admins ?? [])].map(normalizePlayerId));
+    this.states.set(serverId, {
+      serverId,
+      serverName: previous?.serverName ?? serverId,
+      connected,
+      clientState: connected ? 'authenticated' : 'disconnected',
+      map: null,
+      gamemode: null,
+      hostname: null,
+      maxPlayers: null,
+      matchState: null,
+      rawMatchState: null,
+      players: new Map(),
+      admins,
+      adminsKnown,
+      adminsRefreshedAt:
+        options.adminsRefreshedAt !== undefined
+          ? options.adminsRefreshedAt
+          : adminsKnown
+            ? (previous?.adminsRefreshedAt ?? new Date(0))
+            : null,
+      lastConnectedAt:
+        options.lastConnectedAt !== undefined
+          ? options.lastConnectedAt
+          : (previous?.lastConnectedAt ?? new Date(0)),
+      lastDisconnectedAt: null,
+      downSince: null,
+      downAlertSent: false,
+      subscribedChannels: new Set(),
+    });
+  }
+
+  setLiveAdminLookup(serverId: string, value: boolean | null | undefined): void {
+    if (value === undefined) {
+      this.forcedLookups.delete(serverId);
+    } else {
+      this.forcedLookups.set(serverId, value);
+    }
+  }
+
+  setSendHandler(serverId: string, handler: SendHandler): void {
+    this.handlers.set(serverId, handler);
+  }
+
+  getServerState(serverId: string): ServerLiveState | undefined {
+    return this.states.get(serverId);
+  }
+
+  isLiveAdmin(serverId: string, playFabId: string): boolean | null {
+    if (this.forcedLookups.has(serverId)) {
+      return this.forcedLookups.get(serverId) ?? null;
+    }
+    const state = this.states.get(serverId);
+    if (!state || !state.connected || !state.adminsKnown) {
+      return null;
+    }
+    return state.admins.has(normalizePlayerId(playFabId));
+  }
+
+  async send(serverId: string, command: string): Promise<string> {
+    this.sent.push({ serverId, command });
+    const handler = this.handlers.get(serverId);
+    if (handler) return await handler(command);
+    return 'OK';
+  }
+}
+
+function makeServer(
+  overrides: Partial<AdminGuardServerConfig> & { id: string; name?: string } = { id: 'eu_1' },
+): AdminGuardServerConfig {
+  return {
+    id: overrides.id,
+    name: overrides.name ?? 'EU #1',
+    adminListSaving: overrides.adminListSaving ?? true,
+    ...(overrides.logChannels ? { logChannels: overrides.logChannels } : {}),
+    ...(overrides.adminGuard ? { adminGuard: overrides.adminGuard } : {}),
+  };
+}
+
+function makeConfig(
+  servers: AdminGuardServerConfig[] = [makeServer({ id: 'eu_1' })],
+  rollbackAdmins = false,
+): AdminGuardConfig {
+  return {
+    adminListSaving: { rollbackAdmins },
+    discord: {
+      roles: [
+        { ids: [ROLE_MOD], receiveMentions: true, servers: ['eu_1'] },
+        { ids: [ROLE_SCOPED_OUT], receiveMentions: true, servers: ['na_1'] },
+        { ids: [ROLE_ALL], receiveMentions: true },
+      ],
+    },
+    servers,
+  };
+}
+
+function makeDiff(payload: {
+  serverId?: string;
+  previous: Iterable<string>;
+  added?: Iterable<string>;
+  removed?: Iterable<string>;
+  current?: Iterable<string>;
+}): ServerAdminListDiffEvent {
+  const previous = new Set([...payload.previous].map(normalizePlayerId));
+  const added = [...(payload.added ?? [])].map(normalizePlayerId);
+  const removed = [...(payload.removed ?? [])].map(normalizePlayerId);
+  const current = payload.current
+    ? new Set([...payload.current].map(normalizePlayerId))
+    : new Set([...previous, ...added].filter((id) => !removed.includes(id)));
+  return {
+    serverId: payload.serverId ?? 'eu_1',
+    serverName: 'EU #1',
+    added,
+    removed,
+    current,
+    previous,
+  };
+}
+
+function makePunishment(payload: {
+  serverId?: string;
+  adminId: string;
+  adminName?: string;
+  action?: PunishmentAction;
+  targetId?: string;
+  durationMinutes?: number | null;
+  reason?: string | null;
+}): ServerPunishmentEvent {
+  const action = payload.action ?? 'ban';
+  const targetId = payload.targetId ?? TARGET;
+  const verb =
+    action === 'ban'
+      ? 'banned'
+      : action === 'unban'
+        ? 'unbanned'
+        : action === 'kick'
+          ? 'kicked'
+          : action === 'mute'
+            ? 'muted'
+            : 'unmuted';
+  return {
+    serverId: payload.serverId ?? 'eu_1',
+    serverName: 'EU #1',
+    event: {
+      type: 'punishment',
+      action,
+      adminName: payload.adminName ?? 'Someone',
+      adminId: payload.adminId,
+      targetId,
+      targetName: 'Target',
+      durationMinutes: payload.durationMinutes ?? null,
+      reason: payload.reason ?? null,
+      raw: `Punishment: Admin ${payload.adminName ?? 'Someone'} (${payload.adminId}) ${verb} player ${targetId}`,
+    },
+  };
+}
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 2; i += 1) {
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+  }
+}
+
+interface ManualTimers extends Required<AdminGuardTimers> {
+  advance(ms: number): void;
+  pendingCount(): number;
+}
+
+function createManualTimers(startNow: number): ManualTimers {
+  let now = startNow;
+  let nextId = 1;
+  const tasks = new Map<number, { at: number; fn: () => void }>();
+  return {
+    now: () => now,
+    setTimeout: (fn, ms) => {
+      const id = nextId;
+      nextId += 1;
+      tasks.set(id, { at: now + ms, fn });
+      return id as unknown as NodeJS.Timeout;
+    },
+    clearTimeout: (handle) => {
+      tasks.delete(handle as unknown as number);
+    },
+    advance: (ms) => {
+      const target = now + ms;
+      for (;;) {
+        let pickedId: number | undefined;
+        let pickedAt = Number.POSITIVE_INFINITY;
+        for (const [id, task] of tasks) {
+          if (task.at <= target && task.at < pickedAt) {
+            pickedId = id;
+            pickedAt = task.at;
+          }
+        }
+        if (pickedId === undefined) break;
+        const task = tasks.get(pickedId);
+        tasks.delete(pickedId);
+        now = Math.max(now, pickedAt);
+        task?.fn();
+      }
+      now = target;
+    },
+    pendingCount: () => tasks.size,
+  };
+}
+
+function setup(
+  options: {
+    servers?: AdminGuardServerConfig[];
+    rollbackAdmins?: boolean;
+    managers?: FakeManager[];
+    startNow?: number;
+    pingRoleIds?: Readonly<Record<string, readonly string[]>>;
+    pendingTtlMs?: number;
+    unknownAdminListRetryMs?: number;
+    unknownAdminListTimeoutMs?: number;
+  } = {},
+) {
+  const manager = options.managers?.[0] ?? new FakeManager();
+  const timers = createManualTimers(options.startNow ?? 1_000_000);
+  const alerts: AdminGuardAlert[] = [];
+  const config = makeConfig(
+    options.servers ?? [
+      {
+        ...makeServer({ id: 'eu_1' }),
+        logChannels: { audit: CHANNEL_AUDIT, punishments: CHANNEL_PUNISH },
+      },
+    ],
+    options.rollbackAdmins ?? false,
+  );
+  const guard = new AdminGuard({
+    config,
+    manager: manager as unknown as AdminGuardManager,
+    alertSink: (alert) => {
+      alerts.push(alert);
+    },
+    timers,
+    ...(options.pingRoleIds ? { pingRoleIds: options.pingRoleIds } : {}),
+    ...(options.pendingTtlMs !== undefined ? { pendingTtlMs: options.pendingTtlMs } : {}),
+    ...(options.unknownAdminListRetryMs !== undefined
+      ? { unknownAdminListRetryMs: options.unknownAdminListRetryMs }
+      : {}),
+    ...(options.unknownAdminListTimeoutMs !== undefined
+      ? { unknownAdminListTimeoutMs: options.unknownAdminListTimeoutMs }
+      : {}),
+  });
+  return {
+    guard,
+    manager,
+    alerts,
+    config,
+    timers,
+    advance: (ms: number) => {
+      timers.advance(ms);
+    },
+    now: () => timers.now(),
+  };
+}
+
+describe('AdminGuard', () => {
+  it('detects an unauthorized admin addition and alerts with role pings and structured payload', async () => {
+    const { guard, manager, alerts } = setup();
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1], added: [ADMIN_2], current: [ADMIN_1, ADMIN_2] }),
+    );
+    await flush();
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      kind: 'unauthorized_admin_add',
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      adminId: ADMIN_2,
+      adminName: null,
+      action: 'admin_add',
+      targetId: null,
+      pingRoleIds: [ROLE_MOD, ROLE_ALL],
+      mentions: [`<@&${ROLE_MOD}>`, `<@&${ROLE_ALL}>`],
+      channelId: CHANNEL_AUDIT,
+      rollback: {
+        enabled: false,
+        attempted: false,
+        succeeded: false,
+        skippedReason: 'disabled',
+        commands: [],
+        errors: [],
+      },
+    });
+    expect(alerts[0]?.timestamp).toBe(new Date(1_000_000).toISOString());
+    expect(manager.sent).toEqual([]);
+    guard.stop();
+  });
+
+  it('detects an unauthorized admin removal', async () => {
+    const { guard, manager, alerts } = setup();
+    manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1, ADMIN_2], removed: [ADMIN_2], current: [ADMIN_1] }),
+    );
+    await flush();
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      kind: 'unauthorized_admin_remove',
+      adminId: ADMIN_2,
+      action: 'admin_remove',
+    });
+    guard.stop();
+  });
+
+  it('excludes bot/approved admin additions and removals from alerts and updates expected state', async () => {
+    const { guard, manager, alerts } = setup();
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    guard.authorizeAdminChange('eu_1', { action: 'add', adminId: ADMIN_2.toLowerCase() });
+    manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1], added: [ADMIN_2], current: [ADMIN_1, ADMIN_2] }),
+    );
+    await flush();
+
+    expect(alerts).toEqual([]);
+    expect([...(guard.getExpectedAdminList('eu_1') ?? [])].sort()).toEqual(
+      [ADMIN_1, ADMIN_2].sort(),
+    );
+
+    guard.authorizeAdminChange('eu_1', { action: 'remove', adminId: ADMIN_1 });
+    manager.setServerState('eu_1', { admins: [ADMIN_2], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1, ADMIN_2], removed: [ADMIN_1], current: [ADMIN_2] }),
+    );
+    await flush();
+
+    expect(alerts).toEqual([]);
+    expect([...(guard.getExpectedAdminList('eu_1') ?? [])]).toEqual([ADMIN_2]);
+    expect(manager.sent).toEqual([]);
+    guard.stop();
+  });
+
+  it('treats an expired pending bot mutation as unauthorized', async () => {
+    const { guard, manager, alerts, advance } = setup({ pendingTtlMs: 1000 });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    guard.authorizeAdminChange('eu_1', { action: 'add', adminId: ADMIN_2 });
+    advance(1500);
+    manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1], added: [ADMIN_2], current: [ADMIN_1, ADMIN_2] }),
+    );
+    await flush();
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({ kind: 'unauthorized_admin_add', adminId: ADMIN_2 });
+    guard.stop();
+  });
+
+  it('rolls back an unauthorized admin addition via removeadmin and reports success', async () => {
+    const { guard, manager, alerts } = setup({ rollbackAdmins: true });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1], added: [ADMIN_2], current: [ADMIN_1, ADMIN_2] }),
+    );
+    await flush();
+
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `removeadmin ${ADMIN_2}` }]);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.rollback).toEqual({
+      enabled: true,
+      attempted: true,
+      succeeded: true,
+      skippedReason: null,
+      commands: [`removeadmin ${ADMIN_2}`],
+      errors: [],
+    });
+    expect([...(guard.getExpectedAdminList('eu_1') ?? [])]).toEqual([ADMIN_1]);
+    guard.stop();
+  });
+
+  it('rolls back an unauthorized admin removal via addadmin', async () => {
+    const { guard, manager, alerts } = setup({ rollbackAdmins: true });
+    manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1, ADMIN_2], removed: [ADMIN_2], current: [ADMIN_1] }),
+    );
+    await flush();
+
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `addadmin ${ADMIN_2}` }]);
+    expect(alerts[0]?.rollback.succeeded).toBe(true);
+    guard.stop();
+  });
+
+  it('reports rollback failures without crashing and keeps other servers working', async () => {
+    const manager = new FakeManager();
+    const eu = makeServer({
+      id: 'eu_1',
+      name: 'EU #1',
+      adminGuard: { rollbackCooldownMs: 0 },
+    });
+    const na = makeServer({
+      id: 'na_1',
+      name: 'NA #1',
+      adminGuard: { rollbackCooldownMs: 0 },
+    });
+    const alerts: AdminGuardAlert[] = [];
+    const guard = new AdminGuard({
+      config: makeConfig([eu, na], true),
+      manager: manager as unknown as AdminGuardManager,
+      alertSink: (alert) => {
+        alerts.push(alert);
+      },
+      timers: { now: () => 1_000_000 },
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    manager.setServerState('na_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    manager.setSendHandler('eu_1', () => 'Unknown command: removeadmin');
+    manager.setSendHandler('na_1', () => 'processed successfully');
+    guard.start();
+
+    manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({
+        serverId: 'eu_1',
+        previous: [ADMIN_1],
+        added: [ADMIN_2],
+        current: [ADMIN_1, ADMIN_2],
+      }),
+    );
+    manager.setServerState('na_1', { admins: [ADMIN_1, ADMIN_3], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({
+        serverId: 'na_1',
+        previous: [ADMIN_1],
+        added: [ADMIN_3],
+        current: [ADMIN_1, ADMIN_3],
+      }),
+    );
+    await flush();
+
+    expect(alerts).toHaveLength(2);
+    const euAlert = alerts.find((alert) => alert.serverId === 'eu_1');
+    const naAlert = alerts.find((alert) => alert.serverId === 'na_1');
+    expect(euAlert?.rollback).toMatchObject({
+      attempted: true,
+      succeeded: false,
+      errors: [expect.stringContaining('Unknown command')],
+    });
+    expect(naAlert?.rollback).toMatchObject({ attempted: true, succeeded: true, errors: [] });
+    expect(manager.sent).toEqual([
+      { serverId: 'eu_1', command: `removeadmin ${ADMIN_2}` },
+      { serverId: 'na_1', command: `removeadmin ${ADMIN_3}` },
+    ]);
+
+    // A throwing RCON command is also reported, not thrown.
+    manager.setSendHandler('eu_1', () => {
+      throw new Error('socket closed');
+    });
+    guard.setExpectedAdminList('eu_1', [ADMIN_1]);
+    manager.setServerState('eu_1', {
+      admins: [ADMIN_1, ADMIN_2, ADMIN_3],
+      lastConnectedAt: new Date(0),
+    });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({
+        serverId: 'eu_1',
+        previous: [ADMIN_1, ADMIN_2],
+        added: [ADMIN_3],
+        current: [ADMIN_1, ADMIN_2, ADMIN_3],
+      }),
+    );
+    await flush();
+    const failure = alerts.at(-1);
+    expect(failure?.serverId).toBe('eu_1');
+    expect(failure?.rollback).toMatchObject({
+      attempted: true,
+      succeeded: false,
+      errors: [expect.stringContaining('socket closed')],
+    });
+    guard.stop();
+  });
+
+  it('rate-limits rollback attempts per server', async () => {
+    const { guard, manager, alerts, advance } = setup({
+      rollbackAdmins: true,
+      servers: [
+        {
+          ...makeServer({
+            id: 'eu_1',
+            adminGuard: { rollbackCooldownMs: 5000, punishmentGraceMs: 0 },
+          }),
+        },
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1], added: [ADMIN_2], current: [ADMIN_1, ADMIN_2] }),
+    );
+    await flush();
+    expect(manager.sent).toHaveLength(1);
+
+    advance(1000);
+    manager.setServerState('eu_1', {
+      admins: [ADMIN_1, ADMIN_2, ADMIN_3],
+      lastConnectedAt: new Date(0),
+    });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({
+        previous: [ADMIN_1, ADMIN_2],
+        added: [ADMIN_3],
+        current: [ADMIN_1, ADMIN_2, ADMIN_3],
+      }),
+    );
+    await flush();
+
+    expect(manager.sent).toHaveLength(1);
+    expect(alerts.at(-1)?.rollback).toMatchObject({
+      attempted: false,
+      succeeded: false,
+      skippedReason: 'rate_limited',
+    });
+    guard.stop();
+  });
+
+  it('does not roll back on ambiguous live state or when disconnected', async () => {
+    const { guard, manager, alerts } = setup({ rollbackAdmins: true });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    // Event says [ADMIN_1, ADMIN_2], but live state still shows [ADMIN_1] -> ambiguous.
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1], added: [ADMIN_2], current: [ADMIN_1, ADMIN_2] }),
+    );
+    await flush();
+    expect(manager.sent).toEqual([]);
+    expect(alerts[0]?.rollback).toMatchObject({
+      attempted: false,
+      skippedReason: 'ambiguous_state',
+    });
+
+    guard.setExpectedAdminList('eu_1', [ADMIN_1]);
+    manager.setServerState('eu_1', { connected: false, admins: [ADMIN_1, ADMIN_2] });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1], added: [ADMIN_2], current: [ADMIN_1, ADMIN_2] }),
+    );
+    await flush();
+    expect(manager.sent).toEqual([]);
+    expect(alerts.at(-1)?.rollback).toMatchObject({
+      attempted: false,
+      skippedReason: 'not_connected',
+    });
+    guard.stop();
+  });
+
+  it('detects non-admin punishments and ignores authorized, bot, and console actions', async () => {
+    const { guard, manager, alerts } = setup({
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: { punishmentGraceMs: 0, punishmentDebounceMs: 0 },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    // Authorized admin -> ignored.
+    manager.emit('punishment', makePunishment({ adminId: ADMIN_1, adminName: 'Alice' }));
+    // Console identity -> ignored by default.
+    manager.emit('punishment', makePunishment({ adminId: 'RCON', adminName: 'RCON' }));
+    // Bot-issued punishment -> ignored via pending note.
+    guard.noteBotPunishment('eu_1', { action: 'ban', targetId: TARGET });
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, targetId: TARGET }));
+    // Non-admin punishment -> alert.
+    manager.emit(
+      'punishment',
+      makePunishment({
+        adminId: NON_ADMIN,
+        adminName: 'Evil (admin), *bold* @everyone',
+        action: 'mute',
+        targetId: TARGET,
+        durationMinutes: 30,
+        reason: 'bad @here',
+      }),
+    );
+    await flush();
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      kind: 'unauthorized_punishment',
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      adminId: NON_ADMIN,
+      adminName: 'Evil (admin), *bold* @everyone',
+      action: 'mute',
+      targetId: TARGET,
+      durationMinutes: 30,
+      reason: 'bad @here',
+      pingRoleIds: [ROLE_MOD, ROLE_ALL],
+    });
+    guard.stop();
+  });
+
+  it('applies punishment grace and duplicate debounce', async () => {
+    const { guard, manager, alerts, advance, now } = setup({
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: { punishmentGraceMs: 5000, punishmentDebounceMs: 1000 },
+        }),
+      ],
+    });
+    const connectedAt = new Date(now());
+    manager.setServerState('eu_1', {
+      admins: [ADMIN_1],
+      lastConnectedAt: connectedAt,
+    });
+    guard.start();
+
+    // Within grace window -> suppressed.
+    advance(1000);
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    expect(alerts).toEqual([]);
+
+    // After grace -> alert once.
+    advance(5000);
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    expect(alerts).toHaveLength(1);
+
+    // Duplicate inside debounce -> suppressed.
+    advance(100);
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    expect(alerts).toHaveLength(1);
+
+    // Different target is not debounced against same key? Same admin/action/target duplicates only.
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, targetId: ADMIN_3 }));
+    await flush();
+    expect(alerts).toHaveLength(2);
+    guard.stop();
+  });
+
+  it('rolls back unauthorized ban/mute punishments and suppresses the rollback echo', async () => {
+    const { guard, manager, alerts } = setup({
+      rollbackAdmins: true,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, action: 'ban' }));
+    await flush();
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `unban ${TARGET}` }]);
+    expect(alerts[0]?.rollback).toMatchObject({
+      enabled: true,
+      attempted: true,
+      succeeded: true,
+      commands: [`unban ${TARGET}`],
+    });
+
+    // Broadcast echo of the rollback unban from the bot/non-admin ID is suppressed.
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, action: 'unban' }));
+    await flush();
+    expect(alerts).toHaveLength(1);
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, action: 'mute' }));
+    await flush();
+    expect(manager.sent.at(-1)).toEqual({ serverId: 'eu_1', command: `unmute ${TARGET}` });
+    expect(alerts).toHaveLength(2);
+    guard.stop();
+  });
+
+  it('reports punishment rollback failures and skips unsupported or ambiguous rollbacks', async () => {
+    const { guard, manager, alerts } = setup({
+      rollbackAdmins: true,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    manager.setSendHandler('eu_1', () => 'Error: not banned');
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, action: 'ban' }));
+    await flush();
+    expect(alerts[0]?.rollback).toMatchObject({
+      attempted: true,
+      succeeded: false,
+      errors: [expect.stringContaining('not banned')],
+    });
+
+    // Kick has no safe rollback.
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, action: 'kick' }));
+    await flush();
+    expect(alerts.at(-1)?.rollback).toMatchObject({
+      attempted: false,
+      skippedReason: 'unsupported_action',
+    });
+    expect(manager.sent).toHaveLength(1);
+
+    // Live admin list out of sync with expected baseline -> ambiguous.
+    manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2], lastConnectedAt: new Date(0) });
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, action: 'mute' }));
+    await flush();
+    expect(alerts.at(-1)?.rollback).toMatchObject({
+      attempted: false,
+      skippedReason: 'ambiguous_state',
+    });
+    guard.stop();
+  });
+
+  it('stays inactive when server adminListSaving is disabled', async () => {
+    const { guard, manager, alerts } = setup({
+      rollbackAdmins: true,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminListSaving: false,
+          adminGuard: { punishmentGraceMs: 0, punishmentDebounceMs: 0, rollbackCooldownMs: 0 },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2], lastConnectedAt: new Date(0) });
+    manager.emit(
+      'adminListDiff',
+      makeDiff({ previous: [ADMIN_1], added: [ADMIN_2], current: [ADMIN_1, ADMIN_2] }),
+    );
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+    guard.stop();
+  });
+
+  it('uses explicit ping roles, ignored admins, and channel fallback from config', async () => {
+    const { guard, manager, alerts } = setup({
+      servers: [
+        {
+          ...makeServer({
+            id: 'eu_1',
+            logChannels: { punishments: CHANNEL_PUNISH },
+            adminGuard: {
+              pingRoles: [ROLE_ALL],
+              ignoredPunishmentAdmins: ['ConsoleBot'],
+              punishmentGraceMs: 0,
+              punishmentDebounceMs: 0,
+            },
+          }),
+        },
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, adminName: 'consolebot' }));
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, adminName: 'Evil' }));
+    await flush();
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      pingRoleIds: [ROLE_ALL],
+      mentions: [`<@&${ROLE_ALL}>`],
+      channelId: CHANNEL_PUNISH,
+    });
+    guard.stop();
+  });
+
+  it('defers punishment detection while the admin list is unknown, then re-checks', async () => {
+    const { guard, manager, alerts, advance, timers } = setup({
+      rollbackAdmins: true,
+      unknownAdminListRetryMs: 250,
+      unknownAdminListTimeoutMs: 5000,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', {
+      admins: [ADMIN_1],
+      adminsKnown: false,
+      lastConnectedAt: new Date(0),
+    });
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+    expect(timers.pendingCount()).toBe(1);
+
+    // Still unknown on the first retry: no alert and no rollback.
+    advance(250);
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    manager.setServerState('eu_1', {
+      admins: [ADMIN_1],
+      adminsKnown: true,
+      lastConnectedAt: new Date(0),
+    });
+    advance(250);
+    await flush();
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      kind: 'unauthorized_punishment',
+      adminId: NON_ADMIN,
+      rollback: {
+        attempted: true,
+        succeeded: true,
+        commands: [`unban ${TARGET}`],
+      },
+    });
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `unban ${TARGET}` }]);
+    guard.stop();
+  });
+
+  it('does not alert or roll back when isLiveAdmin returns null', async () => {
+    const { guard, manager, alerts, advance } = setup({
+      rollbackAdmins: true,
+      unknownAdminListRetryMs: 250,
+      unknownAdminListTimeoutMs: 5000,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    manager.setLiveAdminLookup('eu_1', null);
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    manager.setLiveAdminLookup('eu_1', undefined);
+    advance(250);
+    await flush();
+
+    expect(alerts).toHaveLength(1);
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `unban ${TARGET}` }]);
+    guard.stop();
+  });
+
+  it('drops a deferred punishment check after the unknown-list timeout', async () => {
+    const { guard, manager, alerts, advance, timers } = setup({
+      rollbackAdmins: true,
+      unknownAdminListRetryMs: 250,
+      unknownAdminListTimeoutMs: 500,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', {
+      admins: [ADMIN_1],
+      adminsKnown: false,
+      lastConnectedAt: new Date(0),
+    });
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    advance(250);
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    advance(250);
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+    expect(timers.pendingCount()).toBe(0);
+    guard.stop();
+  });
+
+  it('defers across reconnect until the admin list is known again', async () => {
+    const { guard, manager, alerts, advance } = setup({
+      rollbackAdmins: true,
+      unknownAdminListRetryMs: 250,
+      unknownAdminListTimeoutMs: 5000,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.setServerState('eu_1', { connected: false, adminsKnown: false });
+    manager.emit('stateChange', {
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      connected: false,
+      reconnected: false,
+      state: manager.getServerState('eu_1')!,
+    });
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    // Authenticated again, but the adminlist refresh for the new connection has not completed.
+    manager.setServerState('eu_1', {
+      connected: true,
+      adminsKnown: false,
+      admins: [ADMIN_1],
+      lastConnectedAt: new Date(0),
+    });
+    manager.emit('stateChange', {
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      connected: true,
+      reconnected: true,
+      state: manager.getServerState('eu_1')!,
+    });
+    advance(250);
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    manager.setServerState('eu_1', {
+      connected: true,
+      adminsKnown: true,
+      admins: [ADMIN_1],
+      lastConnectedAt: new Date(0),
+    });
+    advance(250);
+    await flush();
+    expect(alerts).toHaveLength(1);
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `unban ${TARGET}` }]);
+
+    // Authorized admin after reconnect is still ignored.
+    manager.emit('punishment', makePunishment({ adminId: ADMIN_1 }));
+    await flush();
+    expect(alerts).toHaveLength(1);
+    expect(manager.sent).toHaveLength(1);
+    guard.stop();
+  });
+
+  it('works with a live stateChange event and keeps per-server config isolated', async () => {
+    const { guard, manager, alerts } = setup({
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: { punishmentGraceMs: 1000, punishmentDebounceMs: 0 },
+        }),
+        makeServer({
+          id: 'na_1',
+          adminGuard: { punishmentGraceMs: 0, punishmentDebounceMs: 0 },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    manager.setServerState('na_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    const stateChange: ServerStateChangeEvent = {
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      connected: true,
+      reconnected: true,
+      state: manager.getServerState('eu_1')!,
+    };
+    manager.emit('stateChange', stateChange);
+    manager.emit('punishment', makePunishment({ serverId: 'eu_1', adminId: NON_ADMIN }));
+    manager.emit('punishment', makePunishment({ serverId: 'na_1', adminId: NON_ADMIN }));
+    await flush();
+
+    expect(alerts.map((alert) => alert.serverId)).toEqual(['na_1']);
+    guard.stop();
+  });
+
+  it('survives a throwing alert sink without affecting other servers', async () => {
+    const manager = new FakeManager();
+    const alerts: AdminGuardAlert[] = [];
+    let failNext = true;
+    const guard = new AdminGuard({
+      config: makeConfig(
+        [
+          makeServer({
+            id: 'eu_1',
+            adminGuard: { punishmentGraceMs: 0, punishmentDebounceMs: 0 },
+          }),
+          makeServer({
+            id: 'na_1',
+            adminGuard: { punishmentGraceMs: 0, punishmentDebounceMs: 0 },
+          }),
+        ],
+        false,
+      ),
+      manager: manager as unknown as AdminGuardManager,
+      alertSink: (alert) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error('discord unavailable');
+        }
+        alerts.push(alert);
+      },
+      timers: { now: () => 1_000_000 },
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    manager.setServerState('na_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ serverId: 'eu_1', adminId: NON_ADMIN }));
+    manager.emit('punishment', makePunishment({ serverId: 'na_1', adminId: NON_ADMIN }));
+    await flush();
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]?.serverId).toBe('na_1');
+    guard.stop();
+  });
+
+  it('formats alerts with role mentions and escaped user text', () => {
+    const mentions = buildRoleMentions([ROLE_MOD, 'not-a-snowflake', ROLE_MOD]);
+    expect(mentions).toEqual([`<@&${ROLE_MOD}>`]);
+    expect(escapeDiscordText('@everyone *bold* **x** `code`')).toBe(
+      '@\u200Beveryone \\*bold\\* \\*\\*x\\*\\* \\`code\\`',
+    );
+
+    const alert: AdminGuardAlert = {
+      kind: 'unauthorized_punishment',
+      serverId: 'eu_1',
+      serverName: 'EU *#1*',
+      adminId: NON_ADMIN,
+      adminName: '@everyone <@123> Evil',
+      action: 'ban',
+      timestamp: '2026-12-14T12:00:00.000Z',
+      targetId: TARGET,
+      targetName: 'Target _name_',
+      durationMinutes: 0,
+      reason: 'spam @here',
+      raw: 'raw',
+      pingRoleIds: [ROLE_MOD],
+      mentions,
+      channelId: null,
+      rollback: {
+        enabled: true,
+        attempted: true,
+        succeeded: false,
+        skippedReason: null,
+        commands: [`unban ${TARGET}`],
+        errors: ['Unknown command'],
+      },
+    };
+    const formatted = formatAdminGuardAlert(alert);
+    expect(formatted).toContain(`<@&${ROLE_MOD}>`);
+    expect(formatted).toContain('@\u200Beveryone');
+    expect(formatted).not.toContain('<@123>');
+    expect(formatted).toContain('EU \\*#1\\*');
+    expect(formatted).toContain('Rollback failed: Unknown command');
+  });
+
+  it('parses the optional adminGuard config block with defaults and rejects invalid values', () => {
+    const parsed = configSchema.safeParse({
+      discord: { guildId: '100000000000000001' },
+      servers: [
+        {
+          id: 'eu_1',
+          name: 'EU 1',
+          rcon: { host: '127.0.0.1', port: 27020 },
+          adminListSaving: true,
+          adminGuard: { punishmentDebounceMs: 1000 },
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.servers[0]?.adminGuard).toEqual({
+        pingRoles: [],
+        punishmentDebounceMs: 1000,
+        punishmentGraceMs: 2000,
+        ignoredPunishmentAdmins: ['RCON'],
+        rollbackCooldownMs: 5000,
+      });
+    }
+
+    const invalid = configSchema.safeParse({
+      discord: { guildId: '100000000000000001' },
+      servers: [
+        {
+          id: 'eu_1',
+          name: 'EU 1',
+          rcon: { host: '127.0.0.1', port: 27020 },
+          adminGuard: { punishmentDebounceMs: -1 },
+        },
+      ],
+    });
+    expect(invalid.success).toBe(false);
+  });
+});
