@@ -14,6 +14,7 @@ import {
   AdminIdentityError,
   canonicalKeyFromIds,
   cleanText,
+  copyAdminActionMetadata,
   fallbackCanonicalKey,
   normalizeCommand,
   normalizeDateValue,
@@ -396,6 +397,33 @@ interface InternalAuditBucket {
   date: string;
   count: number;
   sources: Set<AdminSource>;
+  latestAction?: AdminActionRecord;
+}
+
+function latestInvocation(
+  current: AdminActionRecord | undefined,
+  candidate: AdminActionRecord,
+): AdminActionRecord | undefined {
+  if (
+    candidate.lastCommand === undefined &&
+    candidate.lastTimestamp === undefined &&
+    candidate.lastSuccess === undefined &&
+    candidate.lastError === undefined
+  )
+    return current;
+  if (!current) return candidate;
+  const timestamp = (record: AdminActionRecord): number => {
+    const value = record.lastTimestamp?.getTime();
+    return value !== undefined && Number.isFinite(value) ? value : -Infinity;
+  };
+  const candidateTime = timestamp(candidate);
+  const currentTime = timestamp(current);
+  // Unknown timestamps sort before known invocations. Stable IDs break ties so query
+  // ordering cannot change the result. Keep one whole invocation, never mix old errors
+  // with a newer command or success flag.
+  return candidateTime > currentTime || (candidateTime === currentTime && candidate.id > current.id)
+    ? candidate
+    : current;
 }
 
 function auditBucketKey(adminKey: string, serverId: string, command: string, date: string): string {
@@ -613,6 +641,7 @@ export function createAdminIdentityService(
       if (existing) {
         existing.count += record.count;
         existing.sources.add(source);
+        existing.latestAction = latestInvocation(existing.latestAction, record);
       } else {
         actionBuckets.set(key, {
           adminKey: canonical.identity.canonicalKey,
@@ -622,6 +651,7 @@ export function createAdminIdentityService(
           date,
           count: record.count,
           sources: new Set<AdminSource>([source]),
+          latestAction: latestInvocation(undefined, record),
         });
       }
     }
@@ -1200,6 +1230,7 @@ export function createAdminIdentityService(
           command: bucket.command,
           date: bucket.date,
           count: bucket.count,
+          ...copyAdminActionMetadata(bucket.latestAction ?? {}),
         };
       };
 
