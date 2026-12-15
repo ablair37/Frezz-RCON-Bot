@@ -202,6 +202,68 @@ describe('GlobalPunishmentService.apply', () => {
     expect(t.sent).toEqual([]);
   });
 
+  it('rejects a missing ban/mute duration instead of sending a permanent one', async () => {
+    const t = setup();
+    await expect(
+      t.service.apply({ type: 'globalban', playFabId: PLAYER, admin: ADMIN }),
+    ).rejects.toThrow(/durationMinutes/);
+    await expect(
+      t.service.apply({ type: 'globalmute', playFabId: PLAYER, admin: ADMIN }),
+    ).rejects.toThrow(/durationMinutes/);
+    await expect(
+      t.service.syncFromServer({
+        sourceServerId: 'eu1',
+        action: 'ban',
+        playFabId: PLAYER,
+        admin: ADMIN,
+      }),
+    ).rejects.toThrow(/durationMinutes/);
+    expect(t.sent).toEqual([]);
+    expect(t.echoes).toEqual([]);
+  });
+
+  it('validates the admin identity before any RCON fan-out', async () => {
+    const t = setup();
+    for (const admin of [
+      { source: 'discord' as const },
+      { source: 'ingame' as const, name: 'x' },
+      {},
+    ]) {
+      await expect(
+        t.service.apply({ type: 'globalban', playFabId: PLAYER, durationMinutes: 5, admin }),
+      ).rejects.toThrow();
+      await expect(
+        t.service.syncFromServer({
+          sourceServerId: 'eu1',
+          action: 'ban',
+          playFabId: PLAYER,
+          durationMinutes: 5,
+          admin,
+        }),
+      ).rejects.toThrow();
+    }
+    expect(t.sent).toEqual([]);
+    expect(t.records).toEqual([]);
+  });
+
+  it('does not overwrite an active punishment of unknown length, and does not call it permanent', async () => {
+    const lookup: ActivePunishmentLookup = {
+      activeUntil: (_id, serverId) => Promise.resolve(serverId === 'eu1' ? 'unknown' : null),
+    };
+    const t = setup({ activeLookup: lookup });
+    const result = await t.service.apply({
+      type: 'globalban',
+      playFabId: PLAYER,
+      durationMinutes: 60,
+      admin: ADMIN,
+    });
+    expect(result.results.find((r) => r.serverId === 'eu1')).toMatchObject({
+      outcome: 'skipped',
+      skipReason: 'unknown_existing',
+    });
+    expect(t.sent.map((s) => s.serverId).sort()).toEqual(['eu2', 'na2']);
+  });
+
   it('reports applied-but-not-recorded', async () => {
     const t = setup({ recordFails: true });
     const result = await t.service.apply({
@@ -272,6 +334,8 @@ describe('helpers', () => {
     expect(outlasts(later, sooner)).toBe(true);
     expect(outlasts(sooner, later)).toBe(false);
     expect(outlasts(later, 'permanent')).toBe(false);
+    expect(outlasts('unknown', later)).toBe(true);
+    expect(outlasts('unknown', 'permanent')).toBe(false);
   });
 
   it('works out what a newest row means', () => {
@@ -280,7 +344,8 @@ describe('helpers', () => {
     expect(activeUntilFromRow({ type: 'unban', date }, NOW)).toBeNull();
     expect(activeUntilFromRow({ type: 'globalunmute', date }, NOW)).toBeNull();
     expect(activeUntilFromRow({ type: 'ban', date, durationMinutes: 0 }, NOW)).toBe('permanent');
-    expect(activeUntilFromRow({ type: 'globalban', date }, NOW)).toBe('permanent');
+    // #78: a missing duration is unknown, not permanent.
+    expect(activeUntilFromRow({ type: 'globalban', date }, NOW)).toBe('unknown');
     expect(activeUntilFromRow({ type: 'mute', date, durationMinutes: 10 }, NOW)).toBeNull();
     expect(activeUntilFromRow({ type: 'mute', date, durationMinutes: 60 }, NOW)).toEqual(
       new Date(NOW + 30 * 60_000),

@@ -8,7 +8,11 @@ import type {
   RecordPunishmentInput,
   RecordPunishmentResult,
 } from './types.js';
-import { normalizePlayFabId } from './validation.js';
+import {
+  PunishmentValidationError,
+  normalizePlayFabId,
+  parseAdminIdentifiers,
+} from './validation.js';
 
 /** Server id used for punishment rows that apply to every server. */
 export const GLOBAL_SERVER_ID = 'GLOBAL';
@@ -56,8 +60,12 @@ export interface GlobalPunishmentRecorder {
   registerExpectedEcho(input: ExpectedEchoInput): void;
 }
 
-/** When the player's current ban/mute on a server ends: a date, `'permanent'`, or null (none). */
-export type ActiveUntil = Date | 'permanent' | null;
+/**
+ * When the player's current ban/mute on a server ends: a date, `'permanent'` (an explicit 0
+ * duration), `'unknown'` (active row with no recorded duration; never treated as permanent,
+ * see #78), or null (none).
+ */
+export type ActiveUntil = Date | 'permanent' | 'unknown' | null;
 
 /** Finds the player's current ban or mute on a server (counting GLOBAL rows). */
 export interface ActivePunishmentLookup {
@@ -65,7 +73,8 @@ export interface ActivePunishmentLookup {
 }
 
 export type ServerOutcome = 'ok' | 'failed' | 'timeout' | 'skipped';
-export type SkipReason = 'ignores_global' | 'disconnected' | 'longer_existing' | 'source_server';
+export type SkipReason =
+  'ignores_global' | 'disconnected' | 'longer_existing' | 'unknown_existing' | 'source_server';
 
 export interface ServerResult {
   serverId: string;
@@ -91,7 +100,7 @@ export interface GlobalPunishmentInput {
   type: GlobalPunishmentType;
   playFabId: string;
   playerName?: string | null;
-  /** Minutes; 0 = permanent. Required for bans and mutes. */
+  /** Minutes; 0 = permanent. Required for bans and mutes (a missing value is rejected). */
   durationMinutes?: number;
   reason?: string | null;
   admin: AdminInput;
@@ -164,11 +173,14 @@ export function buildServerCommand(
   }
 }
 
-/** True when `existing` lasts longer than a new punishment ending at `newEnd`. */
+/**
+ * True when `existing` lasts (or may last) longer than a new punishment ending at `newEnd`. An
+ * active punishment of unknown length is kept unless the new one is permanent.
+ */
 export function outlasts(existing: ActiveUntil, newEnd: ActiveUntil): boolean {
   if (existing === null) return false;
-  if (existing === 'permanent') return newEnd !== 'permanent';
-  if (newEnd === 'permanent' || newEnd === null) return false;
+  if (existing === 'permanent' || existing === 'unknown') return newEnd !== 'permanent';
+  if (newEnd === 'permanent' || newEnd === 'unknown' || newEnd === null) return false;
   return existing.getTime() > newEnd.getTime();
 }
 
@@ -250,6 +262,7 @@ export class GlobalPunishmentService {
     const action = SERVER_ACTION[input.type];
     const playFabId = normalizePlayFabId(input.playFabId, 'playFabId');
     const duration = this.validateDuration(action, input.durationMinutes);
+    validateAdmin(input.admin);
     const reason = sanitizeRconText(input.reason, MAX_REASON_LENGTH);
 
     const results = await this.fanOut({
@@ -296,6 +309,7 @@ export class GlobalPunishmentService {
     if (!this.config.syncServerPunishments) return null;
     const playFabId = normalizePlayFabId(input.playFabId, 'playFabId');
     const duration = this.validateDuration(input.action, input.durationMinutes);
+    validateAdmin(input.admin);
     const results = await this.fanOut({
       action: input.action,
       echoType: GLOBAL_TYPE[input.action],
@@ -310,11 +324,13 @@ export class GlobalPunishmentService {
 
   private validateDuration(action: ServerAction, value: number | undefined): number | undefined {
     if (action === 'unban' || action === 'unmute') return undefined;
-    const duration = value ?? 0;
-    if (!Number.isInteger(duration) || duration < 0) {
-      throw new RangeError('durationMinutes must be a whole number of minutes, 0 or more');
+    // A missing duration must never silently become a permanent global punishment.
+    if (value === undefined || !Number.isInteger(value) || value < 0) {
+      throw new RangeError(
+        'durationMinutes is required: a whole number of minutes, 0 (permanent) or more',
+      );
     }
-    return duration;
+    return value;
   }
 
   private async fanOut(job: {
@@ -374,7 +390,8 @@ export class GlobalPunishmentService {
     if (this.activeLookup && (job.action === 'ban' || job.action === 'mute')) {
       const existing = await this.activeLookup.activeUntil(job.playFabId, server.id, job.action);
       if (outlasts(existing, newEnd)) {
-        return { ...base, outcome: 'skipped', skipReason: 'longer_existing' };
+        const skipReason = existing === 'unknown' ? 'unknown_existing' : 'longer_existing';
+        return { ...base, outcome: 'skipped', skipReason };
       }
     }
     try {
@@ -401,6 +418,30 @@ export class GlobalPunishmentService {
     }
     const detail = detailOf(text);
     return { ...base, outcome: 'ok', ...(detail ? { detail } : {}) };
+  }
+}
+
+/**
+ * Rejects an admin identity that `recordPunishment` would refuse, before anything is sent, so a
+ * punishment is never applied and then left unlogged.
+ */
+function validateAdmin(admin: AdminInput): void {
+  const parsed = parseAdminIdentifiers(admin);
+  const source =
+    parsed.source ??
+    (parsed.discordId !== undefined
+      ? 'discord'
+      : parsed.playFabId !== undefined
+        ? 'ingame'
+        : undefined);
+  if (!source) {
+    throw new PunishmentValidationError('Admin source or a PlayFab/Discord ID is required');
+  }
+  if (source === 'discord' && !parsed.discordId) {
+    throw new PunishmentValidationError('Discord-sourced admin identity requires discordId');
+  }
+  if ((source === 'ingame' || source === 'console') && !parsed.playFabId) {
+    throw new PunishmentValidationError(`${source}-sourced admin identity requires playFabId`);
   }
 }
 
@@ -440,6 +481,7 @@ export function formatGlobalResult(result: GlobalResult): string {
     ignores_global: 'skipped (ignores global punishments)',
     disconnected: 'skipped (not connected)',
     longer_existing: 'skipped (a longer one is already active)',
+    unknown_existing: 'skipped (one of unknown length is already active)',
     source_server: 'skipped (source server)',
   };
   const lines = [
@@ -462,7 +504,7 @@ export function formatGlobalResult(result: GlobalResult): string {
   return lines.join('\n');
 }
 
-type ActiveRow = { type: PunishmentType; date: Date; durationMinutes?: number };
+type ActiveRow = { type: PunishmentType; date: Date; durationMinutes?: number | null };
 
 /**
  * `ActivePunishmentLookup` backed by the `punishments` collection: the newest ban/unban (or
@@ -497,7 +539,9 @@ export function activeUntilFromRow(row: ActiveRow | null, now: number): ActiveUn
   if (!row) return null;
   if (row.type.startsWith('un') || row.type.startsWith('globalun')) return null;
   const duration = row.durationMinutes;
-  if (duration === undefined || duration === 0) return 'permanent';
+  // Only an explicit 0 is permanent (#78); a missing duration is unknown.
+  if (duration === 0) return 'permanent';
+  if (duration === undefined || duration === null) return 'unknown';
   const end = new Date(new Date(row.date).getTime() + duration * 60_000);
   return end.getTime() > now ? end : null;
 }
