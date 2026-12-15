@@ -58,7 +58,7 @@ function wire() {
     manager: { getOnlinePlayers, send },
     punishments: {
       recordPunishment,
-      registerExpectedEcho: () => ({ cancel: () => true, consumed: false }),
+      registerExpectedEcho: () => () => undefined,
     },
   });
   setDefaultModerationAuditSink(() => undefined);

@@ -496,30 +496,6 @@ describe('PunishmentService echo deduplication', () => {
     await service.flush();
   });
 
-  it('cancels only the registration it was returned for', async () => {
-    const { service, store } = createHarness();
-    const register = () =>
-      service.registerExpectedEcho({
-        serverId: 'eu_1',
-        type: 'ban',
-        targetId: PLAYER_ID_B,
-        admin: { source: 'discord', playFabId: PLAYFAB_ADMIN },
-      });
-    const kept = register();
-    const cancelled = register();
-    expect(cancelled.cancel()).toBe(true);
-    expect(cancelled.cancel()).toBe(false);
-
-    expect(await service.handlePunishmentBroadcast('eu_1', broadcastEvent())).toEqual({
-      suppressed: true,
-    });
-    expect(kept.cancel()).toBe(false);
-    const second = await service.handlePunishmentBroadcast('eu_1', broadcastEvent());
-    expect(second.suppressed).toBe(false);
-    expect(store.punishments).toHaveLength(1);
-    await service.flush();
-  });
-
   it('does not block an unrelated server while an echo resolver lookup is held', async () => {
     const held = createDeferred<{ playFabId: string } | null>();
     let discordQueries = 0;

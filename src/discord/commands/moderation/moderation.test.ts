@@ -89,7 +89,7 @@ function harness(
     },
     registerExpectedEcho: (input) => {
       echoes.push(input);
-      return { cancel: () => true, consumed: false };
+      return () => undefined;
     },
   };
   return {
@@ -499,23 +499,17 @@ describe('expected echo with the real PunishmentService', () => {
     expect(store.punishments).toHaveLength(1);
   });
 
-  it('on a timeout after the broadcast already arrived, records the ban once as Discord', async () => {
+  it('cancels the echo when the connection drops mid-command, and says the outcome is unknown', async () => {
     const { service, store } = realService();
-    let broadcast: Promise<unknown> = Promise.resolve();
-    const manager = managerFor(async () => {
-      // The server acts and broadcasts, but the RCON reply is lost.
-      broadcast = service.handlePunishmentBroadcast('eu1', consoleBan());
-      await broadcast;
-      throw new RconTimeoutError('timed out');
-    });
+    const manager = managerFor(() => Promise.reject(new RconDisconnectedError('Socket closed')));
     const { replies } = await run(createBanCommand({ manager, punishments: service }), {
       player: BOB,
       duration: 5,
     });
-    expect(await broadcast).toEqual({ suppressed: true });
-    expect(lastText(replies)).toMatch(/^Done/);
+    expect(lastText(replies)).toMatch(/lost the connection before answering/);
+    const result = await service.handlePunishmentBroadcast('eu1', consoleBan());
+    expect(result.suppressed).toBe(false);
     expect(store.punishments).toHaveLength(1);
-    expect(store.punishments[0]?.admin.source).toBe('discord');
   });
 
   it('suppresses the echo of a successful ban and records it once', async () => {

@@ -256,21 +256,6 @@ export interface ExpectedEchoInput {
   ttlMs?: number;
 }
 
-/** Handle for one `registerExpectedEcho` call. */
-export interface ExpectedEchoRegistration {
-  /**
-   * Withdraws this registration only (not another one with the same key). Call it when the
-   * command is known not to have run, so a later real broadcast is not suppressed. Returns
-   * false when the echo was already consumed or expired.
-   */
-  cancel(): boolean;
-  /**
-   * True once a matching broadcast consumed (suppressed) this echo, i.e. the server reported
-   * doing the action. Lets a caller whose RCON reply timed out tell that the action happened.
-   */
-  readonly consumed: boolean;
-}
-
 export interface HandleBroadcastOptions {
   serverName?: string | null;
   /** Explicit admin source when the caller knows the origin (e.g. console vs in-game). */

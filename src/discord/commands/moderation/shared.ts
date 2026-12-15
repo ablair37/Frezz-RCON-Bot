@@ -4,7 +4,6 @@ import type { ServerConfig } from '../../../config/index.js';
 import { isValidPlayFabId, type PunishmentType } from '../../../db/models/index.js';
 import type {
   ExpectedEchoInput,
-  ExpectedEchoRegistration,
   RecordPunishmentInput,
   RecordPunishmentResult,
 } from '../../../features/moderation/index.js';
@@ -23,7 +22,8 @@ export interface ModerationManagerLike {
 /** The `PunishmentService` surface these commands use; `PunishmentService` satisfies it. */
 export interface PunishmentRecorderLike {
   recordPunishment(input: RecordPunishmentInput): Promise<RecordPunishmentResult>;
-  registerExpectedEcho(input: ExpectedEchoInput): ExpectedEchoRegistration;
+  /** Returns an idempotent cancel for this one registration. */
+  registerExpectedEcho(input: ExpectedEchoInput): () => void;
 }
 
 /** Audit record for actions with no target player (`/say`). */
@@ -331,18 +331,12 @@ function timeoutFor(deps: ModerationDeps, server: ServerConfig): number {
   return Number.isFinite(value) && value > 0 ? value : 5000;
 }
 
-export type SendResult =
-  | { ok: true; response: string }
-  /**
-   * `notRun`: the command certainly did not run (never sent, or the server refused it).
-   * False when it may have run (timeout, connection dropped while waiting for the reply).
-   */
-  | { ok: false; message: string; notRun: boolean };
+export type SendResult = { ok: true; response: string } | { ok: false; message: string };
 
 /**
  * True when a send error proves the command never reached the server: no connection, unknown
  * server, full queue, or a command the client refused to encode. A socket that drops while a
- * command is in flight is not proof, so it is treated as uncertain.
+ * command is in flight is not proof, so the reply says the outcome is unknown.
  */
 function sendErrorMeansNotRun(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -374,20 +368,17 @@ export async function sendChecked(
     if (name === 'RconTimeoutError' || /timed? ?out/i.test(text)) {
       return {
         ok: false,
-        notRun: false,
         message: `${safeText(server.name)} did not answer in time. Nothing was recorded; check before retrying.`,
       };
     }
     if (sendErrorMeansNotRun(error)) {
       return {
         ok: false,
-        notRun: true,
         message: `${safeText(server.name)} is not connected, so nothing was done.`,
       };
     }
     return {
       ok: false,
-      notRun: false,
       message: `${safeText(server.name)} lost the connection before answering. Nothing was recorded; check before retrying.`,
     };
   }
@@ -395,7 +386,6 @@ export async function sendChecked(
   if (isModerationFailureResponse(body)) {
     return {
       ok: false,
-      notRun: true,
       message: `${safeText(server.name)} refused it: ${safeText(body.slice(0, 300))}`,
     };
   }
@@ -460,10 +450,10 @@ export async function runTargetedAction(
   const admin = readAdmin(ctx);
 
   // Registered before sending: the broadcast can arrive before the RCON reply does.
-  let echo: ExpectedEchoRegistration | undefined;
+  let cancelEcho: (() => void) | undefined;
   if (spec.echoes) {
     try {
-      echo = punishments.registerExpectedEcho({
+      cancelEcho = punishments.registerExpectedEcho({
         serverId: server.id,
         type: spec.type,
         targetId: player.id,
@@ -475,14 +465,12 @@ export async function runTargetedAction(
   }
 
   const sent = await sendChecked(deps, manager, server, spec.buildCommand(player, ctx));
-  // A failed send must not leave the echo behind: it would suppress (and lose) a later real
-  // broadcast of the same action. When the outcome is uncertain (timeout, dropped connection)
-  // the echo tells us more: if the server's broadcast already consumed it, the action did
-  // happen and is recorded below; otherwise it is withdrawn so that a late broadcast is
-  // recorded through the broadcast path instead of being suppressed.
-  const confirmedByBroadcast = !sent.ok && !sent.notRun && echo?.consumed === true;
-  if (!sent.ok && !confirmedByBroadcast) {
-    echo?.cancel();
+  if (!sent.ok) {
+    // Nothing is recorded here, so the echo must not outlive the failure: it would suppress
+    // (and lose) a later real broadcast of the same action. After an uncertain outcome
+    // (timeout, dropped connection) a late broadcast is then recorded through the broadcast
+    // path. Same rule as the in-game moderation commands.
+    cancelEcho?.();
     await ctx.reply({ content: sent.message, components: [] });
     return;
   }
