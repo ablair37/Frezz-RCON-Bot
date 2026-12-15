@@ -22,6 +22,16 @@ export function addServerOption<T extends Pick<SlashCommandBuilder, 'addStringOp
   return builder;
 }
 
+/** Adds an optional `server` option. Its choices are filled from config at registration. */
+export function addOptionalServerOption<T extends Pick<SlashCommandBuilder, 'addStringOption'>>(
+  builder: T,
+): T {
+  builder.addStringOption((option) =>
+    option.setName(SERVER_OPTION).setDescription('Server (optional)').setRequired(false),
+  );
+  return builder;
+}
+
 export class CommandRegistry {
   private readonly byName = new Map<string, SlashCommand>();
 

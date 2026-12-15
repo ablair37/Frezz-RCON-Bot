@@ -48,11 +48,13 @@ export {
 } from './link.js';
 export * from './owner/index.js';
 export {
+  addOptionalServerOption,
   addServerOption,
   CommandRegistry,
   registerGuildCommands,
   SERVER_OPTION,
 } from './registry.js';
+export { createKillstreaksCommand, type KillstreaksCommandSource } from './killstreaks.js';
 export { createRemoveAdminCommand, removeAdminCommand } from './removeadmin.js';
 export type {
   AutocompleteContext,
