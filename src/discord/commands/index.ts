@@ -15,6 +15,16 @@ import {
   serverCommand,
 } from './info/index.js';
 import { linkCommand } from './link.js';
+import {
+  banCommand,
+  kickCommand,
+  killCommand,
+  muteCommand,
+  renameCommand,
+  sayCommand,
+  unbanCommand,
+  unmuteCommand,
+} from './moderation/index.js';
 import { rconCommand } from './owner/index.js';
 import { removeAdminCommand } from './removeadmin.js';
 import type { SlashCommand } from './types.js';
@@ -67,6 +77,7 @@ export {
   type KillstreaksCommandSource,
 } from './killstreaks.js';
 export { createRemoveAdminCommand, removeAdminCommand } from './removeadmin.js';
+export * from './moderation/index.js';
 export type {
   AutocompleteContext,
   CommandContext,
@@ -94,4 +105,12 @@ export const commands: readonly SlashCommand[] = [
   infoCommand,
   pingCommand,
   rconCommand,
+  banCommand,
+  kickCommand,
+  muteCommand,
+  unbanCommand,
+  unmuteCommand,
+  killCommand,
+  renameCommand,
+  sayCommand,
 ];
