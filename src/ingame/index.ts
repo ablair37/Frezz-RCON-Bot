@@ -44,6 +44,10 @@ export {
 export { registerKillstreakCommands, type KillstreakCommandRegistrar } from './commands/index.js';
 export {
   registerUtilityCommands,
+  registerDefaultInGameCommands,
+  createInGameLinkCommand,
+  type DefaultInGameCommandOptions,
+  type InGameLinkOptions,
   createTimeleftCommand,
   createRequestAdminCommand,
   type AdminCallPayload,
