@@ -86,6 +86,8 @@ interface PendingPunishment {
 
 interface ServerState {
   resolved: ResolvedServer;
+  /** Changes on every disconnect/auth event, even when timestamps and admin IDs are identical. */
+  connectionGeneration: number;
   connectedAtMs: number | null;
   /** Authoritative admin list expected on the server; null until a baseline is known. */
   expected: Set<string> | null;
@@ -178,7 +180,9 @@ export class AdminGuard {
     const state = this.servers.get(payload.serverId);
     if (!state || !state.resolved.enabled) return;
     const seq = ++this.eventSeq;
+    const connectionGeneration = state.connectionGeneration;
     this.enqueue(payload.serverId, async () => {
+      if (state.connectionGeneration !== connectionGeneration) return;
       await this.processAdminListDiff(payload, seq);
     });
   };
@@ -195,6 +199,7 @@ export class AdminGuard {
   private readonly onStateChangeBound = (payload: ServerStateChangeEvent): void => {
     const state = this.servers.get(payload.serverId);
     if (!state || !state.resolved.enabled) return;
+    state.connectionGeneration += 1;
     if (payload.connected) {
       state.connectedAtMs = this.now();
       // Only trust the snapshot as a baseline once an adminlist refresh has succeeded.
@@ -241,6 +246,7 @@ export class AdminGuard {
           rollbackCooldownMs: settings?.rollbackCooldownMs ?? DEFAULT_ROLLBACK_COOLDOWN_MS,
         },
         connectedAtMs: null,
+        connectionGeneration: 0,
         expected: null,
         pendingMutations: [],
         pendingPunishments: [],
@@ -410,6 +416,7 @@ export class AdminGuard {
   ): Promise<void> {
     const state = this.servers.get(payload.serverId);
     if (!state) return;
+    const runId = this.runId;
     const now = this.now();
     this.prunePending(state, now);
 
@@ -474,6 +481,7 @@ export class AdminGuard {
     };
 
     for (const id of unauthorizedAdded) {
+      if (!this.running || this.runId !== runId) return;
       const rollback = rollbacks.get(id) ?? skippedReport(false, 'ambiguous_state');
       await this.sendAlert({
         ...base,
@@ -485,6 +493,7 @@ export class AdminGuard {
       });
     }
     for (const id of unauthorizedRemoved) {
+      if (!this.running || this.runId !== runId) return;
       const rollback = rollbacks.get(id) ?? skippedReport(false, 'ambiguous_state');
       await this.sendAlert({
         ...base,
@@ -505,6 +514,8 @@ export class AdminGuard {
     now: number,
   ): Promise<Map<string, AdminGuardRollbackReport>> {
     const reports = new Map<string, AdminGuardRollbackReport>();
+    const runId = this.runId;
+    const connectionGeneration = state.connectionGeneration;
     const enabled = state.resolved.rollbackEnabled;
 
     const fillSkipped = (report: AdminGuardRollbackReport): void => {
@@ -560,6 +571,49 @@ export class AdminGuard {
     ];
 
     for (const target of targets) {
+      if (
+        !this.running ||
+        this.runId !== runId ||
+        state.connectionGeneration !== connectionGeneration
+      ) {
+        reports.set(target.id, skippedReport(true, 'cancelled'));
+        continue;
+      }
+      // Every preceding send yielded. Fetch a fresh snapshot and approved state, not the
+      // original diff or a Set captured before a possible setExpectedAdminList() call.
+      const current = this.manager.getServerState(payload.serverId);
+      if (!current?.connected) {
+        reports.set(target.id, skippedReport(true, 'not_connected'));
+        continue;
+      }
+      if (current.lastConnectedAt?.getTime() !== live.lastConnectedAt?.getTime()) {
+        reports.set(target.id, skippedReport(true, 'cancelled'));
+        continue;
+      }
+      if (!current.adminsKnown || state.expected === null) {
+        reports.set(target.id, skippedReport(true, 'ambiguous_state', ['admin list is not known']));
+        continue;
+      }
+      const currentAdmins = normalizeIdSet(current.admins);
+      const stillUnauthorized =
+        target.unauthorized === 'add'
+          ? currentAdmins.has(target.id) && !state.expected.has(target.id)
+          : !currentAdmins.has(target.id) && state.expected.has(target.id);
+      const approvedSinceDiff = state.pendingMutations.some(
+        (entry) =>
+          entry.action === target.unauthorized &&
+          entry.adminId === target.id &&
+          entry.expiresAt > this.now(),
+      );
+      if (!stillUnauthorized || approvedSinceDiff) {
+        reports.set(
+          target.id,
+          skippedReport(true, 'ambiguous_state', [
+            'target state or authorization changed since diff',
+          ]),
+        );
+        continue;
+      }
       if (!isValidAdminGuardId(target.id)) {
         reports.set(
           target.id,

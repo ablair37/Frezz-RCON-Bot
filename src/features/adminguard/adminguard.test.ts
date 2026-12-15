@@ -1227,3 +1227,147 @@ describe('AdminGuard', () => {
     expect(invalid.success).toBe(false);
   });
 });
+
+describe('AdminGuard batch rollback lifecycle', () => {
+  async function heldBatch(removal = false) {
+    const h = setup({ rollbackAdmins: true });
+    const baseline = removal ? [ADMIN_1, ADMIN_2, ADMIN_3] : [ADMIN_1];
+    const observed = removal ? [ADMIN_1] : [ADMIN_1, ADMIN_2, ADMIN_3];
+    h.manager.setServerState('eu_1', { admins: baseline });
+    h.guard.start();
+    let finish!: (response: string) => void;
+    const first = new Promise<string>((resolve) => {
+      finish = resolve;
+    });
+    h.manager.setSendHandler('eu_1', () => (h.manager.sent.length === 1 ? first : 'OK'));
+    h.manager.setServerState('eu_1', { admins: observed });
+    h.manager.emit(
+      'adminListDiff',
+      makeDiff({
+        previous: baseline,
+        current: observed,
+        ...(removal ? { removed: [ADMIN_2, ADMIN_3] } : { added: [ADMIN_2, ADMIN_3] }),
+      }),
+    );
+    await flush();
+    expect(h.manager.sent).toHaveLength(1);
+    return { ...h, finish, observed };
+  }
+
+  function connection(h: Awaited<ReturnType<typeof heldBatch>>, connected: boolean): void {
+    h.manager.setServerState('eu_1', { connected, adminsKnown: connected, admins: h.observed });
+    h.manager.emit('stateChange', {
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      connected,
+      reconnected: connected,
+      state: h.manager.getServerState('eu_1')!,
+    });
+  }
+
+  it.each([false, true])('sends no next command after stop (restart = %s)', async (restart) => {
+    const h = await heldBatch();
+    h.guard.stop();
+    if (restart) h.guard.start();
+    h.finish('OK');
+    await flush();
+    expect(h.manager.sent).toEqual([{ serverId: 'eu_1', command: `removeadmin ${ADMIN_2}` }]);
+    expect(h.alerts).toEqual([]);
+    h.guard.stop();
+  });
+
+  it.each([false, true])(
+    'invalidates the batch on disconnect (reconnected = %s)',
+    async (reconnect) => {
+      const h = await heldBatch();
+      connection(h, false);
+      if (reconnect) connection(h, true); // Same clock and admin IDs still mean a new connection.
+      h.finish('OK');
+      await flush();
+      expect(h.manager.sent).toHaveLength(1);
+      expect(h.alerts.find((a) => a.adminId === ADMIN_3)?.rollback.attempted).toBe(false);
+      h.guard.stop();
+    },
+  );
+
+  it('does not send another command if the live admin snapshot becomes unknown', async () => {
+    const h = await heldBatch();
+    h.manager.setServerState('eu_1', { adminsKnown: false });
+    h.finish('OK');
+    await flush();
+    expect(h.manager.sent).toHaveLength(1);
+    expect(h.alerts.find((a) => a.adminId === ADMIN_3)?.rollback.skippedReason).toBe(
+      'ambiguous_state',
+    );
+    h.guard.stop();
+  });
+
+  it.each([false, true])(
+    'respects a replaced approved baseline before the next command (removal = %s)',
+    async (removal) => {
+      const h = await heldBatch(removal);
+      h.guard.setExpectedAdminList('eu_1', removal ? [ADMIN_1, ADMIN_2] : [ADMIN_1, ADMIN_3]);
+      h.finish('OK');
+      await flush();
+      expect(h.manager.sent).toHaveLength(1);
+      expect(h.alerts.find((a) => a.adminId === ADMIN_3)?.rollback.attempted).toBe(false);
+      h.guard.stop();
+    },
+  );
+
+  it.each([false, true])(
+    'respects an approved mutation recorded while the first send is pending (removal = %s)',
+    async (removal) => {
+      const h = await heldBatch(removal);
+      h.guard.authorizeAdminChange('eu_1', {
+        action: removal ? 'remove' : 'add',
+        adminId: ADMIN_3,
+      });
+      h.finish('OK');
+      await flush();
+      expect(h.manager.sent).toHaveLength(1);
+      h.guard.stop();
+    },
+  );
+
+  it.each([false, true])(
+    'does not repeat a target change already corrected in live state (removal = %s)',
+    async (removal) => {
+      const h = await heldBatch(removal);
+      h.manager.setServerState('eu_1', {
+        admins: removal ? [ADMIN_1, ADMIN_3] : [ADMIN_1, ADMIN_2],
+      });
+      h.finish('OK');
+      await flush();
+      expect(h.manager.sent).toHaveLength(1);
+      h.guard.stop();
+    },
+  );
+
+  it('continues valid remaining work after a refresh reflects its first rollback', async () => {
+    const h = await heldBatch();
+    h.manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_3] });
+    h.finish('OK');
+    await flush();
+    expect(h.manager.sent.map((s) => s.command)).toEqual([
+      `removeadmin ${ADMIN_2}`,
+      `removeadmin ${ADMIN_3}`,
+    ]);
+    expect(h.alerts.every((a) => a.rollback.succeeded)).toBe(true);
+    h.guard.stop();
+  });
+
+  it('drops queued diffs from the old connection before they can update the baseline', async () => {
+    const h = await heldBatch();
+    h.guard.authorizeAdminChange('eu_1', { action: 'add', adminId: NON_ADMIN });
+    h.manager.setServerState('eu_1', { admins: [...h.observed, NON_ADMIN] });
+    h.manager.emit('adminListDiff', makeDiff({ previous: h.observed, added: [NON_ADMIN] }));
+    connection(h, false);
+    connection(h, true);
+    h.finish('OK');
+    await flush();
+    expect(h.guard.getExpectedAdminList('eu_1')?.has(NON_ADMIN)).toBe(false);
+    expect(h.manager.sent).toHaveLength(1);
+    h.guard.stop();
+  });
+});

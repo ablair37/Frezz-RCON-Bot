@@ -10,7 +10,12 @@ export type AdminGuardManager = Pick<
 
 /** Why an automatic rollback was not attempted. */
 export type AdminGuardRollbackSkipReason =
-  'disabled' | 'not_connected' | 'ambiguous_state' | 'rate_limited' | 'unsupported_action';
+  | 'disabled'
+  | 'not_connected'
+  | 'ambiguous_state'
+  | 'rate_limited'
+  | 'unsupported_action'
+  | 'cancelled';
 
 export interface AdminGuardRollbackReport {
   /** Whether rollback is enabled by config for this server. */
