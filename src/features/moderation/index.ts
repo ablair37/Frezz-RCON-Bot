@@ -86,3 +86,18 @@ export {
   type LimitedAction,
   type PunishmentCounter,
 } from './ban-limits.js';
+export { ModerationPolicy, buildPolicyAuditPayload } from './policy.js';
+export { MongoModerationPolicyStore, PolicyAuditModel } from './policy-store.js';
+export { createPunishmentPolicyCheck, type PunishmentPolicyContext } from './policy-adapter.js';
+export { createPolicyWebhookPoster } from './policy-webhook.js';
+export type {
+  ModerationPolicyOptions,
+  ModerationPolicyRequest,
+  ModerationPolicyStore,
+  PolicyActor,
+  PolicyAuditEvent,
+  PolicyAuditPayload,
+  PolicyBarrier,
+  PolicyDecision,
+  PolicyTransaction,
+} from './policy-types.js';
