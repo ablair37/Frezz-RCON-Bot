@@ -690,11 +690,8 @@ export class AdminGuard {
     }
 
     const loweredId = adminId.toLowerCase();
-    const loweredName = adminName.toLowerCase();
-    if (
-      state.resolved.ignoredAdmins.has(loweredId) ||
-      state.resolved.ignoredAdmins.has(loweredName)
-    ) {
+    // Display names are player-controlled and cannot identify a trusted actor.
+    if (state.resolved.ignoredAdmins.has(loweredId)) {
       return;
     }
 

@@ -65,7 +65,7 @@ export interface AdminGuardServerSettings {
   punishmentDebounceMs?: number;
   /** Grace window after a server connects before flagging non-admin punishments (ms). */
   punishmentGraceMs?: number;
-  /** Admin IDs or names ignored as server/bot console identities (case-insensitive). */
+  /** Trusted actor IDs, including console IDs such as RCON (case-insensitive). Never display names. */
   ignoredPunishmentAdmins?: readonly string[];
   /** Minimum interval between rollback attempts per server (ms). */
   rollbackCooldownMs?: number;

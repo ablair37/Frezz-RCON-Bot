@@ -863,7 +863,7 @@ describe('AdminGuard', () => {
     manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
     guard.start();
 
-    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, adminName: 'consolebot' }));
+    manager.emit('punishment', makePunishment({ adminId: 'consolebot', adminName: 'Bot' }));
     manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, adminName: 'Evil' }));
     await flush();
 
@@ -873,6 +873,50 @@ describe('AdminGuard', () => {
       mentions: [`<@&${ROLE_ALL}>`],
       channelId: CHANNEL_PUNISH,
     });
+    guard.stop();
+  });
+
+  it.each([
+    { ignored: undefined, name: 'rCoN' },
+    { ignored: ['ConsoleBot'], name: 'consolebot' },
+    { ignored: [ADMIN_3.toLowerCase()], name: ADMIN_3 },
+  ])('does not exempt a player named $name', async ({ ignored, name }) => {
+    const { guard, manager, alerts } = setup({
+      rollbackAdmins: true,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+            ...(ignored ? { ignoredPunishmentAdmins: ignored } : {}),
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    // The configured identity itself is trusted even with a different display name.
+    manager.emit(
+      'punishment',
+      makePunishment({ adminId: ignored?.[0] ?? 'rcon', adminName: 'Trusted actor' }),
+    );
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, adminName: name }));
+    await flush();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      kind: 'unauthorized_punishment',
+      adminId: NON_ADMIN,
+      adminName: name,
+      rollback: { attempted: true, succeeded: true },
+    });
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `unban ${TARGET}` }]);
     guard.stop();
   });
 
