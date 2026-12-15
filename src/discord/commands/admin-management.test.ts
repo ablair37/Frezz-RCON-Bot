@@ -213,6 +213,7 @@ describe('admin management slash command registration', () => {
       'link',
       'ping',
       'players',
+      'rcon',
       'removeadmin',
       'server',
     ]);
