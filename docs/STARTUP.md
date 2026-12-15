@@ -18,8 +18,9 @@ Do not substitute the human issuing the command. If this setting is absent, comm
 need punishment echo correlation refuse to dispatch; the bot can still start.
 
 The registered `!link` adapter does not issue a verification code without private delivery.
-This startup does not invent a private RCON transport: use the Discord link flow, or provide
-a verified private-delivery integration before enabling in-game code issuance.
+This startup does not provide a private RCON transport. Authorized admin-managed linking
+remains available; self-service linking needs a verified private-delivery integration before
+in-game code issuance can be enabled.
 
 The shared moderation policy checks durations and admin limits before dispatch. Successful
 admin roster changes update only their approved delta in AdminGuard's trusted baseline.
