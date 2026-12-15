@@ -1,0 +1,714 @@
+import { EventEmitter } from 'node:events';
+import type { Logger } from 'pino';
+import type { ServerConfig } from '../config/index.js';
+import {
+  RconClient,
+  RconDisconnectedError,
+  parseBroadcast,
+  parsePlayerList,
+  parseServerInfo,
+  type NormalizedMatchState,
+  type RconClientOptions,
+  type RconClientState,
+  type SendOptions,
+} from '../rcon/index.js';
+import { isAliveFailureResponse, isListenFailureResponse, parseAdminList } from './parsers.js';
+import {
+  LISTEN_CHANNELS,
+  type ListenChannel,
+  type OnlinePlayer,
+  type RconClientFactory,
+  type RconClientLike,
+  type ServerConnectionOptions,
+  type ServerLiveState,
+  type ServerManagerEvents,
+  type TimerScheduler,
+} from './types.js';
+
+export const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
+
+const DEFAULT_TIMERS: TimerScheduler = {
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => clearTimeout(handle),
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clearInterval: (handle) => clearInterval(handle),
+};
+
+function defaultClientFactory(options: RconClientOptions): RconClientLike {
+  return new RconClient(options);
+}
+
+/**
+ * Manages one isolated RCON connection to a single Mordhau server, including:
+ * - Re-issuing `listen` subscriptions on every auth / reconnect
+ * - Parsing incoming broadcast lines into typed events
+ * - Tracking live state (players, admins, map, gamemode, match state, connection status)
+ * - Periodic keepalive + state refresh (with concurrency guard and admin-list diff emission)
+ * - Configurable server-down alert timer and recovery notification
+ */
+export class ServerConnection extends EventEmitter<ServerManagerEvents> {
+  readonly config: ServerConfig;
+
+  private readonly logger: Logger | undefined;
+  private readonly timers: TimerScheduler;
+  private readonly client: RconClientLike;
+  private readonly refreshIntervalMs: number;
+  private readonly keepaliveEnabled: boolean;
+  private readonly pingRoleIds: readonly string[];
+
+  private started = false;
+  private stopping = false;
+  private hasConnectedOnce = false;
+  private connected = false;
+  private authGeneration = 0;
+
+  private map: string | null = null;
+  private gamemode: string | null = null;
+  private hostname: string | null = null;
+  private maxPlayers: number | null = null;
+  private matchState: NormalizedMatchState | null = null;
+  private rawMatchState: string | null = null;
+  private players = new Map<string, OnlinePlayer>();
+  private admins = new Set<string>();
+  private adminsInitialized = false;
+  private subscribedChannels = new Set<ListenChannel>();
+
+  private lastConnectedAt: Date | null = null;
+  private lastDisconnectedAt: Date | null = null;
+  private downSince: Date | null = null;
+  private downReason: string | null = null;
+  private downAlertSent = false;
+
+  private downTimer: NodeJS.Timeout | null = null;
+  private refreshInterval: NodeJS.Timeout | null = null;
+  private refreshInFlight: Promise<void> | null = null;
+  private periodicTickInFlight = false;
+
+  private readonly onAuthenticatedBound: () => void;
+  private readonly onDisconnectBound: (reason: string) => void;
+  private readonly onBroadcastBound: (raw: string) => void;
+  private readonly onReconnectingBound: (attempt: number, delayMs: number) => void;
+  private readonly onErrorBound: (err: Error) => void;
+
+  constructor(options: ServerConnectionOptions) {
+    super();
+    this.config = options.config;
+    this.logger = options.logger?.child({ serverId: options.config.id });
+    this.timers = options.timers ?? DEFAULT_TIMERS;
+    this.refreshIntervalMs = options.refreshIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS;
+    this.keepaliveEnabled = options.keepaliveEnabled ?? true;
+
+    const configuredPings = options.config.serverDown.pingRoles;
+    this.pingRoleIds =
+      configuredPings.length > 0 ? [...configuredPings] : [...(options.fallbackPingRoleIds ?? [])];
+
+    const factory: RconClientFactory = options.clientFactory ?? defaultClientFactory;
+    const clientOptions: RconClientOptions = {
+      ...options.rconOptions,
+      host: options.config.rcon.host,
+      port: options.config.rcon.port,
+      password: options.config.rcon.password,
+      commandTimeoutMs: options.config.rcon.commandTimeoutMs,
+    };
+    this.client = factory(clientOptions, options.config);
+
+    this.onAuthenticatedBound = () => {
+      void this.handleAuthenticated();
+    };
+    this.onDisconnectBound = (reason: string) => {
+      this.handleDisconnect(reason);
+    };
+    this.onBroadcastBound = (raw: string) => {
+      this.handleBroadcast(raw);
+    };
+    this.onReconnectingBound = (attempt: number, delayMs: number) => {
+      this.logger?.info({ attempt, delayMs }, 'Reconnecting to RCON server');
+    };
+    this.onErrorBound = (err: Error) => {
+      this.reportError(err, 'rcon');
+    };
+  }
+
+  get id(): string {
+    return this.config.id;
+  }
+
+  get name(): string {
+    return this.config.name;
+  }
+
+  get isConnected(): boolean {
+    return this.connected && this.client.isConnected;
+  }
+
+  get clientState(): RconClientState {
+    return this.client.state;
+  }
+
+  /** Returns a point-in-time snapshot of this server's live state. */
+  getState(): ServerLiveState {
+    return {
+      serverId: this.config.id,
+      serverName: this.config.name,
+      connected: this.connected,
+      clientState: this.client.state,
+      map: this.map,
+      gamemode: this.gamemode,
+      hostname: this.hostname,
+      maxPlayers: this.maxPlayers,
+      matchState: this.matchState,
+      rawMatchState: this.rawMatchState,
+      players: new Map(this.players),
+      admins: new Set(this.admins),
+      lastConnectedAt: this.lastConnectedAt,
+      lastDisconnectedAt: this.lastDisconnectedAt,
+      downSince: this.downSince,
+      downAlertSent: this.downAlertSent,
+      subscribedChannels: new Set(this.subscribedChannels),
+    };
+  }
+
+  /** Returns a snapshot list of currently online players on this server. */
+  getOnlinePlayers(): OnlinePlayer[] {
+    return [...this.players.values()];
+  }
+
+  /** Returns an online player by PlayFab ID if present on this server. */
+  getOnlinePlayer(playFabId: string): OnlinePlayer | undefined {
+    return this.players.get(playFabId);
+  }
+
+  /** Returns a copy of the live cached admin PlayFab/Steam IDs. */
+  getAdmins(): Set<string> {
+    return new Set(this.admins);
+  }
+
+  /** Checks whether a PlayFab/Steam ID is present in the live admin list. */
+  isLiveAdmin(playFabId: string): boolean {
+    return this.admins.has(playFabId);
+  }
+
+  /** Sends an RCON command directly to this server's client. */
+  send(command: string, options?: SendOptions): Promise<string> {
+    if (this.stopping || !this.started) {
+      return Promise.reject(new RconDisconnectedError(`Server "${this.config.id}" is not started`));
+    }
+    return this.client.send(command, options);
+  }
+
+  /**
+   * Starts connecting to the RCON server.
+   * Rejects only on misuse; connection failures are logged/emitted and handled by RCON reconnect
+   * so one unreachable server never prevents other servers from starting.
+   */
+  async start(): Promise<void> {
+    if (this.started) {
+      return;
+    }
+    this.started = true;
+    this.stopping = false;
+
+    this.client.on('authenticated', this.onAuthenticatedBound);
+    this.client.on('disconnect', this.onDisconnectBound);
+    this.client.on('broadcast', this.onBroadcastBound);
+    this.client.on('reconnecting', this.onReconnectingBound);
+    this.client.on('error', this.onErrorBound);
+
+    try {
+      await this.client.connect();
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.reportError(error, 'connect');
+      // If the client failed before ever firing disconnect (e.g., invalid password or immediate failure),
+      // ensure the down timer is armed so operators are alerted if the server stays unreachable.
+      if (!this.stopping && !this.connected && this.downSince === null) {
+        this.markDown(error.message);
+      }
+    }
+  }
+
+  /** Stops the server connection, clears all timers/intervals, and detaches listeners. */
+  async stop(): Promise<void> {
+    if (!this.started && this.stopping) {
+      return;
+    }
+    this.stopping = true;
+    this.started = false;
+    this.authGeneration += 1;
+
+    this.clearDownTimer();
+    this.clearRefreshInterval();
+
+    this.client.off('authenticated', this.onAuthenticatedBound);
+    this.client.off('disconnect', this.onDisconnectBound);
+    this.client.off('broadcast', this.onBroadcastBound);
+    this.client.off('reconnecting', this.onReconnectingBound);
+    this.client.off('error', this.onErrorBound);
+
+    this.connected = false;
+    this.downSince = null;
+    this.downReason = null;
+    this.downAlertSent = false;
+    this.subscribedChannels.clear();
+
+    try {
+      await this.client.disconnect();
+    } catch (err) {
+      this.reportError(err instanceof Error ? err : new Error(String(err)), 'disconnect');
+    }
+  }
+
+  /**
+   * Refreshes server info (`info`), player list (`playerlist`), and admin list (`adminlist`).
+   * Concurrent calls coalesce onto the in-flight refresh so overlapping ticks never pile up.
+   */
+  refreshState(): Promise<void> {
+    if (this.stopping || !this.connected) {
+      return Promise.resolve();
+    }
+    if (this.refreshInFlight) {
+      return this.refreshInFlight;
+    }
+    const gen = this.authGeneration;
+    const promise = this.runRefresh(gen).finally(() => {
+      if (this.refreshInFlight === promise) {
+        this.refreshInFlight = null;
+      }
+    });
+    this.refreshInFlight = promise;
+    return promise;
+  }
+
+  private async handleAuthenticated(): Promise<void> {
+    if (this.stopping) {
+      return;
+    }
+
+    const gen = ++this.authGeneration;
+    const isReconnect = this.hasConnectedOnce;
+    this.hasConnectedOnce = true;
+    this.connected = true;
+    this.subscribedChannels.clear();
+
+    const now = new Date(this.timers.now());
+    this.lastConnectedAt = now;
+
+    // Cancel pending down alert and emit serverUp if a down alert was previously dispatched.
+    const previousDownSince = this.downSince;
+    const wasDownAlertSent = this.downAlertSent;
+    this.clearDownTimer();
+    this.downSince = null;
+    this.downReason = null;
+    this.downAlertSent = false;
+
+    this.logger?.info({ reconnected: isReconnect }, 'Authenticated with RCON server');
+
+    this.emitSafe('stateChange', {
+      serverId: this.config.id,
+      serverName: this.config.name,
+      connected: true,
+      reconnected: isReconnect,
+      state: this.getState(),
+    });
+
+    if (wasDownAlertSent && previousDownSince) {
+      this.emitSafe('serverUp', {
+        serverId: this.config.id,
+        serverName: this.config.name,
+        downSince: previousDownSince,
+        recoveredAt: now,
+        downtimeMs: Math.max(0, now.getTime() - previousDownSince.getTime()),
+        channelId: this.config.serverDown.channel ?? null,
+        pingRoleIds: this.pingRoleIds,
+      });
+    }
+
+    await this.subscribeListenChannels(gen);
+    if (this.stopping || gen !== this.authGeneration || !this.connected) {
+      return;
+    }
+
+    await this.refreshState();
+    if (this.stopping || gen !== this.authGeneration || !this.connected) {
+      return;
+    }
+
+    this.startRefreshInterval();
+  }
+
+  private handleDisconnect(reason: string): void {
+    if (this.stopping) {
+      return;
+    }
+
+    this.authGeneration += 1;
+    this.clearRefreshInterval();
+    this.subscribedChannels.clear();
+
+    const wasConnected = this.connected;
+    this.connected = false;
+    this.lastDisconnectedAt = new Date(this.timers.now());
+
+    this.logger?.warn({ reason, wasConnected }, 'Disconnected from RCON server');
+
+    if (wasConnected) {
+      this.emitSafe('stateChange', {
+        serverId: this.config.id,
+        serverName: this.config.name,
+        connected: false,
+        reason,
+        reconnected: false,
+        state: this.getState(),
+      });
+    }
+
+    this.markDown(reason);
+  }
+
+  private markDown(reason: string): void {
+    if (this.stopping) {
+      return;
+    }
+    if (this.downSince === null) {
+      this.downSince = new Date(this.timers.now());
+      this.downReason = reason;
+    }
+    if (this.downAlertSent || this.downTimer !== null) {
+      return;
+    }
+
+    const afterMinutes = this.config.serverDown.afterMinutes;
+    const delayMs = afterMinutes * 60_000;
+
+    this.downTimer = this.timers.setTimeout(() => {
+      this.downTimer = null;
+      if (this.stopping || this.connected || this.downAlertSent || !this.downSince) {
+        return;
+      }
+      this.downAlertSent = true;
+      this.logger?.error(
+        {
+          downSince: this.downSince.toISOString(),
+          afterMinutes,
+          reason: this.downReason,
+        },
+        'Server down threshold reached',
+      );
+      this.emitSafe('serverDown', {
+        serverId: this.config.id,
+        serverName: this.config.name,
+        downSince: this.downSince,
+        afterMinutes,
+        channelId: this.config.serverDown.channel ?? null,
+        pingRoleIds: this.pingRoleIds,
+        reason: this.downReason,
+      });
+    }, delayMs);
+  }
+
+  private async subscribeListenChannels(gen: number): Promise<void> {
+    for (const channel of LISTEN_CHANNELS) {
+      if (this.stopping || gen !== this.authGeneration || !this.connected) {
+        return;
+      }
+      try {
+        const response = await this.client.send(`listen ${channel}`);
+        if (this.stopping || gen !== this.authGeneration) {
+          return;
+        }
+        if (isListenFailureResponse(response)) {
+          this.logger?.warn({ channel, response }, 'RCON listen subscription returned error reply');
+          this.reportError(
+            new Error(`listen ${channel} failed: ${response.trim()}`),
+            `listen:${channel}`,
+          );
+        } else {
+          this.subscribedChannels.add(channel);
+        }
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.reportError(error, `listen:${channel}`);
+        if (error instanceof RconDisconnectedError || !this.connected) {
+          return;
+        }
+      }
+    }
+  }
+
+  private async runRefresh(gen: number): Promise<void> {
+    if (this.stopping || gen !== this.authGeneration || !this.connected) {
+      return;
+    }
+
+    // 1. Server info (map, gamemode, hostname, maxPlayers)
+    try {
+      const infoRaw = await this.client.send('info');
+      if (this.stopping || gen !== this.authGeneration) return;
+      const parsed = parseServerInfo(infoRaw);
+      if (parsed.map !== null) this.map = parsed.map;
+      if (parsed.gamemode !== null) this.gamemode = parsed.gamemode;
+      if (parsed.serverName !== null) this.hostname = parsed.serverName;
+      if (parsed.maxPlayers !== null) this.maxPlayers = parsed.maxPlayers;
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.reportError(error, 'refresh:info');
+      if (error instanceof RconDisconnectedError || !this.connected) return;
+    }
+
+    // 2. Player list
+    try {
+      const playersRaw = await this.client.send('playerlist');
+      if (this.stopping || gen !== this.authGeneration) return;
+      const parsed = parsePlayerList(playersRaw);
+      const nextPlayers = new Map<string, OnlinePlayer>();
+      const now = new Date(this.timers.now());
+      for (const entry of parsed) {
+        const existing = this.players.get(entry.playFabId);
+        nextPlayers.set(entry.playFabId, {
+          playFabId: entry.playFabId,
+          name: entry.name || existing?.name || '',
+          ping: entry.ping,
+          team: entry.team,
+          joinedAt: existing?.joinedAt ?? now,
+        });
+      }
+      this.players = nextPlayers;
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.reportError(error, 'refresh:playerlist');
+      if (error instanceof RconDisconnectedError || !this.connected) return;
+    }
+
+    // 3. Admin list (and emit diff for downstream admin-list guard)
+    try {
+      const adminsRaw = await this.client.send('adminlist');
+      if (this.stopping || gen !== this.authGeneration) return;
+      const nextAdmins = parseAdminList(adminsRaw);
+      const previousAdmins = this.admins;
+      this.admins = nextAdmins;
+
+      if (this.adminsInitialized) {
+        const added: string[] = [];
+        const removed: string[] = [];
+        for (const id of nextAdmins) {
+          if (!previousAdmins.has(id)) added.push(id);
+        }
+        for (const id of previousAdmins) {
+          if (!nextAdmins.has(id)) removed.push(id);
+        }
+        if (added.length > 0 || removed.length > 0) {
+          this.emitSafe('adminListDiff', {
+            serverId: this.config.id,
+            serverName: this.config.name,
+            added,
+            removed,
+            current: new Set(nextAdmins),
+            previous: new Set(previousAdmins),
+          });
+        }
+      } else {
+        this.adminsInitialized = true;
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.reportError(error, 'refresh:adminlist');
+    }
+  }
+
+  private async runPeriodicTick(): Promise<void> {
+    if (this.stopping || !this.connected || this.periodicTickInFlight) {
+      return;
+    }
+    this.periodicTickInFlight = true;
+    try {
+      const gen = this.authGeneration;
+
+      if (this.keepaliveEnabled) {
+        try {
+          const reply = await this.client.send('alive');
+          if (this.stopping || gen !== this.authGeneration) return;
+          if (isAliveFailureResponse(reply)) {
+            this.logger?.warn({ reply }, 'Keepalive reported disconnected session; reconnecting');
+            await this.forceReconnect();
+            return;
+          }
+        } catch (err) {
+          const error = err instanceof Error ? err : new Error(String(err));
+          this.reportError(error, 'keepalive');
+          if (error instanceof RconDisconnectedError || !this.connected) return;
+        }
+      }
+
+      await this.refreshState();
+    } finally {
+      this.periodicTickInFlight = false;
+    }
+  }
+
+  private async forceReconnect(): Promise<void> {
+    if (this.stopping) return;
+    try {
+      await this.client.disconnect();
+    } catch {
+      // Ignore disconnect errors during forced recycle.
+    }
+    if (this.stopping) return;
+    this.handleDisconnect('keepalive failed');
+    try {
+      await this.client.connect();
+    } catch (err) {
+      this.reportError(err instanceof Error ? err : new Error(String(err)), 'reconnect');
+    }
+  }
+
+  private handleBroadcast(raw: string): void {
+    if (this.stopping) {
+      return;
+    }
+
+    const parsed = parseBroadcast(raw);
+
+    this.emitSafe('rawBroadcast', {
+      serverId: this.config.id,
+      serverName: this.config.name,
+      raw,
+      ...(parsed.type === 'unknown' ? { unknown: parsed } : {}),
+    });
+
+    switch (parsed.type) {
+      case 'chat':
+        this.emitSafe('chat', {
+          serverId: this.config.id,
+          serverName: this.config.name,
+          event: parsed,
+        });
+        break;
+
+      case 'login': {
+        if (parsed.action === 'in') {
+          const existing = this.players.get(parsed.playFabId);
+          const player: OnlinePlayer = {
+            playFabId: parsed.playFabId,
+            name: parsed.name || existing?.name || '',
+            ping: existing?.ping ?? null,
+            team: existing?.team ?? null,
+            joinedAt: existing?.joinedAt ?? new Date(this.timers.now()),
+          };
+          this.players.set(parsed.playFabId, player);
+          this.emitSafe('login', {
+            serverId: this.config.id,
+            serverName: this.config.name,
+            event: parsed,
+            player,
+          });
+        } else {
+          const existing = this.players.get(parsed.playFabId) ?? null;
+          this.players.delete(parsed.playFabId);
+          this.emitSafe('logout', {
+            serverId: this.config.id,
+            serverName: this.config.name,
+            event: parsed,
+            player: existing,
+          });
+        }
+        break;
+      }
+
+      case 'punishment':
+        this.emitSafe('punishment', {
+          serverId: this.config.id,
+          serverName: this.config.name,
+          event: parsed,
+        });
+        break;
+
+      case 'match_state': {
+        const previousState = this.matchState;
+        this.matchState = parsed.state;
+        this.rawMatchState = parsed.rawState;
+        this.emitSafe('matchstate', {
+          serverId: this.config.id,
+          serverName: this.config.name,
+          event: parsed,
+          previousState,
+        });
+        // Refresh map/players when a new match enters progress or starts waiting so currentMap stays fresh.
+        if (parsed.state === 'in_progress' || parsed.state === 'waiting_to_start') {
+          void this.refreshState();
+        }
+        break;
+      }
+
+      case 'killfeed':
+        this.emitSafe('killfeed', {
+          serverId: this.config.id,
+          serverName: this.config.name,
+          event: parsed,
+        });
+        break;
+
+      case 'unknown':
+        break;
+    }
+  }
+
+  private startRefreshInterval(): void {
+    this.clearRefreshInterval();
+    if (this.refreshIntervalMs <= 0 || this.stopping) {
+      return;
+    }
+    this.refreshInterval = this.timers.setInterval(() => {
+      void this.runPeriodicTick();
+    }, this.refreshIntervalMs);
+  }
+
+  private clearRefreshInterval(): void {
+    if (this.refreshInterval !== null) {
+      this.timers.clearInterval(this.refreshInterval);
+      this.refreshInterval = null;
+    }
+  }
+
+  private clearDownTimer(): void {
+    if (this.downTimer !== null) {
+      this.timers.clearTimeout(this.downTimer);
+      this.downTimer = null;
+    }
+  }
+
+  private reportError(error: Error, context: string): void {
+    this.logger?.error({ err: error, context }, 'Server connection error');
+    this.emitErrorSafe({
+      serverId: this.config.id,
+      serverName: this.config.name,
+      error,
+      context,
+    });
+  }
+
+  private emitSafe<K extends Exclude<keyof ServerManagerEvents, 'error'>>(
+    event: K,
+    ...args: ServerManagerEvents[K]
+  ): void {
+    const listeners = this.rawListeners(event);
+    for (const listener of listeners) {
+      try {
+        (listener as (...a: ServerManagerEvents[K]) => void).apply(this, args);
+      } catch (err) {
+        this.reportError(err instanceof Error ? err : new Error(String(err)), `listener:${event}`);
+      }
+    }
+  }
+
+  private emitErrorSafe(payload: ServerManagerEvents['error'][0]): void {
+    const listeners = this.rawListeners('error');
+    for (const listener of listeners) {
+      try {
+        listener.call(this, payload);
+      } catch {
+        // Never allow a throwing error listener to crash event dispatch.
+      }
+    }
+  }
+}
