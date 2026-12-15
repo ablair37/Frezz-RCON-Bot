@@ -3,13 +3,14 @@ import type { ServerChatEvent } from '../../servers/index.js';
 
 /**
  * Minimal `ServerManager` surface consumed by the chat relay.
- * `isLiveAdmin` is optional to ease test doubles; when absent (or throwing), only the
+ * `isLiveAdmin` is optional to ease test doubles; when absent, throwing, or returning
+ * `null` (adminlist unknown/disconnected on the current connection), only the
  * parser-provided `ADMIN` channel marks a message as admin chat.
  */
 export interface ChatRelayManager {
   on(event: 'chat', listener: (payload: ServerChatEvent) => void): unknown;
   off(event: 'chat', listener: (payload: ServerChatEvent) => void): unknown;
-  isLiveAdmin?(serverId: string, playFabId: string): boolean;
+  isLiveAdmin?(serverId: string, playFabId: string): boolean | null;
 }
 
 /** Per-server chat relay configuration derived from the app's `ServerConfig`. */

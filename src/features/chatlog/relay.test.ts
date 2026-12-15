@@ -14,6 +14,7 @@ import {
 class FakeChatManager implements ChatRelayManager {
   readonly emitter = new EventEmitter();
   private readonly admins = new Set<string>();
+  private readonly unknownServers = new Set<string>();
 
   on(event: 'chat', listener: (payload: ServerChatEvent) => void): this {
     if (event === 'chat') this.emitter.on(event, listener);
@@ -25,8 +26,19 @@ class FakeChatManager implements ChatRelayManager {
     return this;
   }
 
-  isLiveAdmin(serverId: string, playFabId: string): boolean {
+  isLiveAdmin(serverId: string, playFabId: string): boolean | null {
+    if (this.unknownServers.has(serverId)) {
+      return null;
+    }
     return this.admins.has(`${serverId}:${playFabId.toUpperCase()}`);
+  }
+
+  setAdminUnknown(serverId: string, unknown = true): void {
+    if (unknown) {
+      this.unknownServers.add(serverId);
+    } else {
+      this.unknownServers.delete(serverId);
+    }
   }
 
   setAdmin(serverId: string, playFabId: string, admin = true): void {
@@ -287,6 +299,27 @@ describe('ChatRelay', () => {
     expect(mock.calls[0]?.payload.content).toBe(
       '[Admin] [admin] EU #1 (eu_1) Mod: secret admin note',
     );
+    await relay.stop();
+  });
+
+  it('treats an unknown adminlist (isLiveAdmin null) as Player in non-admin channels', async () => {
+    const manager = new FakeChatManager();
+    manager.setAdmin('eu_1', PLAYFAB_ID_A);
+    manager.setAdminUnknown('eu_1');
+    const mock = createFetchMock(() => okResponse());
+    const relay = new ChatRelay({
+      config: { servers: [{ id: 'eu_1', name: 'EU #1', chatWebhookUrl: EU_URL }] },
+      manager,
+      fetch: mock.fetch,
+    });
+    await relay.start();
+
+    manager.emitChat(
+      makeChatEvent({ serverId: 'eu_1', serverName: 'EU #1', playFabId: PLAYFAB_ID_A }),
+    );
+    await relay.flush();
+
+    expect(mock.calls[0]?.payload.content).toBe('[Player] [say] EU #1 (eu_1) Alice: hello');
     await relay.stop();
   });
 

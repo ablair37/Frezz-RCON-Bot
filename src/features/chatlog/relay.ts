@@ -498,7 +498,7 @@ export class ChatRelay {
       return true;
     }
     try {
-      return this.manager.isLiveAdmin?.(payload.serverId, payload.event.playFabId) ?? false;
+      return this.manager.isLiveAdmin?.(payload.serverId, payload.event.playFabId) === true;
     } catch {
       return false;
     }
