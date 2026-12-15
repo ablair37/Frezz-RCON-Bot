@@ -92,6 +92,16 @@ export interface InGameModerationOptions {
 
 class InputError extends Error {}
 
+function supportedIdentity(id: string, role: 'target' | 'admin'): string {
+  try {
+    return normalizePlayFabId(id);
+  } catch {
+    throw new InputError(
+      `Unsupported ${role} identity: these commands require a PlayFab ID; SteamID64 conversion is unavailable. No action was sent.`,
+    );
+  }
+}
+
 function cleanText(value: string, maxLength = 200): string {
   const cleaned = value
     .replace(/[\p{Cc}\p{Cf};|]+/gu, ' ')
@@ -168,14 +178,17 @@ function resolveTarget(
   action: InGameModerationAction,
   query: string,
 ): { id: string; name: string } {
+  // Never reinterpret an unsupported full Steam ID as another player's display name.
+  if (/^\d{17}$/.test(query)) supportedIdentity(query, 'target');
   const players = options.manager
     .getOnlinePlayers(serverId)
-    .map((player) => ({ id: normalizePlayFabId(player.playFabId), name: player.name }));
+    .map((player) => ({ id: player.playFabId, name: player.name }));
   const result = resolvePlayer(query, players);
-  if (result.kind === 'exact') return result.player;
+  if (result.kind === 'exact')
+    return { id: supportedIdentity(result.player.id, 'target'), name: result.player.name };
   if (result.kind === 'id') {
     if (ONLINE_ONLY.has(action)) throw new InputError('That player is not online on this server.');
-    return { id: normalizePlayFabId(result.id), name: '' };
+    return { id: supportedIdentity(result.id, 'target'), name: '' };
   }
   if (result.kind === 'fuzzy') {
     throw new InputError(
@@ -247,7 +260,7 @@ export function createInGameModerationCommands(
     let adminId: string;
     try {
       parsed = parseAction(action, ctx.args);
-      adminId = normalizePlayFabId(ctx.playFabId);
+      adminId = supportedIdentity(ctx.playFabId, 'admin');
       target = resolveTarget(options, server.id, action, parsed.target);
     } catch (error) {
       await ctx.reply(

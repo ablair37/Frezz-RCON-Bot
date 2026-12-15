@@ -108,6 +108,58 @@ function harness(overrides: Partial<InGameModerationOptions> = {}) {
 }
 
 describe('in-game moderation execution', () => {
+  it.each(['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'] as const)(
+    '%s works for PlayFab players when a Steam player is also online',
+    async (action) => {
+      const h = harness();
+      h.players.eu!.push({ playFabId: '76561198012345678', name: 'Charlie' });
+      h.players.eu![0]!.playFabId = TARGET.toLowerCase();
+      await h.run(action, `Test Player${action === 'ban' || action === 'mute' ? ' -d 5' : ''}`);
+      expect(h.manager.send).toHaveBeenCalledOnce();
+      expect(h.punishments.recordPunishment).toHaveBeenCalledWith(
+        expect.objectContaining({ playerId: TARGET }),
+      );
+    },
+  );
+
+  it.each(['Charlie', '76561198012345678'])(
+    'rejects a selected Steam target clearly: %s',
+    async (query) => {
+      const h = harness();
+      h.players.eu!.push({ playFabId: '76561198012345678', name: 'Charlie' });
+      const ctx = await h.run('ban', `${query} -d 5`);
+      expect(ctx.reply).toHaveBeenCalledWith(
+        expect.stringContaining('Unsupported target identity'),
+      );
+      expect(h.manager.send).not.toHaveBeenCalled();
+      expect(h.punishments.recordPunishment).not.toHaveBeenCalled();
+      expect(h.punishments.registerExpectedEcho).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not reinterpret an offline Steam ID as a PlayFab player name', async () => {
+    const h = harness();
+    h.players.eu![0]!.name = '76561198012345678';
+    const ctx = await h.run('ban', '76561198012345678 -d 5');
+    expect(ctx.reply).toHaveBeenCalledWith(expect.stringContaining('Unsupported target identity'));
+    expect(h.manager.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'] as const)(
+    '%s rejects a live Steam admin clearly before dispatch',
+    async (action) => {
+      const h = harness();
+      h.manager.isLiveAdmin.mockReturnValue(true);
+      const ctx = context(`${TARGET}${action === 'ban' || action === 'mute' ? ' -d 5' : ''}`);
+      ctx.playFabId = '76561198012345678';
+      await h.commands.find((command) => command.name === action)!.handler(ctx);
+      expect(ctx.reply).toHaveBeenCalledWith(expect.stringContaining('Unsupported admin identity'));
+      expect(h.manager.send).not.toHaveBeenCalled();
+      expect(h.punishments.recordPunishment).not.toHaveBeenCalled();
+      expect(h.punishments.registerExpectedEcho).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ['ban', 'Test Player -d 15 -r random death matching', `ban ${TARGET} 15 random death matching`],
     ['kick', '"Test Player" -r "random death matching"', `kick ${TARGET} random death matching`],

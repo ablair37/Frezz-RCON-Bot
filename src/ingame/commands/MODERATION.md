@@ -26,6 +26,10 @@ unmute <exact online name or PlayFab ID> [-r reason]
   A full ID is always that identity, even if another player uses it as their name.
 - Kick and kill require the target online on the selected server. Ban, mute,
   unban, and unmute also accept a full offline PlayFab ID without a profile lookup.
+- The audit service requires PlayFab IDs for both target and requesting admin.
+  SteamID64 identities receive an explicit unsupported-identity reply before any
+  action; no Steam-to-PlayFab mapping is guessed. Unrelated Steam players in the
+  online list do not block commands for supported identities.
 - Only IDs enter target arguments. Reasons have controls and console separators
   removed and are bounded to 200 code points. Ban/kick send the reason to RCON;
   other actions retain it in the audit only. A missing reason is omitted.
