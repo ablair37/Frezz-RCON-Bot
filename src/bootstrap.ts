@@ -14,7 +14,15 @@ import { AdminService } from './features/admins/index.js';
 import { ChatRelay } from './features/chatlog/index.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
 import { KillstreakTracker } from './features/killstreaks/index.js';
-import { MongoModerationStore, PunishmentService } from './features/moderation/index.js';
+import {
+  MongoModerationStore,
+  PunishmentService,
+  ModerationPolicy,
+  MongoModerationPolicyStore,
+  createPunishmentPolicyCheck,
+  createPolicyWebhookPoster,
+  toBroadcastAction,
+} from './features/moderation/index.js';
 import {
   createDiscordStatusApi,
   MongoStatusMessageStore,
@@ -22,7 +30,11 @@ import {
 } from './features/status/index.js';
 import { MongoWhitelistStore, WhitelistService } from './features/whitelist/index.js';
 import { InGameCommandRouter } from './ingame/router.js';
-import { registerKillstreakCommands, registerUtilityCommands } from './ingame/commands/index.js';
+import {
+  registerKillstreakCommands,
+  registerUtilityCommands,
+  registerInGameModerationCommands,
+} from './ingame/commands/index.js';
 import { createPlayFabService } from './services/index.js';
 import {
   ServerManager,
@@ -138,6 +150,43 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     logger,
   });
   const router = new InGameCommandRouter({ config, manager, logger });
+  const policy = new ModerationPolicy({
+    limits: config.banLimits,
+    servers: config.servers,
+    roles: config.discord.roles,
+    identities: defaultAdminIdentityService,
+    store: new MongoModerationPolicyStore(),
+    logger,
+    getRoleIds: async (discordId) => {
+      const guild = await discord.client.guilds.fetch(config.discord.guildId);
+      const member = await guild.members.fetch({ user: discordId, force: true });
+      return [...member.roles.cache.keys()];
+    },
+    postAudit: createPolicyWebhookPoster((channelId) => resolveWebhook(channelId)),
+  });
+  registerInGameModerationCommands(router, {
+    config,
+    manager,
+    logger,
+    punishments: {
+      recordPunishment: punishments.recordPunishment.bind(punishments),
+      registerExpectedEcho(input) {
+        const cancel = punishments.registerExpectedEcho(input);
+        guard.noteBotPunishment(input.serverId, {
+          action: toBroadcastAction(input.type),
+          targetId: input.targetId,
+        });
+        return cancel;
+      },
+    },
+    getEchoAdmin(serverId) {
+      const actor = config.servers.find((server) => server.id === serverId)?.rcon.punishmentActor;
+      if (!actor)
+        throw new Error('Configure the verified RCON punishment actor before enabling moderation');
+      return { source: 'console', ...actor };
+    },
+    checkLimits: createPunishmentPolicyCheck(policy),
+  });
   registerUtilityCommands(router, manager, {
     config,
     logger,
@@ -242,7 +291,7 @@ export function createApplication(
   logger: Logger,
   deps: ApplicationDependencies = productionDependencies,
 ) {
-  const cleanup: { name: string; stop: () => unknown | Promise<unknown> }[] = [];
+  const cleanup: { name: string; stop: () => unknown }[] = [];
   let starting: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let stopRequested = false;

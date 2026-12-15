@@ -595,13 +595,24 @@ export class PunishmentService {
       const payload = buildPunishmentReport({ punishment, history, historyTotal });
       let delivered = false;
       if (this.reportSink) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          delivered = await this.reportSink(punishment, payload);
+          delivered = await Promise.race([
+            this.reportSink(punishment, payload),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error('Bot report delivery timed out')),
+                this.webhookTimeoutMs,
+              );
+            }),
+          ]);
         } catch (error) {
           this.logger.warn(
             { errorName: errorName(error) },
             'Bot report transport failed; trying webhook',
           );
+        } finally {
+          clearTimeout(timer);
         }
       }
       await Promise.all(

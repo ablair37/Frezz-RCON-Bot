@@ -1,0 +1,36 @@
+# Runtime startup
+
+`npm start` now loads configuration, connects MongoDB, registers Discord commands and logs in,
+attaches the in-game router and feature listeners, starts RCON, recovers admin activity,
+and starts status updates. PlayFab profile lookup is lazy and uses the configured custom ID.
+Chat webhooks are resolved once per configured channel; lookup failures are not cached.
+
+The runtime constructs the merged chat relay, status updater, killstreak tracker, admin guard,
+whitelist, admin management/activity, punishment service and moderation policy. Features use
+their existing per-server flags and channel settings. Features still in open PRs are not
+constructed by this change.
+
+## In-game moderation identity
+
+Set `servers[].rcon.punishmentActor` to the verified actor from that server's **bot-issued**
+punishment broadcast. It has a required `name` and optional `playFabId` / `discordId`.
+Do not substitute the human issuing the command. If this setting is absent, commands that
+need punishment echo correlation refuse to dispatch; the bot can still start.
+
+The shared moderation policy checks durations and admin limits before dispatch. Successful
+admin roster changes update only their approved delta in AdminGuard's trusted baseline.
+
+## Connections and shutdown
+
+MongoDB must support transactions (Atlas or a replica set), as required by the punishment
+counting store. Discord needs access to configured channels and webhook-management permission
+for chat and admin-call webhook channels. The RCON endpoints and credentials come from the
+validated configuration.
+
+SIGINT/SIGTERM stop status updates and RCON, detach listeners, stop feature services, drain
+pending punishment reports, clear shared command hooks, close Discord, and finally disconnect
+MongoDB. Partial startup follows the same cleanup path. A failed cleanup is logged and does
+not prevent later services from closing; the process handler still enforces its overall timeout.
+
+Tests substitute external I/O. No live database, Discord guild, PlayFab account or game server
+was contacted to validate this wiring. Deployment still needs a live smoke test.

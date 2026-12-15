@@ -286,6 +286,17 @@ const serverSchema = z.strictObject({
     host: z.string().min(1),
     port: z.number().int().min(1).max(65535),
     commandTimeoutMs: positiveInt.default(5000),
+    /** Verified actor from this server's bot-issued punishment broadcasts. */
+    punishmentActor: z
+      .strictObject({
+        name: z.string().trim().min(1).max(100),
+        playFabId: z
+          .string()
+          .regex(/^[0-9a-fA-F]{14,16}$/)
+          .optional(),
+        discordId: snowflake.optional(),
+      })
+      .optional(),
   }),
 
   ignoreGlobalPunishments: z.boolean().default(false),
