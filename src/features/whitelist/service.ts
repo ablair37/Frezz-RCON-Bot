@@ -81,6 +81,9 @@ export class WhitelistService {
   private readonly kickReason: string | undefined;
   private readonly defaultsByServer = new Map<string, ServerDefaults>();
   private started = false;
+  private generation = 0;
+  private readonly revisions = new Map<string, number>();
+  private readonly pendingWrites = new Map<string, number>();
   private readonly onLogin: (payload: ServerLoginEvent) => void;
 
   constructor(options: WhitelistServiceOptions) {
@@ -110,12 +113,14 @@ export class WhitelistService {
   /** Subscribes to ServerManager login events. Idempotent. */
   start(): void {
     if (this.started) return;
+    this.generation += 1;
     this.started = true;
     this.manager.on('login', this.onLogin);
   }
 
   /** Unsubscribes from ServerManager login events. */
   stop(): void {
+    this.generation += 1;
     if (!this.started) return;
     this.started = false;
     this.manager.off('login', this.onLogin);
@@ -127,6 +132,19 @@ export class WhitelistService {
       throw new WhitelistServerNotFoundError(serverId);
     }
     return defaults;
+  }
+
+  /** Invalidate decisions both when a write starts and when its result becomes visible. */
+  private async change<T>(serverId: string, operation: () => Promise<T>): Promise<T> {
+    const invalidate = () => this.revisions.set(serverId, (this.revisions.get(serverId) ?? 0) + 1);
+    invalidate();
+    this.pendingWrites.set(serverId, (this.pendingWrites.get(serverId) ?? 0) + 1);
+    try {
+      return await operation();
+    } finally {
+      invalidate();
+      this.pendingWrites.set(serverId, (this.pendingWrites.get(serverId) ?? 1) - 1);
+    }
   }
 
   private toView(serverId: string, record: WhitelistRecord | null): ServerWhitelist {
@@ -174,10 +192,12 @@ export class WhitelistService {
       addedAt: now,
       ...(actor ? { addedBy: actor } : {}),
     };
-    const { record, added } = await this.store.add(serverId, entry, {
-      now,
-      initialEnabled: defaults.enabled,
-    });
+    const { record, added } = await this.change(serverId, () =>
+      this.store.add(serverId, entry, {
+        now,
+        initialEnabled: defaults.enabled,
+      }),
+    );
     this.logger?.info({ serverId, playFabId: id, added }, 'Whitelist add');
     return { added, playFabId: id, whitelist: this.toView(serverId, record) };
   }
@@ -195,7 +215,9 @@ export class WhitelistService {
     this.getDefaults(serverId);
     const id = validatePlayFabId(playFabId);
     const now = this.clock();
-    const { record, removed } = await this.store.remove(serverId, id, now);
+    const { record, removed } = await this.change(serverId, () =>
+      this.store.remove(serverId, id, now),
+    );
     this.logger?.info({ serverId, playFabId: id, removed }, 'Whitelist remove');
     return { removed, playFabId: id, whitelist: this.toView(serverId, record) };
   }
@@ -203,7 +225,7 @@ export class WhitelistService {
   async clearPlayers(serverId: string): Promise<ClearPlayersResult> {
     this.getDefaults(serverId);
     const now = this.clock();
-    const { record, removed } = await this.store.clear(serverId, now);
+    const { record, removed } = await this.change(serverId, () => this.store.clear(serverId, now));
     this.logger?.info({ serverId, removed }, 'Whitelist clear');
     return { removed, whitelist: this.toView(serverId, record) };
   }
@@ -214,7 +236,9 @@ export class WhitelistService {
     options: EnableWhitelistOptions = {},
   ): Promise<EnableResult> {
     const defaults = this.getDefaults(serverId);
-    const record = await this.store.setEnabled(serverId, true, this.clock());
+    const record = await this.change(serverId, () =>
+      this.store.setEnabled(serverId, true, this.clock()),
+    );
     const whitelist = this.toView(serverId, record);
     const shouldKick = options.kickOnline ?? defaults.kickOnlineOnEnable;
     let enforcement: EnforcementResult | null = null;
@@ -235,7 +259,9 @@ export class WhitelistService {
   /** Disables the whitelist for one server. */
   async disableServer(serverId: string): Promise<ServerWhitelist> {
     this.getDefaults(serverId);
-    const record = await this.store.setEnabled(serverId, false, this.clock());
+    const record = await this.change(serverId, () =>
+      this.store.setEnabled(serverId, false, this.clock()),
+    );
     this.logger?.info({ serverId }, 'Whitelist disabled');
     return this.toView(serverId, record);
   }
@@ -271,12 +297,12 @@ export class WhitelistService {
    */
   async enforceOnline(serverId: string): Promise<EnforcementResult> {
     this.getDefaults(serverId);
+    const generation = this.generation;
     const state = await this.getWhitelist(serverId);
     if (!state.enabled) {
       return { serverId, checked: 0, kicked: [], failed: [] };
     }
 
-    const whitelisted = new Set(state.players.map((entry) => entry.playFabId));
     if (this.manager.refreshServer) {
       try {
         await this.manager.refreshServer(serverId);
@@ -288,40 +314,21 @@ export class WhitelistService {
       }
     }
 
-    const online = [...this.manager.getOnlinePlayers(serverId)];
+    const online = this.manager.getOnlinePlayers(serverId).map((player) => ({
+      ...player,
+      joinedAt: new Date(player.joinedAt),
+    }));
     const kicked: string[] = [];
     const failed: EnforcementResult['failed'] = [];
 
     for (const player of online) {
-      let id: string;
-      try {
-        id = validatePlayFabId(player.playFabId);
-      } catch (error) {
-        failed.push({ playFabId: player.playFabId, error: errorMessage(error) });
-        continue;
-      }
-      if (whitelisted.has(id)) continue;
-      const adminStatus = this.manager.isLiveAdmin(serverId, id);
-      if (adminStatus === true) continue;
-      if (adminStatus === null) {
-        this.logger?.warn(
-          { serverId, playFabId: id },
-          'Skipped whitelist kick because live admin status is unknown',
-        );
-        failed.push({ playFabId: id, error: 'admin status unknown' });
-        continue;
-      }
-      try {
-        await this.sendKick(serverId, id);
-        kicked.push(id);
-      } catch (error) {
-        const message = errorMessage(error);
-        this.logger?.error(
-          { err: error, serverId, playFabId: id },
-          'Failed to kick non-whitelisted online player',
-        );
-        failed.push({ playFabId: id, error: message });
-      }
+      if (generation !== this.generation) break;
+      const result = await this.checkPlayer(serverId, player, generation);
+      if (result.action === 'kicked') kicked.push(result.playFabId);
+      else if (result.action === 'failed')
+        failed.push({ playFabId: result.playFabId, error: result.error });
+      else if (result.action === 'admin-unknown')
+        failed.push({ playFabId: result.playFabId, error: 'admin status unknown' });
     }
 
     this.logger?.info(
@@ -336,8 +343,20 @@ export class WhitelistService {
     if (payload.event.action !== 'in') {
       return { action: 'ignored' };
     }
-    const { serverId } = payload;
-    const rawId = payload.player.playFabId;
+    return this.checkPlayer(
+      payload.serverId,
+      { ...payload.player, joinedAt: new Date(payload.player.joinedAt) },
+      this.generation,
+    );
+  }
+
+  private async checkPlayer(
+    serverId: string,
+    player: OnlinePlayer,
+    generation: number,
+  ): Promise<LoginCheckResult> {
+    const rawId = player.playFabId;
+    const revision = this.revisions.get(serverId) ?? 0;
 
     let state: ServerWhitelist;
     try {
@@ -349,6 +368,13 @@ export class WhitelistService {
         'Whitelist enabled check failed; allowing login',
       );
       return { action: 'failed', playFabId: rawId, error: message };
+    }
+    if (
+      generation !== this.generation ||
+      revision !== (this.revisions.get(serverId) ?? 0) ||
+      (this.pendingWrites.get(serverId) ?? 0) > 0
+    ) {
+      return { action: 'ignored' };
     }
     if (!state.enabled) {
       return { action: 'disabled' };
@@ -378,6 +404,12 @@ export class WhitelistService {
         );
         return { action: 'admin-unknown', playFabId };
       }
+      const current = this.manager
+        .getOnlinePlayers(serverId)
+        .find((entry) => entry.playFabId.toUpperCase() === playFabId);
+      if (!current || current.joinedAt.getTime() !== player.joinedAt.getTime())
+        return { action: 'ignored' };
+      // No asynchronous gap between the last state/session check and dispatch.
       await this.sendKick(serverId, playFabId);
       this.logger?.info({ serverId, playFabId }, 'Kicked non-whitelisted player on login');
       return { action: 'kicked', playFabId };
