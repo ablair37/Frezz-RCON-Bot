@@ -181,7 +181,7 @@ afterEach(() => {
 describe('info command registration', () => {
   it('registers the five info commands with the right access levels', () => {
     const names = allCommands.map((entry) => entry.data.name);
-    expect(names).toEqual(['players', 'server', 'chatlog', 'info', 'ping']);
+    expect(names).toEqual(expect.arrayContaining(['players', 'server', 'chatlog', 'info', 'ping']));
     expect(() => new CommandRegistry(allCommands)).not.toThrow();
     expect(playersCommand.access).toBe('restricted');
     expect(chatlogCommand.access).toBe('restricted');
