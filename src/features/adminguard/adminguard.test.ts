@@ -1482,6 +1482,34 @@ describe('AdminGuard reconnect reconciliation', () => {
     }
   }
 
+  it.each([false, true])(
+    'does not repeat alert-only notifications across reconnects (add follows reconnect: %s)',
+    async (addAfterReconnect) => {
+      const h = setup({ rollbackAdmins: false });
+      h.manager.setServerState('eu_1', { admins: [ADMIN_1] });
+      h.guard.start();
+      if (addAfterReconnect) reconnect(h);
+      h.manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2] });
+      h.manager.emit('adminListDiff', makeDiff({ previous: [ADMIN_1], added: [ADMIN_2] }));
+      await flush();
+      h.advance(250);
+      await flush();
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        reconnect(h);
+        h.advance(250);
+        await flush();
+      }
+      expect(h.alerts).toHaveLength(1);
+      expect(h.alerts[0]).toMatchObject({
+        adminId: ADMIN_2,
+        rollback: { skippedReason: 'disabled' },
+      });
+      expect(h.manager.sent).toEqual([]);
+      expect(h.timers.pendingCount()).toBe(0);
+      h.guard.stop();
+    },
+  );
+
   it('refreshes the stale reconnect snapshot without repeating a successful rollback or alert', async () => {
     const h = setup({ rollbackAdmins: true });
     h.manager.setServerState('eu_1', { admins: [ADMIN_1] });

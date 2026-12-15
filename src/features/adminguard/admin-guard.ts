@@ -370,7 +370,10 @@ export class AdminGuard {
     deadline = this.now() + this.unknownAdminListTimeoutMs,
   ): void {
     const serverId = state.resolved.config.id;
-    if (!this.running || this.reconnectChecks.has(serverId)) return;
+    // Alert-only mode already preserves queued diffs across reconnect. Rechecking its
+    // unchanged baseline would repeatedly ping for the same uncorrected admin change.
+    if (!this.running || !state.resolved.rollbackEnabled || this.reconnectChecks.has(serverId))
+      return;
     const generation = state.connectionGeneration;
     const handle = this.setTimer(
       () => {
@@ -437,6 +440,11 @@ export class AdminGuard {
                 state,
                 Math.min(this.unknownAdminListRetryMs, deadline - this.now()),
                 deadline,
+              );
+            } else {
+              this.logger?.warn(
+                { serverId },
+                'Reconnect reconciliation expired without a fresh settled admin snapshot',
               );
             }
             return;
