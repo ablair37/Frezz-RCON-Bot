@@ -31,6 +31,22 @@ export interface AutocompleteContext {
   servers: ServerConfig[];
 }
 
+export type CommandRejectionReason = 'wrong_guild' | 'unknown_server' | 'forbidden';
+
+/** Router-level rejection before `execute`, passed to a command's optional audit hook. */
+export interface CommandRejectionContext {
+  interaction: ChatInputCommandInteraction;
+  config: AppConfig;
+  logger: Logger;
+  reason: CommandRejectionReason;
+  /** User-facing message the router already decided to send. */
+  message: string;
+  /** Resolved server when known before the rejection. */
+  server?: ServerConfig;
+  /** Raw selected server option when available. */
+  requestedServerId?: string;
+}
+
 export interface SlashCommand {
   /** Slash command JSON, e.g. `new SlashCommandBuilder()...toJSON()`. `name` is the command name. */
   data: RESTPostAPIChatInputApplicationCommandsJSONBody;
@@ -44,6 +60,11 @@ export interface SlashCommand {
   /** Default `ephemeral`. Sensitive output (RCON, history) must stay ephemeral. */
   visibility?: 'ephemeral' | 'public';
   execute: (ctx: CommandContext) => Promise<void>;
+  /**
+   * Optional non-blocking hook for router-level rejections before `execute`. Never awaited for
+   * the user reply; failures are logged only. Must not send replies itself.
+   */
+  onRejected?: (ctx: CommandRejectionContext) => void | Promise<void>;
   /** Must return choices (max 25). The router always responds, with [] on error. */
   autocomplete?: (
     ctx: AutocompleteContext,

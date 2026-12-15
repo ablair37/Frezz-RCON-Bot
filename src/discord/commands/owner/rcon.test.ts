@@ -1,5 +1,6 @@
 import {
   MessageFlags,
+  REST,
   type ChatInputCommandInteraction,
   type Interaction,
   type InteractionEditReplyOptions,
@@ -9,19 +10,24 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig, ServerConfig } from '../../../config/index.js';
 import { AdminActionModel } from '../../../db/index.js';
 import { RconDisconnectedError, RconTimeoutError } from '../../../rcon/index.js';
-import { createInteractionHandler } from '../../router.js';
+import { createInteractionHandler, MESSAGES } from '../../router.js';
 import { commands as allCommands } from '../index.js';
 import { CommandRegistry } from '../registry.js';
 import type { CommandContext, SlashCommand } from '../types.js';
 import {
   buildAdminActionAuditUpdate,
   createAdminActionRconAuditStore,
+  createDiscordChannelAuditSink,
   createRconCommand,
+  formatRconAuditMessage,
   formatRconSuccessReply,
+  getDefaultRconAuditSink,
   getDefaultRconAuditStore,
   getDefaultRconServerManager,
+  getFallbackRconAuditSink,
   MAX_RCON_COMMAND_LENGTH,
   ownerDeniedMessage,
+  RCON_AUDIT_MESSAGE_LIMIT,
   RCON_AUDIT_TEXT_LIMIT,
   RCON_REPLY_LIMIT,
   redactSecrets,
@@ -202,11 +208,13 @@ afterEach(() => {
 });
 
 describe('/rcon command definition and registration', () => {
-  it('registers /rcon as restricted, ephemeral, with required server and command options', () => {
+  it('registers /rcon as public-router/ephemeral with strict owner check in execute', () => {
     expect(rconCommand.data.name).toBe('rcon');
-    expect(rconCommand.access).toBe('restricted');
+    // Public at the router so execute handles the owner-ID check and audits every member.
+    expect(rconCommand.access).toBe('public');
     expect(rconCommand.serverOption).toBe(true);
     expect(rconCommand.visibility).toBe('ephemeral');
+    expect(rconCommand.onRejected).toBeTypeOf('function');
 
     const options = rconCommand.data.options ?? [];
     const server = options.find((option) => option.name === 'server');
@@ -311,8 +319,8 @@ describe('/rcon owner-only access', () => {
       type: 'rcon',
       source: 'discord',
       serverId: 'eu_1',
-      serverName: null,
-      channelId: null,
+      serverName: 'EU #1',
+      channelId: AUDIT_CHANNEL,
       adminDiscordId: NON_OWNER_ID,
       adminName: 'intruder',
       outcome: 'denied',
@@ -332,6 +340,9 @@ describe('/rcon owner-only access', () => {
     expect(manager.send).not.toHaveBeenCalled();
     expect(text()).toBe(ownerDeniedMessage());
     expect(sinkEntries[0]).toMatchObject({
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      channelId: AUDIT_CHANNEL,
       outcome: 'denied',
       success: false,
       error: 'Owner Discord ID is not configured.',
@@ -370,6 +381,9 @@ describe('/rcon validation and server/manager resolution', () => {
     expect(text()).toContain('RCON failed');
     expect(text()).toContain(expectedError);
     expect(sinkEntries[0]).toMatchObject({
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      channelId: AUDIT_CHANNEL,
       outcome: 'invalid',
       success: false,
       error: expectedError,
@@ -527,6 +541,7 @@ describe('/rcon RCON error handling and secret redaction', () => {
     expect(entry?.response?.length).toBeLessThanOrEqual(RCON_AUDIT_TEXT_LIMIT);
     expect(entry?.response).not.toContain(RCON_PASSWORD);
     expect(entry?.response).not.toContain('\0');
+    expect(entry?.response).toContain('@\u200beveryone');
   });
 
   it('reports an empty RCON response clearly', async () => {
@@ -737,6 +752,115 @@ describe('/rcon formatting/reply helpers', () => {
   });
 });
 
+describe('/rcon Discord audit sink and production fallback', () => {
+  const entry: RconAuditEntry = {
+    type: 'rcon',
+    source: 'discord',
+    serverId: 'eu_1',
+    serverName: 'EU *1*',
+    channelId: AUDIT_CHANNEL,
+    adminKey: `discord:${OWNER_ID}`,
+    adminDiscordId: OWNER_ID,
+    adminName: 'owner_user',
+    command: 'say **hi** @here',
+    timestamp: CLOCK.toISOString(),
+    date: '2026-12-14',
+    outcome: 'error',
+    success: false,
+    error: '**boom** <@123456789012345678> @everyone',
+    response: `\`\`\`\n@everyone ${'y'.repeat(4000)}`,
+  };
+
+  it('formats Discord-safe audit messages with mention neutralization and length bound', () => {
+    const message = formatRconAuditMessage(entry);
+    expect(message.length).toBeLessThanOrEqual(RCON_AUDIT_MESSAGE_LIMIT);
+    expect(message).toContain('**RCON audit (error)**');
+    expect(message).not.toContain('@everyone');
+    expect(message).not.toContain('@here');
+    expect(message).not.toContain('<@123456789012345678>');
+    expect(message).toContain('@\u200beveryone');
+    expect(message).toContain('@\u200bhere');
+    expect(message).toContain('<\u200b@123456789012345678>');
+    expect(message).toContain('\\*\\*boom\\*\\*');
+    expect(formatRconAuditMessage(entry, 120).length).toBeLessThanOrEqual(120);
+  });
+
+  it('posts to the configured channel through REST with allowed_mentions parse []', async () => {
+    const post = vi.fn<(route: string, options: { body: unknown }) => Promise<unknown>>(() =>
+      Promise.resolve({}),
+    );
+    const sink = createDiscordChannelAuditSink({ post });
+    await sink(entry);
+    expect(post).toHaveBeenCalledWith(`/channels/${AUDIT_CHANNEL}/messages`, {
+      body: {
+        content: expect.stringContaining('say **hi**') as unknown,
+        allowed_mentions: { parse: [] },
+      },
+    });
+    const call = post.mock.calls[0];
+    const body = call?.[1].body as { content: string; allowed_mentions: { parse: string[] } };
+    expect(body.content).toContain('@\u200bhere');
+    expect(body.content).not.toContain('@everyone');
+    expect(body.content.length).toBeLessThanOrEqual(RCON_AUDIT_MESSAGE_LIMIT);
+    expect(body.allowed_mentions).toEqual({ parse: [] });
+  });
+
+  it('rejects when the server has no configured audit channel', async () => {
+    const post = vi.fn(() => Promise.resolve({}));
+    const sink = createDiscordChannelAuditSink({ post });
+    await expect(sink({ ...entry, channelId: null })).rejects.toThrow(
+      /No audit channel configured/,
+    );
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('caches the default Discord sink per token and returns undefined without one', () => {
+    expect(getFallbackRconAuditSink(undefined)).toBeUndefined();
+    expect(getFallbackRconAuditSink('   ')).toBeUndefined();
+    const first = getFallbackRconAuditSink('test-token-a');
+    const second = getFallbackRconAuditSink('test-token-a');
+    expect(first).toBeDefined();
+    expect(first).toBe(second);
+    expect(getFallbackRconAuditSink('test-token-b')).not.toBe(first);
+  });
+
+  it('uses a registered default sink when options.auditSink is omitted', async () => {
+    const audit = makeAuditCapture();
+    setDefaultRconAuditSink(audit.sink);
+    const manager = { send: vi.fn<RconServerManagerLike['send']>().mockResolvedValue('OK') };
+    const storeRecord = vi.fn<RconAuditStore['record']>();
+    await createRconCommand({
+      manager,
+      auditStore: { record: storeRecord },
+      now: () => new Date(CLOCK.getTime()),
+    }).execute(makeContext({ config: makeConfig({ ownerId: OWNER_ID }) }).ctx);
+    expect(getDefaultRconAuditSink()).toBe(audit.sink);
+    expect(audit.sinkEntries[0]?.outcome).toBe('success');
+    expect(storeRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it('production fallback posts to server.logChannels.audit when no sink is injected/configured', async () => {
+    const post = vi.spyOn(REST.prototype, 'post').mockResolvedValue({});
+    const manager = { send: vi.fn<RconServerManagerLike['send']>().mockResolvedValue('OK') };
+    const storeRecord = vi.fn<RconAuditStore['record']>();
+    await createRconCommand({
+      manager,
+      auditStore: { record: storeRecord },
+      now: () => new Date(CLOCK.getTime()),
+    }).execute(makeContext({ config: makeConfig({ ownerId: OWNER_ID }) }).ctx);
+    expect(post).toHaveBeenCalledWith(
+      `/channels/${AUDIT_CHANNEL}/messages`,
+      expect.objectContaining({
+        body: expect.objectContaining({
+          content: expect.stringContaining('RCON audit (success)') as unknown,
+          allowed_mentions: { parse: [] },
+        }) as unknown,
+      }),
+    );
+    expect(storeRecord).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('/rcon through the interaction router', () => {
   it('defers ephemerally and edits the ephemeral reply for the owner', async () => {
     const manager = { send: vi.fn<RconServerManagerLike['send']>().mockResolvedValue('OK') };
@@ -830,7 +954,186 @@ describe('/rcon through the interaction router', () => {
     expect(editReply).toHaveBeenCalledWith(
       expect.objectContaining({ content: ownerDeniedMessage() }),
     );
-    expect(audit.storeEntries[0]).toMatchObject({ outcome: 'denied', success: false });
+    expect(audit.sinkEntries[0]).toMatchObject({
+      outcome: 'denied',
+      success: false,
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      channelId: AUDIT_CHANNEL,
+    });
+    expect(audit.storeEntries[0]).toEqual(audit.sinkEntries[0]);
+  });
+
+  function rconRouterInteraction(options: {
+    userId: string;
+    username: string;
+    roles: string[];
+    server: string;
+    command?: string;
+    guildId?: string | null;
+  }) {
+    const fake = {
+      id: 'i1',
+      commandName: 'rcon',
+      guildId: options.guildId === undefined ? GUILD : options.guildId,
+      user: { id: options.userId, username: options.username },
+      member: { roles: options.roles },
+      options: {
+        getString: (name: string) =>
+          name === 'server' ? options.server : (options.command ?? 'say hello'),
+      },
+      isChatInputCommand: () => true,
+      isAutocomplete: () => false,
+      isMessageComponent: () => false,
+      inGuild: () => fake.guildId !== null,
+      deferReply: vi.fn(() => Promise.resolve()),
+      editReply: vi.fn(() => Promise.resolve()),
+      reply: vi.fn(() => Promise.resolve()),
+    };
+    return fake;
+  }
+
+  it('reaches execute (public router) for roleless non-owners, denying and auditing with server context', async () => {
+    const manager = { send: vi.fn<RconServerManagerLike['send']>() };
+    const audit = makeAuditCapture();
+    const command = createRconCommand({
+      manager,
+      auditSink: audit.sink,
+      auditStore: audit.store,
+    });
+    const interaction = rconRouterInteraction({
+      userId: NON_OWNER_ID,
+      username: 'random_member',
+      roles: [],
+      server: 'eu_1',
+    });
+    const handle = createInteractionHandler({
+      registry: new CommandRegistry([command]),
+      config: makeConfig({ ownerId: OWNER_ID }),
+      logger: pino({ level: 'silent' }),
+    });
+    await handle(interaction as unknown as Interaction);
+
+    expect(manager.send).not.toHaveBeenCalled();
+    expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: ownerDeniedMessage() }),
+    );
+    expect(audit.sinkEntries[0]).toMatchObject({
+      outcome: 'denied',
+      success: false,
+      adminDiscordId: NON_OWNER_ID,
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      channelId: AUDIT_CHANNEL,
+    });
+    expect(audit.storeEntries[0]).toEqual(audit.sinkEntries[0]);
+  });
+
+  it('allows the configured owner without any configured role', async () => {
+    const manager = { send: vi.fn<RconServerManagerLike['send']>().mockResolvedValue('OK') };
+    const audit = makeAuditCapture();
+    const command = createRconCommand({
+      manager,
+      auditSink: audit.sink,
+      auditStore: audit.store,
+    });
+    const interaction = rconRouterInteraction({
+      userId: OWNER_ID,
+      username: 'owner_user',
+      roles: [],
+      server: 'eu_1',
+    });
+    await createInteractionHandler({
+      registry: new CommandRegistry([command]),
+      config: makeConfig({ ownerId: OWNER_ID }),
+      logger: pino({ level: 'silent' }),
+    })(interaction as unknown as Interaction);
+    expect(manager.send).toHaveBeenCalledWith('eu_1', 'say hello', { timeoutMs: 2500 });
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining('OK') as unknown,
+        allowedMentions: { parse: [] },
+      }),
+    );
+    expect(audit.sinkEntries[0]?.outcome).toBe('success');
+  });
+
+  it('audits router-level unknown-server rejections for any member', async () => {
+    const manager = { send: vi.fn<RconServerManagerLike['send']>() };
+    const audit = makeAuditCapture();
+    const command = createRconCommand({
+      manager,
+      auditSink: audit.sink,
+      auditStore: audit.store,
+    });
+    const interaction = rconRouterInteraction({
+      userId: NON_OWNER_ID,
+      username: 'random_member',
+      roles: [],
+      server: 'missing_srv',
+      command: 'say hi',
+    });
+    await createInteractionHandler({
+      registry: new CommandRegistry([command]),
+      config: makeConfig({ ownerId: OWNER_ID }),
+      logger: pino({ level: 'silent' }),
+    })(interaction as unknown as Interaction);
+
+    expect(manager.send).not.toHaveBeenCalled();
+    expect(interaction.deferReply).not.toHaveBeenCalled();
+    expect(interaction.reply).toHaveBeenCalledWith({
+      content: MESSAGES.unknownServer,
+      flags: MessageFlags.Ephemeral,
+      allowedMentions: { parse: [] },
+    });
+    expect(audit.sinkEntries[0]).toMatchObject({
+      type: 'rcon',
+      outcome: 'invalid',
+      success: false,
+      error: MESSAGES.unknownServer,
+      serverId: 'missing_srv',
+      serverName: null,
+      channelId: null,
+      adminDiscordId: NON_OWNER_ID,
+      command: 'say hi',
+    });
+    expect(audit.storeEntries[0]).toEqual(audit.sinkEntries[0]);
+  });
+
+  it('audits router-level wrong-guild rejections through onRejected', async () => {
+    const manager = { send: vi.fn<RconServerManagerLike['send']>() };
+    const audit = makeAuditCapture();
+    const command = createRconCommand({
+      manager,
+      auditSink: audit.sink,
+      auditStore: audit.store,
+    });
+    const interaction = rconRouterInteraction({
+      userId: OWNER_ID,
+      username: 'owner_user',
+      roles: [OWNER_ROLE],
+      server: 'eu_1',
+      guildId: '999999999999999999',
+    });
+    await createInteractionHandler({
+      registry: new CommandRegistry([command]),
+      config: makeConfig({ ownerId: OWNER_ID }),
+      logger: pino({ level: 'silent' }),
+    })(interaction as unknown as Interaction);
+
+    expect(manager.send).not.toHaveBeenCalled();
+    expect(interaction.reply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: MESSAGES.wrongGuild }),
+    );
+    expect(audit.sinkEntries[0]).toMatchObject({
+      outcome: 'denied',
+      success: false,
+      error: MESSAGES.wrongGuild,
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      channelId: AUDIT_CHANNEL,
+    });
   });
 });
 

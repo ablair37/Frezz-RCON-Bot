@@ -1,4 +1,4 @@
-import { escapeCodeBlock, escapeInlineCode, escapeMarkdown } from 'discord.js';
+import { REST, Routes, escapeCodeBlock, escapeInlineCode, escapeMarkdown } from 'discord.js';
 import type { Logger } from 'pino';
 import type { AppConfig, ServerConfig } from '../../../config/index.js';
 import { AdminActionModel, isDatabaseConnected, isValidDiscordId } from '../../../db/index.js';
@@ -11,8 +11,15 @@ export const MAX_RCON_COMMAND_LENGTH = 1000;
 export const DEFAULT_RCON_TIMEOUT_MS = 5000;
 /** Discord chat message limit (safe margin below 2000 for code fences). */
 export const RCON_REPLY_LIMIT = 2000;
+/** Discord audit-channel message limit. */
+export const RCON_AUDIT_MESSAGE_LIMIT = 2000;
 /** Audit sink/store fields are bounded so a huge RCON reply cannot bloat the audit trail. */
 export const RCON_AUDIT_TEXT_LIMIT = 1000;
+
+/** Minimal Discord REST surface used to post an audit message to a configured channel. */
+export interface DiscordRestLike {
+  post(route: string, options: { body: unknown }): Promise<unknown>;
+}
 
 /** Minimal `ServerManager` surface consumed by `/rcon` (easy to fake in tests). */
 export interface RconServerManagerLike {
@@ -69,6 +76,7 @@ let defaultServerManager: RconServerManagerLike | undefined;
 let defaultAuditSink: RconAuditSink | undefined;
 let defaultAuditStore: RconAuditStore | undefined;
 let mongoAuditStore: RconAuditStore | undefined;
+let fallbackDiscordSink: { token: string; sink: RconAuditSink } | undefined;
 
 /** Composition-root hook: shared live `ServerManager` used by commands created without `manager`. */
 export function setDefaultRconServerManager(manager: RconServerManagerLike | undefined): void {
@@ -86,6 +94,20 @@ export function setDefaultRconAuditSink(sink: RconAuditSink | undefined): void {
 
 export function getDefaultRconAuditSink(): RconAuditSink | undefined {
   return defaultAuditSink;
+}
+
+/**
+ * Production fallback audit sink: posts to each server's configured `logChannels.audit`
+ * channel through Discord REST. Cached per bot token; when no token is available the command
+ * logs the audit entry through the command logger (never silently drops it).
+ */
+export function getFallbackRconAuditSink(token: string | undefined): RconAuditSink | undefined {
+  const trimmed = token?.trim();
+  if (!trimmed) return undefined;
+  if (fallbackDiscordSink?.token !== trimmed) {
+    fallbackDiscordSink = { token: trimmed, sink: createDiscordRconAuditSink(trimmed) };
+  }
+  return fallbackDiscordSink.sink;
 }
 
 /** Composition-root hook: shared audit store used by commands without `auditStore`. */
@@ -122,7 +144,10 @@ export function ownerDeniedMessage(): string {
   return 'You do not have permission to use this command. Only the bot owner may run /rcon.';
 }
 
-export function readOptionString(ctx: CommandContext, name: string): string | undefined {
+export function readOptionString(
+  ctx: Pick<CommandContext, 'interaction'>,
+  name: string,
+): string | undefined {
   try {
     const value = ctx.interaction.options.getString(name);
     return typeof value === 'string' ? value : undefined;
@@ -132,7 +157,9 @@ export function readOptionString(ctx: CommandContext, name: string): string | un
 }
 
 /** Resolves the selected server from the router context or the `server` option. */
-export function resolveRconServer(ctx: CommandContext): ServerConfig | undefined {
+export function resolveRconServer(
+  ctx: Pick<CommandContext, 'interaction' | 'config'> & { server?: ServerConfig },
+): ServerConfig | undefined {
   if (ctx.server) return ctx.server;
   const selected = readOptionString(ctx, 'server')?.trim();
   if (!selected) return undefined;
@@ -200,8 +227,13 @@ export function redactSecrets(text: string, secrets: readonly string[] = []): st
   );
 }
 
-function neutralizeMentions(text: string): string {
+export function neutralizeMentions(text: string): string {
   return text.replace(/@(everyone|here)\b/gi, '@\u200b$1').replace(/<(@[!&]?\d+)>/g, '<\u200b$1>');
+}
+
+/** Discord-safe text: markdown escaped and @everyone/@here/user mentions neutralized. */
+export function escapeDiscordText(text: string): string {
+  return neutralizeMentions(escapeMarkdown(text).replace(/~/g, '\\~').replace(/\|\|/g, '\\|\\|'));
 }
 
 function cleanControlChars(
@@ -245,7 +277,9 @@ export function sanitizeAuditText(
       : typeof raw === 'number' || typeof raw === 'boolean' || typeof raw === 'bigint'
         ? String(raw)
         : '';
-  const cleaned = cleanControlChars(redactSecrets(text, secrets)).replace(/\s+/g, ' ').trim();
+  const cleaned = neutralizeMentions(
+    cleanControlChars(redactSecrets(text, secrets)).replace(/\s+/g, ' ').trim(),
+  );
   return cleaned.length > limit ? `${cleaned.slice(0, Math.max(0, limit - 1))}…` : cleaned;
 }
 
@@ -253,10 +287,7 @@ export function sanitizeAuditText(
 export function sanitizeDiscordError(message: string, secrets: readonly string[] = []): string {
   const text = cleanControlChars(redactSecrets(message, secrets)).replace(/\s+/g, ' ').trim();
   const bounded = text.length > 500 ? `${text.slice(0, 499)}…` : text;
-  const escaped = escapeMarkdown(bounded || 'unknown error')
-    .replace(/~/g, '\\~')
-    .replace(/\|\|/g, '\\|\\|');
-  return neutralizeMentions(escaped);
+  return escapeDiscordText(bounded || 'unknown error');
 }
 
 /** Formats a successful sanitized RCON reply within Discord's message limit. */
@@ -267,8 +298,8 @@ export function formatRconSuccessReply(
   secrets: readonly string[] = [],
   limit = RCON_REPLY_LIMIT,
 ): string {
-  const header = `**RCON on ${escapeMarkdown(serverName)}**\nCommand: \`${escapeInlineCode(
-    redactSecrets(command, secrets),
+  const header = `**RCON on ${escapeDiscordText(serverName)}**\nCommand: \`${escapeInlineCode(
+    neutralizeMentions(redactSecrets(command, secrets)),
   )}\``;
   const sanitized = stripAnsiSequences(sanitizeRconOutput(rawOutput, secrets));
   const output =
@@ -308,6 +339,58 @@ export function formatRconErrorReply(
   secrets: readonly string[] = [],
 ): string {
   return `**RCON failed:** ${sanitizeDiscordError(errorMessage, secrets)}`;
+}
+
+/** Discord-safe audit-channel message for one RCON invocation (bounded to 2000 chars). */
+export function formatRconAuditMessage(
+  entry: RconAuditEntry,
+  limit = RCON_AUDIT_MESSAGE_LIMIT,
+): string {
+  const serverLabel = entry.serverName
+    ? `${escapeDiscordText(entry.serverName)} (${escapeInlineCode(entry.serverId)})`
+    : escapeInlineCode(entry.serverId);
+  const lines = [
+    `**RCON audit (${entry.outcome})**`,
+    `Server: ${serverLabel}`,
+    `Admin: ${escapeDiscordText(entry.adminName)} (\`${escapeInlineCode(entry.adminDiscordId)}\`)`,
+    `Command: \`${escapeInlineCode(neutralizeMentions(entry.command || '(empty)'))}\``,
+    `Time: ${escapeDiscordText(entry.timestamp)}`,
+  ];
+  if (entry.error) lines.push(`Error: ${escapeDiscordText(entry.error)}`);
+  const header = lines.join('\n');
+  if (!entry.response) {
+    return header.length > limit ? `${header.slice(0, Math.max(0, limit - 1))}…` : header;
+  }
+  const prefix = `${header}\nResponse:\n\`\`\`\n`;
+  const suffix = '\n```';
+  const response = escapeCodeBlock(neutralizeMentions(entry.response));
+  const available = Math.max(0, limit - prefix.length - suffix.length);
+  const bounded =
+    response.length > available ? `${response.slice(0, Math.max(0, available - 1))}…` : response;
+  const composed = `${prefix}${bounded}${suffix}`;
+  return composed.length > limit ? `${composed.slice(0, Math.max(0, limit - 1))}…` : composed;
+}
+
+/** Injectable/real sink: posts the formatted audit entry to its configured Discord channel. */
+export function createDiscordChannelAuditSink(rest: DiscordRestLike): RconAuditSink {
+  return async (entry) => {
+    if (!entry.channelId) {
+      throw new Error(`No audit channel configured for server ${entry.serverId}`);
+    }
+    const content = formatRconAuditMessage(entry);
+    await rest.post(Routes.channelMessages(entry.channelId), {
+      body: {
+        content,
+        // Discord REST field spelling; also neutralized in content by formatRconAuditMessage.
+        allowed_mentions: { parse: [] },
+      },
+    });
+  };
+}
+
+/** Builds the production REST audit sink for a bot token. */
+export function createDiscordRconAuditSink(token: string): RconAuditSink {
+  return createDiscordChannelAuditSink(new REST().setToken(token));
 }
 
 export interface AdminActionAuditUpdate {

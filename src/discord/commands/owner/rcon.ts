@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { SlashCommandBuilder } from 'discord.js';
-import type { ServerConfig } from '../../../config/index.js';
+import { SlashCommandBuilder, type ChatInputCommandInteraction } from 'discord.js';
+import type { Logger } from 'pino';
+import type { AppConfig, ServerConfig } from '../../../config/index.js';
 import { RconDisconnectedError, RconTimeoutError } from '../../../rcon/index.js';
 import { addServerOption } from '../registry.js';
 import type { CommandContext, SlashCommand } from '../types.js';
@@ -15,6 +16,7 @@ import {
   getDefaultRconAuditSink,
   getDefaultRconAuditStore,
   getDefaultRconServerManager,
+  getFallbackRconAuditSink,
   ownerDeniedMessage,
   readOptionString,
   resolveOwnerDiscordId,
@@ -35,8 +37,36 @@ interface AdminActor {
   adminKey: string;
 }
 
-function readAdminActor(ctx: CommandContext): AdminActor {
-  const user = ctx.interaction.user;
+interface RconAuditor {
+  secrets: string[];
+  emitAudit: (
+    outcome: RconAuditOutcome,
+    success: boolean,
+    error: string | null,
+    response?: string | null,
+  ) => void;
+  replyAndAudit: (
+    reply: (message: string) => Promise<void>,
+    message: string,
+    outcome: RconAuditOutcome,
+    success: boolean,
+    error: string | null,
+    response?: string | null,
+  ) => Promise<void>;
+}
+
+interface AuditorInput {
+  config: AppConfig;
+  interaction: ChatInputCommandInteraction;
+  rawCommand: string | undefined;
+  requestedServerId: string;
+  server: ServerConfig | undefined;
+  options: RconCommandOptions;
+  logger: Logger;
+}
+
+function readAdminActor(interaction: ChatInputCommandInteraction): AdminActor {
+  const user = interaction.user;
   const discordId =
     typeof user?.id === 'string' && user.id.trim().length > 0 ? user.id.trim() : 'unknown';
   const username =
@@ -103,17 +133,85 @@ function describeSendError(
   return `RCON command failed: ${safe || 'unknown error'}`;
 }
 
+function createRconAuditor(input: AuditorInput): RconAuditor {
+  const now = normalizeClockDate(input.options.now);
+  const timestamp = now.toISOString();
+  const date = timestamp.slice(0, 10);
+  const secrets = collectSecrets(input.config);
+  const admin = readAdminActor(input.interaction);
+  const adminName = sanitizeAuditText(admin.adminName, secrets, 100) || admin.adminKey;
+  const commandAudit = sanitizeAuditText(input.rawCommand ?? '', secrets);
+
+  const emitAudit = (
+    outcome: RconAuditOutcome,
+    success: boolean,
+    error: string | null,
+    response: string | null = null,
+  ): void => {
+    const entry: RconAuditEntry = {
+      type: 'rcon',
+      source: 'discord',
+      serverId:
+        input.server?.id ??
+        (input.requestedServerId.length > 0 ? input.requestedServerId : 'unknown'),
+      serverName: input.server?.name ?? null,
+      channelId: input.server?.logChannels?.audit ?? null,
+      adminKey: admin.adminKey,
+      adminDiscordId: admin.discordId,
+      adminName,
+      command: commandAudit,
+      timestamp,
+      date,
+      outcome,
+      success,
+      error: error === null ? null : sanitizeAuditText(error, secrets, 500) || null,
+      response,
+    };
+    dispatchRconAudit(entry, {
+      sink:
+        input.options.auditSink ??
+        getDefaultRconAuditSink() ??
+        getFallbackRconAuditSink(input.config.env?.DISCORD_TOKEN),
+      store: input.options.auditStore ?? getDefaultRconAuditStore(),
+      logger: input.logger,
+    });
+  };
+
+  const replyAndAudit = async (
+    reply: (message: string) => Promise<void>,
+    message: string,
+    outcome: RconAuditOutcome,
+    success: boolean,
+    error: string | null,
+    response: string | null = null,
+  ): Promise<void> => {
+    // The user-visible reply completes first; audit delivery is never awaited.
+    try {
+      await reply(message);
+    } finally {
+      emitAudit(outcome, success, error, response);
+    }
+  };
+
+  return { secrets, emitAudit, replyAndAudit };
+}
+
 /**
  * `/rcon server:<id> command:<text>` — owner-only, ephemeral arbitrary RCON.
  *
  * Security/audit invariants:
- * - Strict Discord user ID equality against `discord.ownerId` / env `OWNER_DISCORD_ID` (fail closed).
+ * - Reachable so execute/router hooks can audit every invocation; strict Discord user ID
+ *   equality against `discord.ownerId` / env `OWNER_DISCORD_ID` (fail closed) still denies all
+ *   non-owners with a leak-free ephemeral reply.
+ * - Selected server (and its configured audit channel) is resolved for the internal audit record
+ *   before permission/validation returns, without leaking it in denial replies.
  * - Command text is trimmed, NUL/control/newline-free, bounded and sent through `ServerManager.send`
  *   with an explicit `timeoutMs` plus an outer timeout guard.
  * - Replies are always sanitized/redacted (never leak configured RCON/env secrets) and bounded to
  *   Discord's message limit.
- * - Every invocation (allowed success/error and denied/invalid) is dispatched to the injectable
- *   audit sink and store without awaiting them, so auditing never blocks the reply.
+ * - Every invocation (allowed success/error and denied/invalid, including router-level rejections)
+ *   is dispatched to the injectable/default audit sink and store without awaiting them, so
+ *   auditing never blocks the reply.
  */
 export function createRconCommand(options: RconCommandOptions = {}): SlashCommand {
   const maxCommandLength = options.maxCommandLength ?? MAX_RCON_COMMAND_LENGTH;
@@ -131,72 +229,61 @@ export function createRconCommand(options: RconCommandOptions = {}): SlashComman
 
   return {
     data: builder.toJSON(),
-    access: 'restricted',
+    // Public at the router so execute handles the strict owner-ID check and audits non-owners.
+    // Unknown-server/router rejections are audited by onRejected below.
+    access: 'public',
     serverOption: true,
     visibility: 'ephemeral',
+    onRejected(rejection) {
+      const rawCommand = readOptionString({ interaction: rejection.interaction }, COMMAND_OPTION);
+      const server =
+        rejection.server ??
+        resolveRconServer({ interaction: rejection.interaction, config: rejection.config });
+      const requestedServerId = (
+        server?.id ??
+        rejection.requestedServerId ??
+        readOptionString({ interaction: rejection.interaction }, 'server') ??
+        ''
+      ).trim();
+      const auditor = createRconAuditor({
+        config: rejection.config,
+        interaction: rejection.interaction,
+        rawCommand,
+        requestedServerId,
+        server,
+        options,
+        logger: rejection.logger,
+      });
+      const outcome: RconAuditOutcome =
+        rejection.reason === 'unknown_server' ? 'invalid' : 'denied';
+      const error =
+        rejection.reason === 'forbidden' ? 'Only the bot owner may run /rcon.' : rejection.message;
+      auditor.emitAudit(outcome, false, error);
+    },
     async execute(ctx: CommandContext) {
-      const now = normalizeClockDate(options.now);
-      const timestamp = now.toISOString();
-      const date = timestamp.slice(0, 10);
-      const secrets = collectSecrets(ctx.config);
-      const admin = readAdminActor(ctx);
+      // Resolve the selected server first so denials still carry the configured audit destination
+      // in the internal audit record (the user-facing denial reply stays leak-free).
+      const server = resolveRconServer(ctx);
       const rawCommand = readOptionString(ctx, COMMAND_OPTION);
-      const requestedServerId = (ctx.server?.id ?? readOptionString(ctx, 'server') ?? '').trim();
-      const commandAudit = sanitizeAuditText(rawCommand ?? '', secrets);
-      const adminName = sanitizeAuditText(admin.adminName, secrets, 100) || admin.adminKey;
+      const requestedServerId = (server?.id ?? readOptionString(ctx, 'server') ?? '').trim();
+      const auditor = createRconAuditor({
+        config: ctx.config,
+        interaction: ctx.interaction,
+        rawCommand,
+        requestedServerId,
+        server,
+        options,
+        logger: ctx.logger,
+      });
+      const { secrets, replyAndAudit } = auditor;
+      const reply = (message: string) => ctx.reply(message);
 
-      const auditTarget: { server?: ServerConfig } = {};
-      const emitAudit = (
-        outcome: RconAuditOutcome,
-        success: boolean,
-        error: string | null,
-        response: string | null = null,
-      ): void => {
-        const targetServer = auditTarget.server;
-        const entry: RconAuditEntry = {
-          type: 'rcon',
-          source: 'discord',
-          serverId:
-            targetServer?.id ?? (requestedServerId.length > 0 ? requestedServerId : 'unknown'),
-          serverName: targetServer?.name ?? null,
-          channelId: targetServer?.logChannels?.audit ?? null,
-          adminKey: admin.adminKey,
-          adminDiscordId: admin.discordId,
-          adminName,
-          command: commandAudit,
-          timestamp,
-          date,
-          outcome,
-          success,
-          error: error === null ? null : sanitizeAuditText(error, secrets, 500) || null,
-          response,
-        };
-        dispatchRconAudit(entry, {
-          sink: options.auditSink ?? getDefaultRconAuditSink(),
-          store: options.auditStore ?? getDefaultRconAuditStore(),
-          logger: ctx.logger,
-        });
-      };
-      const replyAndAudit = async (
-        message: string,
-        outcome: RconAuditOutcome,
-        success: boolean,
-        error: string | null,
-        response: string | null = null,
-      ): Promise<void> => {
-        // The user-visible reply completes first; audit delivery is never awaited.
-        try {
-          await ctx.reply(message);
-        } finally {
-          emitAudit(outcome, success, error, response);
-        }
-      };
-
-      // Strict owner-only check before resolving/validating anything else (no data leak to others).
+      // Strict owner-only check before manager/send/validation (no data leak to others).
       const ownerId = resolveOwnerDiscordId(ctx.config, options.ownerDiscordId);
       const actorId = ctx.interaction.user?.id;
       if (!ownerId) {
         await replyAndAudit(
+          reply,
           ownerDeniedMessage(),
           'denied',
           false,
@@ -206,6 +293,7 @@ export function createRconCommand(options: RconCommandOptions = {}): SlashComman
       }
       if (typeof actorId !== 'string' || actorId !== ownerId) {
         await replyAndAudit(
+          reply,
           ownerDeniedMessage(),
           'denied',
           false,
@@ -214,25 +302,24 @@ export function createRconCommand(options: RconCommandOptions = {}): SlashComman
         return;
       }
 
-      const server = resolveRconServer(ctx);
       if (!server) {
         const message = 'Unknown server. Pick one from the list.';
-        await replyAndAudit(message, 'invalid', false, message);
+        await replyAndAudit(reply, message, 'invalid', false, message);
         return;
       }
-      auditTarget.server = server;
 
       const manager: RconServerManagerLike | undefined =
         options.manager ?? getDefaultRconServerManager();
       if (!manager) {
         const message = 'RCON manager is not configured.';
-        await replyAndAudit(formatRconErrorReply(message, secrets), 'error', false, message);
+        await replyAndAudit(reply, formatRconErrorReply(message, secrets), 'error', false, message);
         return;
       }
 
       const validation = validateRconCommand(rawCommand, maxCommandLength);
       if (!validation.ok) {
         await replyAndAudit(
+          reply,
           formatRconErrorReply(validation.error, secrets),
           'invalid',
           false,
@@ -251,13 +338,14 @@ export function createRconCommand(options: RconCommandOptions = {}): SlashComman
         result = await withTimeout(sendPromise, timeoutMs);
       } catch (error) {
         const message = describeSendError(error, server.name, timeoutMs, secrets);
-        await replyAndAudit(formatRconErrorReply(message, secrets), 'error', false, message);
+        await replyAndAudit(reply, formatRconErrorReply(message, secrets), 'error', false, message);
         return;
       }
 
       const safeResult = typeof result === 'string' ? result : '';
       const auditResponse = sanitizeAuditText(safeResult, secrets, RCON_AUDIT_TEXT_LIMIT) || null;
       await replyAndAudit(
+        reply,
         formatRconSuccessReply(server.name, command, safeResult, secrets),
         'success',
         true,

@@ -84,9 +84,35 @@ describe('parseConfig', () => {
     expect(config.banLimits.muteDurationCapsMinutes).toEqual([60, 60, 1440, 4320, 20160]);
     expect(config.banLimits.overrides).toHaveLength(3);
     expect(config.globalPunishments.retryQueue.maxAttempts).toBe(5);
+    expect(config.discord.ownerId).toBe('100000000000000099');
     expect(config.servers[0]?.logChannels.audit).toBe('100000000000000021');
     expect(config.servers[0]?.logChannels.overrides).toBe('100000000000000022');
     expect(config.servers[0]?.logChannels.escalation).toBe('100000000000000023');
+  });
+
+  it('accepts optional owner IDs from config and env and rejects malformed ones', () => {
+    const raw = minimalConfig();
+    raw.discord = { guildId: '100000000000000001', ownerId: '300000000000000001' };
+    const config = parseConfig(raw, {
+      ...validEnv,
+      OWNER_DISCORD_ID: '300000000000000002',
+    });
+    expect(config.discord.ownerId).toBe('300000000000000001');
+    expect(config.env.OWNER_DISCORD_ID).toBe('300000000000000002');
+
+    const badEnv = problemsFor(minimalConfig(), {
+      ...validEnv,
+      OWNER_DISCORD_ID: 'not-a-snowflake',
+    });
+    expect(badEnv).toEqual(
+      expect.arrayContaining([expect.stringMatching(/OWNER_DISCORD_ID: .*Discord ID/)]),
+    );
+
+    const badRaw = minimalConfig();
+    badRaw.discord = { guildId: '100000000000000001', ownerId: 'bad' };
+    expect(problemsFor(badRaw)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/discord\.ownerId: .*Discord ID/)]),
+    );
   });
 
   it('reports every missing or placeholder secret at once', () => {
