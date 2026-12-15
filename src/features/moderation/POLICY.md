@@ -1,0 +1,117 @@
+# Human moderation barriers and overrides
+
+`ModerationPolicy` is the common admission boundary for human local, global, and
+synchronized ban/mute requests. It supplements normal command permissions and
+live-admin checks; it does not grant permission to moderate a server. Automated
+warn/AutoMod escalation belongs to the separate bot-policy pipeline.
+
+## Composition
+
+Construct one `MongoModerationPolicyStore`, call `initialize()` at startup, and
+supply it to `ModerationPolicy` together with `config.banLimits`, `config.servers`,
+`config.discord.roles`, the unified identity service, and a fresh guild role
+lookup. The Mongo store requires a replica set/Atlas with transaction support.
+It fails closed if admission checks or audit persistence fail; it never falls
+back to an unlocked count-and-send path.
+
+For a command that owns dispatch:
+
+```ts
+const result = await policy.execute(
+  {
+    serverIds: destinations, // all servers, including source for sync
+    type: 'globalban',
+    playFabId: resolvedTargetId,
+    durationMinutes,
+    actor: { source: 'discord', discordId: interaction.user.id, name: interaction.user.username },
+    override: { confirmed: explicitOverrideConfirmation, reason: overrideReason },
+  },
+  async (admission) => {
+    // Recheck ordinary live permissions and destination availability here.
+    // Dispatch once, validate RCON responses, and record the punishment using
+    // idempotencyKey: admission.id and the resolved admission.admin identifiers.
+    return dispatchAndRecord(admission);
+  },
+);
+if (!result.allowed) await reply(result.message);
+```
+
+`createPunishmentPolicyCheck(policy)` has the existing in-game `checkLimits`
+signature and uses the command-generated `RecordPunishmentInput.idempotencyKey`
+for the admission. Pass that same key to `recordPunishment` after confirmation.
+For Discord/global/sync adapters, its optional context callback supplies all
+`serverIds` plus the explicit override confirmation/reason. The default supports
+local commands only; global requests without destinations are rejected.
+Do not run both this pre-send adapter and `execute` for the same operation.
+An admission is one use, not a reusable token; duplicate UUIDs are denied by the
+unique index. Never accept actor IDs, roles or idempotency keys from user text.
+
+Global requests are checked against every destination before any fan-out. One
+logical global request consumes one admin slot, not one per server. A sync
+handler uses the originating human identity and one policy boundary around the
+whole replication operation. Do not recursively re-admit each destination.
+A direct console action has already happened when its broadcast arrives: policy
+can stop subsequent bot replication, but cannot undo/prevent that original action.
+
+The application entrypoint currently does not compose live services. This module
+exports the policy, command adapter and webhook poster for that composition;
+it does not start Discord/RCON/Mongo or retrofit unmerged command branches on import.
+The caller must route **every** human ban/mute entrypoint through this boundary.
+
+## Counting and concurrency
+
+- Counts include ban/mute/globalban/globalmute across all servers, matching both
+  verified linked PlayFab and Discord IDs. Names never act as identity selectors.
+- Historical punishment rows count once by idempotency key (legacy rows by row ID).
+  Durable admissions with no matching punishment row count too. This prevents
+  concurrent requests from consuming the same last slot, survives restart, and
+  counts requests with an unknown RCON outcome conservatively until the window expires.
+- Denied admissions do not count. A failed dispatch is never automatically retried.
+  Failures may consume a slot even if RCON never ran; this is deliberate to avoid
+  opening a rate-limit gap during uncertain transport/database outcomes.
+- A short Mongo transaction takes a common write gate, reads counts, and inserts
+  the admission/audit. Conflicting transactions retry against current counts.
+  RCON and webhooks are **outside** that retryable callback, so they cannot replay.
+- Limits use an inclusive UTC timestamp cutoff. Per-server window settings apply
+  to the same cross-server history. `autoLockout: false` records an alert-only trip;
+  it is not reported as an override. `alertOnTrip` controls that window's alerts.
+- Target duration/step/permanent/window checks retain #37 semantics and read actual
+  punishment history. Pending admissions affect the admin rate barrier, not the
+  player's offense ladder. Target-history updates by external/manual actions are
+  not serialized by this bot's admission gate.
+- Admission resolution has a 15-second deadline. A late database commit may reserve
+  a slot after the caller received a timeout; the timed-out caller never dispatches.
+
+## Overrides
+
+A caller must explicitly confirm an override; a grant alone changes nothing.
+Grants support `durationCap`, `permanent`, `perTargetWindow`, `perAdminWindow`,
+and `bypassBanLimits`. Full bypass never exempts invalid input or failed lookups.
+Role names resolve through configured role IDs and current guild membership,
+including linked in-game/console admins. Role server scopes and override server
+scopes both apply. Multiple selectors on one override entry are AND conditions;
+separate matching entries combine their granular grants. A global request needs
+sufficient grants on every affected server.
+
+Every tripped barrier and explicit override request is stored with admin identity,
+source, destinations, target, requested duration, observed count/cap, reason, and
+whether a barrier was overridden. These events live in `moderation_policy_events`,
+separate from punishment history/admin action stats: a denial is never a punishment.
+
+## Audit notifications
+
+Supply `postAudit: createPolicyWebhookPoster(resolveWebhookUrl)` using the normal
+configured-channel resolver. Destinations prefer `audit`, then `overrides`, then
+`punishments`. No configured channel means DB-only audit. Tokens/URLs are never
+stored in policy records. User text is bounded/escaped and mentions are disabled.
+
+A durable outbox starts a bounded sweep after admission. Also call
+`policy.flushNotifications()` periodically and at startup to resume pending rows.
+Sweeps handle at most 25 events; each webhook is bounded to five seconds. Failures
+back off up to five minutes without holding up RCON. Successful channels are
+remembered, so another channel's failure does not resend them. Delivery is
+at-least-once after a crash; the audit UUID identifies duplicate notifications.
+
+Validation uses fake RCON/webhook boundaries and transactional-store tests. A live
+replica-set smoke test of concurrent admission and webhook delivery remains a
+deployment check. No production moderation or external notification is used by tests.

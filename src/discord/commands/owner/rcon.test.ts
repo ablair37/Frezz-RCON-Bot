@@ -215,6 +215,7 @@ describe('/rcon command definition and registration', () => {
     expect(rconCommand.access).toBe('public');
     expect(rconCommand.serverOption).toBe(true);
     expect(rconCommand.visibility).toBe('ephemeral');
+    expect(rconCommand.data.default_member_permissions).toBe('0');
     expect(rconCommand.onRejected).toBeTypeOf('function');
 
     const options = rconCommand.data.options ?? [];
@@ -315,7 +316,7 @@ describe('/rcon owner-only access', () => {
     expect(text()).not.toContain(OWNER_ID);
     expect(text()).not.toContain(RCON_PASSWORD);
     expect(sinkEntries).toHaveLength(1);
-    expect(storeEntries).toHaveLength(1);
+    expect(storeEntries).toHaveLength(0);
     expect(sinkEntries[0]).toMatchObject({
       type: 'rcon',
       source: 'discord',
@@ -328,7 +329,7 @@ describe('/rcon owner-only access', () => {
       success: false,
       error: 'Only the bot owner may run /rcon.',
     });
-    expect(storeEntries[0]).toEqual(sinkEntries[0]);
+    expect(storeEntries).toHaveLength(0);
   });
 
   it('fails closed when no owner Discord ID is configured', async () => {
@@ -348,7 +349,86 @@ describe('/rcon owner-only access', () => {
       success: false,
       error: 'Owner Discord ID is not configured.',
     });
-    expect(storeEntries).toHaveLength(1);
+    expect(storeEntries).toHaveLength(0);
+  });
+});
+
+describe('/rcon denial audit cooldown', () => {
+  it('limits concurrent denials across servers per user, retains logs, and expires after a minute', async () => {
+    const audit = makeAuditCapture();
+    const logger = pino({ level: 'silent' });
+    const log = vi.spyOn(logger, 'info');
+    let now = CLOCK.getTime();
+    const manager = { send: vi.fn<RconServerManagerLike['send']>().mockResolvedValue('OK') };
+    const command = createRconCommand({
+      manager,
+      auditSink: audit.sink,
+      auditStore: audit.store,
+      now: () => new Date(now),
+    });
+    const config = makeConfig({
+      ownerId: OWNER_ID,
+      servers: [EU_SERVER, { ...EU_SERVER, id: 'us_1' }],
+    });
+    const attempt = (userId = NON_OWNER_ID, server = 'eu_1') =>
+      command.execute(makeContext({ config, userId, server, logger }).ctx);
+    await Promise.all([attempt(), attempt(), attempt(NON_OWNER_ID, 'us_1')]);
+    expect(audit.sinkEntries).toHaveLength(1);
+    expect(log).toHaveBeenCalledTimes(3);
+    expect(audit.storeEntries).toHaveLength(0);
+    expect(manager.send).not.toHaveBeenCalled();
+    await attempt('300000000000000003');
+    expect(audit.sinkEntries).toHaveLength(2);
+    now += 59_999;
+    await attempt();
+    expect(audit.sinkEntries).toHaveLength(2);
+    now += 1;
+    await attempt();
+    expect(audit.sinkEntries).toHaveLength(3);
+    expect(log).toHaveBeenCalledTimes(6);
+    await attempt(OWNER_ID);
+    await attempt(OWNER_ID);
+    expect(audit.sinkEntries).toHaveLength(5);
+    expect(audit.storeEntries).toHaveLength(2);
+  });
+
+  it('shares the cooldown between router rejection and execution, without suppressing owner actions', async () => {
+    const audit = makeAuditCapture();
+    const command = createRconCommand({
+      auditSink: audit.sink,
+      auditStore: audit.store,
+      manager: {
+        send: vi
+          .fn<RconServerManagerLike['send']>()
+          .mockRejectedValue(new RconTimeoutError('late')),
+      },
+      now: () => CLOCK,
+    });
+    const { ctx } = makeContext({ server: 'unchecked_server' });
+    await command.onRejected?.({
+      ...ctx,
+      reason: 'wrong_guild',
+      message: MESSAGES.wrongGuild,
+      requestedServerId: 'unchecked_server',
+    });
+    await command.execute(makeContext({ command: '' }).ctx);
+    expect(audit.sinkEntries).toHaveLength(1);
+    expect(audit.storeEntries).toHaveLength(0);
+    await command.execute(makeContext().ctx);
+    await command.execute(makeContext().ctx);
+    expect(audit.sinkEntries).toHaveLength(3);
+    expect(audit.storeEntries.map((entry) => entry.outcome)).toEqual(['error', 'error']);
+  });
+
+  it('does not retry a failing denial sink on every invocation', async () => {
+    const audit = makeAuditCapture();
+    const sink = vi.fn<RconAuditSink>().mockRejectedValue(new Error('Discord unavailable'));
+    const command = createRconCommand({ auditSink: sink, auditStore: audit.store });
+    const { ctx } = makeContext({ userId: NON_OWNER_ID });
+    await command.execute(ctx);
+    await command.execute(ctx);
+    expect(sink).toHaveBeenCalledTimes(1);
+    expect(audit.storeEntries).toHaveLength(0);
   });
 });
 
@@ -389,7 +469,7 @@ describe('/rcon validation and server/manager resolution', () => {
       success: false,
       error: expectedError,
     });
-    expect(storeEntries).toHaveLength(1);
+    expect(storeEntries).toHaveLength(0);
   });
 
   it('exposes validation as a reusable pure function', () => {
@@ -417,7 +497,7 @@ describe('/rcon validation and server/manager resolution', () => {
       success: false,
       error: 'Unknown server. Pick one from the list.',
     });
-    expect(storeEntries).toHaveLength(1);
+    expect(storeEntries).toHaveLength(0);
   });
 
   it('reports a missing manager clearly and audits the failure', async () => {
@@ -430,6 +510,12 @@ describe('/rcon validation and server/manager resolution', () => {
       error: 'RCON manager is not configured.',
     });
     expect(storeEntries).toHaveLength(1);
+  });
+
+  it('does not count invalid input as a manager error when the manager is absent', async () => {
+    const { sinkEntries, storeEntries } = await runRcon({ command: '' });
+    expect(sinkEntries[0]?.outcome).toBe('invalid');
+    expect(storeEntries).toHaveLength(0);
   });
 
   it('uses ctx.server when the router supplies it', async () => {
@@ -446,6 +532,17 @@ describe('/rcon validation and server/manager resolution', () => {
 });
 
 describe('/rcon RCON error handling and secret redaction', () => {
+  it.each(['disconnected', 'timeout', 'unknown server'])(
+    'does not infer an error type from message text: %s',
+    async (message) => {
+      const manager = {
+        send: vi.fn<RconServerManagerLike['send']>().mockRejectedValue(new Error(message)),
+      };
+      const { text, sinkEntries } = await runRcon({ manager });
+      expect(text()).toContain(`RCON command failed: ${message}`);
+      expect(sinkEntries[0]?.error).toBe(`RCON command failed: ${message}`);
+    },
+  );
   it('maps disconnected errors to a clear message and audits them', async () => {
     const manager = {
       send: vi.fn<RconServerManagerLike['send']>().mockRejectedValue(new RconDisconnectedError()),
@@ -458,7 +555,7 @@ describe('/rcon RCON error handling and secret redaction', () => {
     expect(sinkEntries[0]).toMatchObject({
       outcome: 'error',
       success: false,
-      error: 'Server "EU #1" is disconnected; the command was not sent.',
+      error: 'Server "EU #1" is disconnected; the command may still have run on the server.',
     });
     expect(storeEntries).toHaveLength(1);
   });
@@ -472,7 +569,8 @@ describe('/rcon RCON error handling and secret redaction', () => {
     expect(sinkEntries[0]).toMatchObject({
       outcome: 'error',
       success: false,
-      error: 'RCON command timed out after 5ms.',
+      error:
+        'RCON command timed out after 5ms. The command may still have run on the server; check before retrying.',
     });
     expect(storeEntries).toHaveLength(1);
   });
@@ -485,7 +583,10 @@ describe('/rcon RCON error handling and secret redaction', () => {
     };
     const { text, sinkEntries } = await runRcon({ manager });
     expect(text()).toContain('RCON command timed out after 2500ms.');
-    expect(sinkEntries[0]?.error).toBe('RCON command timed out after 2500ms.');
+    expect(sinkEntries[0]?.error).toBe(
+      'RCON command timed out after 2500ms. The command may still have run on the server; check before retrying.',
+    );
+    expect(text()).toContain('may still have run');
   });
 
   it('redacts configured secrets and escapes errors in replies and audits', async () => {
@@ -712,6 +813,17 @@ describe('/rcon default AdminActionModel audit store', () => {
     await expect(store.record(baseEntry)).rejects.toThrow(/Database is not connected/);
     expect(getDefaultRconAuditStore()).toBeDefined();
   });
+
+  it.each(['denied', 'invalid'] as const)(
+    'never writes %s attempts even when the production store is called directly',
+    async (outcome) => {
+      const update = vi.spyOn(AdminActionModel, 'updateOne');
+      await expect(
+        createAdminActionRconAuditStore().record({ ...baseEntry, outcome, success: false }),
+      ).resolves.toBeUndefined();
+      expect(update).not.toHaveBeenCalled();
+    },
+  );
 
   it('keeps the default AdminActionModel schema compatible with audit metadata', async () => {
     const doc = new AdminActionModel({
@@ -962,7 +1074,7 @@ describe('/rcon through the interaction router', () => {
       serverName: 'EU #1',
       channelId: AUDIT_CHANNEL,
     });
-    expect(audit.storeEntries[0]).toEqual(audit.sinkEntries[0]);
+    expect(audit.storeEntries).toHaveLength(0);
   });
 
   function rconRouterInteraction(options: {
@@ -1028,7 +1140,7 @@ describe('/rcon through the interaction router', () => {
       serverName: 'EU #1',
       channelId: AUDIT_CHANNEL,
     });
-    expect(audit.storeEntries[0]).toEqual(audit.sinkEntries[0]);
+    expect(audit.storeEntries).toHaveLength(0);
   });
 
   it('allows the configured owner without any configured role', async () => {
@@ -1099,43 +1211,47 @@ describe('/rcon through the interaction router', () => {
       adminDiscordId: NON_OWNER_ID,
       command: 'say hi',
     });
-    expect(audit.storeEntries[0]).toEqual(audit.sinkEntries[0]);
+    expect(audit.storeEntries).toHaveLength(0);
   });
 
-  it('audits router-level wrong-guild rejections through onRejected', async () => {
-    const manager = { send: vi.fn<RconServerManagerLike['send']>() };
-    const audit = makeAuditCapture();
-    const command = createRconCommand({
-      manager,
-      auditSink: audit.sink,
-      auditStore: audit.store,
-    });
-    const interaction = rconRouterInteraction({
-      userId: OWNER_ID,
-      username: 'owner_user',
-      roles: [OWNER_ROLE],
-      server: 'eu_1',
-      guildId: '999999999999999999',
-    });
-    await createInteractionHandler({
-      registry: new CommandRegistry([command]),
-      config: makeConfig({ ownerId: OWNER_ID }),
-      logger: pino({ level: 'silent' }),
-    })(interaction as unknown as Interaction);
+  it.each(['999999999999999999', null])(
+    'audits wrong-guild/DM rejections without admin stats (%s)',
+    async (guildId) => {
+      const manager = { send: vi.fn<RconServerManagerLike['send']>() };
+      const audit = makeAuditCapture();
+      const command = createRconCommand({
+        manager,
+        auditSink: audit.sink,
+        auditStore: audit.store,
+      });
+      const interaction = rconRouterInteraction({
+        userId: OWNER_ID,
+        username: 'owner_user',
+        roles: [OWNER_ROLE],
+        server: 'eu_1',
+        guildId,
+      });
+      await createInteractionHandler({
+        registry: new CommandRegistry([command]),
+        config: makeConfig({ ownerId: OWNER_ID }),
+        logger: pino({ level: 'silent' }),
+      })(interaction as unknown as Interaction);
 
-    expect(manager.send).not.toHaveBeenCalled();
-    expect(interaction.reply).toHaveBeenCalledWith(
-      expect.objectContaining({ content: MESSAGES.wrongGuild }),
-    );
-    expect(audit.sinkEntries[0]).toMatchObject({
-      outcome: 'denied',
-      success: false,
-      error: MESSAGES.wrongGuild,
-      serverId: 'eu_1',
-      serverName: 'EU #1',
-      channelId: AUDIT_CHANNEL,
-    });
-  });
+      expect(manager.send).not.toHaveBeenCalled();
+      expect(interaction.reply).toHaveBeenCalledWith(
+        expect.objectContaining({ content: MESSAGES.wrongGuild }),
+      );
+      expect(audit.sinkEntries[0]).toMatchObject({
+        outcome: 'denied',
+        success: false,
+        error: MESSAGES.wrongGuild,
+        serverId: 'eu_1',
+        serverName: 'EU #1',
+        channelId: AUDIT_CHANNEL,
+      });
+      expect(audit.storeEntries).toHaveLength(0);
+    },
+  );
 });
 
 it('has no lingering default manager and a distinct default audit store', () => {
