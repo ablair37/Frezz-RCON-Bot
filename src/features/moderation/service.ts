@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { AdminIdentity, AdminSource, PlatformId, Punishment } from '../../db/models/index.js';
 import type { PunishmentAction, PunishmentBroadcastEvent } from '../../rcon/index.js';
 import { buildPunishmentReport } from './report.js';
@@ -54,6 +54,7 @@ import {
 } from './validation.js';
 
 export const DEFAULT_ECHO_WINDOW_MS = 30_000;
+export const DEFAULT_ECHO_RESOLUTION_TIMEOUT_MS = 2_000;
 export const DEFAULT_WEBHOOK_TIMEOUT_MS = 5_000;
 export const DEFAULT_HISTORY_PAGE_LIMIT = 25;
 const REPORT_HISTORY_PAGE_SIZE = 500;
@@ -66,6 +67,7 @@ interface ExpectedEcho {
   adminNameKeys: Set<string>;
   adminQuery: AdminResolutionQuery;
   expiresAt: number;
+  pendingLookup?: Promise<boolean>;
 }
 
 const systemClock: ModerationClock = { now: () => Date.now() };
@@ -144,21 +146,6 @@ function mergePlatformIds(
   return merged;
 }
 
-function defaultIdempotencyKey(content: {
-  playFabId: string;
-  playerName: string | null;
-  platformIds: readonly PlatformId[];
-  serverId: string;
-  serverName: string | null;
-  type: string;
-  durationMinutes: number | null;
-  reason: string | null;
-  admin: ParsedAdminInput;
-  date?: string;
-}): string {
-  return createHash('sha256').update(JSON.stringify(content)).digest('hex');
-}
-
 export class PunishmentService {
   private readonly store: ModerationStore;
   private readonly identityResolver?: AdminIdentityResolver;
@@ -167,11 +154,11 @@ export class PunishmentService {
   private readonly logger: ModerationLogger;
   private readonly clock: ModerationClock;
   private readonly echoWindowMs: number;
+  private readonly echoResolutionTimeoutMs: number;
   private readonly webhookTimeoutMs: number;
   private readonly webhookSender: WebhookSender;
   private readonly expectedEchoes: ExpectedEcho[] = [];
   private readonly pendingWebhooks = new Set<Promise<void>>();
-  private echoConsumeLock: Promise<void> = Promise.resolve();
 
   constructor(options: PunishmentServiceOptions) {
     this.store = options.store;
@@ -181,10 +168,15 @@ export class PunishmentService {
     this.logger = options.logger ?? noopLogger;
     this.clock = options.clock ?? systemClock;
     this.echoWindowMs = options.echoWindowMs ?? DEFAULT_ECHO_WINDOW_MS;
+    this.echoResolutionTimeoutMs =
+      options.echoResolutionTimeoutMs ?? DEFAULT_ECHO_RESOLUTION_TIMEOUT_MS;
     this.webhookTimeoutMs =
       options.webhookTimeoutMs ?? options.webhooks?.timeoutMs ?? DEFAULT_WEBHOOK_TIMEOUT_MS;
     if (!Number.isFinite(this.echoWindowMs) || this.echoWindowMs <= 0) {
       throw new PunishmentValidationError('echoWindowMs must be positive');
+    }
+    if (!Number.isFinite(this.echoResolutionTimeoutMs) || this.echoResolutionTimeoutMs <= 0) {
+      throw new PunishmentValidationError('echoResolutionTimeoutMs must be positive');
     }
     if (!Number.isFinite(this.webhookTimeoutMs) || this.webhookTimeoutMs <= 0) {
       throw new PunishmentValidationError('webhook timeout must be positive');
@@ -227,20 +219,7 @@ export class PunishmentService {
       date,
     };
 
-    const idempotencyKey =
-      input.idempotencyKey?.trim() ||
-      defaultIdempotencyKey({
-        playFabId,
-        playerName: normalizeOptionalText(input.playerName) ?? null,
-        platformIds: inputPlatforms,
-        serverId,
-        serverName: serverName ?? null,
-        type,
-        durationMinutes: durationMinutes ?? null,
-        reason: reason ?? null,
-        admin: parseAdminIdentifiers(input.admin),
-        ...(input.date !== undefined ? { date: date.toISOString() } : {}),
-      });
+    const idempotencyKey = input.idempotencyKey?.trim() || randomUUID();
     const persisted = await this.store.persistPunishment({ ...record, idempotencyKey });
     if (!persisted.inserted) {
       return {
@@ -356,7 +335,7 @@ export class PunishmentService {
       durationMinutes: event.durationMinutes,
       reason: event.reason,
       admin,
-      idempotencyKey: options.idempotencyKey,
+      idempotencyKey: options.idempotencyKey ?? randomUUID(),
     });
     return { suppressed: false, record };
   }
@@ -711,48 +690,54 @@ export class PunishmentService {
     broadcastAdminIdKeys: Set<string>,
     broadcastAdminNameKeys: Set<string>,
   ): Promise<boolean> {
-    const previous = this.echoConsumeLock;
-    let release!: () => void;
-    const current = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    this.echoConsumeLock = current;
-    await previous;
-    try {
-      const now = this.clock.now();
-      this.pruneExpiredEchoes(now);
-      const snapshot = [...this.expectedEchoes];
-      entriesLoop: for (const entry of snapshot) {
-        if (entry.expiresAt <= now) continue;
-        if (entry.serverId !== serverId) continue;
-        if (entry.action !== action) continue;
-        if (entry.targetId !== targetId) continue;
-        for (const key of entry.adminIdKeys) {
-          if (broadcastAdminIdKeys.has(key)) {
-            if (this.removeExpectedEcho(entry)) return true;
-            continue entriesLoop;
-          }
-        }
-        if (entry.adminIdKeys.size > 0 && broadcastAdminIdKeys.size > 0) {
-          if (
-            (await this.adminLinkMatches(entry.adminQuery, broadcastAdminIdKeys)) &&
-            this.removeExpectedEcho(entry)
-          ) {
-            return true;
-          }
-          continue;
-        }
-        for (const key of entry.adminNameKeys) {
-          if (broadcastAdminNameKeys.has(key)) {
-            if (this.removeExpectedEcho(entry)) return true;
-            continue entriesLoop;
-          }
+    const now = this.clock.now();
+    this.pruneExpiredEchoes(now);
+    const snapshot = [...this.expectedEchoes];
+    for (const entry of snapshot) {
+      if (entry.expiresAt <= now) continue;
+      if (entry.serverId !== serverId) continue;
+      if (entry.action !== action) continue;
+      if (entry.targetId !== targetId) continue;
+      // Only broadcasts targeting the same echo wait on its in-flight link lookup.
+      while (entry.pendingLookup) {
+        await entry.pendingLookup;
+      }
+      if (!this.expectedEchoes.includes(entry)) continue;
+      if (this.clock.now() >= entry.expiresAt) continue;
+
+      let directMatched = false;
+      for (const key of entry.adminIdKeys) {
+        if (broadcastAdminIdKeys.has(key)) {
+          directMatched = true;
+          break;
         }
       }
-      return false;
-    } finally {
-      release();
+      if (directMatched) {
+        if (this.removeExpectedEcho(entry)) return true;
+        continue;
+      }
+
+      if (entry.adminIdKeys.size > 0 && broadcastAdminIdKeys.size > 0) {
+        if (!this.identityResolver) continue;
+        const pending = this.adminLinkMatches(entry.adminQuery, broadcastAdminIdKeys);
+        entry.pendingLookup = pending;
+        const matched = await pending.finally(() => {
+          if (entry.pendingLookup === pending) entry.pendingLookup = undefined;
+        });
+        if (matched && this.removeExpectedEcho(entry)) return true;
+        continue;
+      }
+
+      let nameMatched = false;
+      for (const key of entry.adminNameKeys) {
+        if (broadcastAdminNameKeys.has(key)) {
+          nameMatched = true;
+          break;
+        }
+      }
+      if (nameMatched && this.removeExpectedEcho(entry)) return true;
     }
+    return false;
   }
 
   private removeExpectedEcho(entry: ExpectedEcho): boolean {
@@ -767,8 +752,20 @@ export class PunishmentService {
     broadcastAdminIdKeys: Set<string>,
   ): Promise<boolean> {
     if (!this.identityResolver) return false;
+    let rejectTimeout!: (reason?: unknown) => void;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      rejectTimeout = reject;
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      rejectTimeout(new Error('Echo admin resolution timed out'));
+    }, this.echoResolutionTimeoutMs);
     try {
-      const resolved = await this.identityResolver.resolveAdmin(query);
+      const resolved = await Promise.race([
+        Promise.resolve().then(() => this.identityResolver?.resolveAdmin(query)),
+        timeoutPromise,
+      ]);
       if (!resolved) return false;
       if (
         resolved.playFabId &&
@@ -786,9 +783,14 @@ export class PunishmentService {
       }
     } catch (error) {
       this.logger.warn(
-        { event: 'echo_admin_resolve_failed', errorName: errorName(error) },
+        {
+          event: timedOut ? 'echo_admin_resolve_timeout' : 'echo_admin_resolve_failed',
+          errorName: errorName(error),
+        },
         'Admin identity resolution failed while checking expected echo',
       );
+    } finally {
+      clearTimeout(timer);
     }
     return false;
   }

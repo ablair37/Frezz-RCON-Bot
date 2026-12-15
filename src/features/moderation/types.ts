@@ -79,9 +79,9 @@ export interface RecordPunishmentInput {
   admin: AdminInput;
   date?: Date;
   /**
-   * Optional explicit idempotency key. When omitted, a stable hash of the caller-supplied
-   * content (including `date` only when supplied) is used; identical content maps to the same
-   * key, so callers issuing distinct identical actions should provide a unique key or date.
+   * Optional explicit idempotency key. When omitted, a fresh unique occurrence key is generated
+   * so distinct identical punishments are recorded separately; pass the same explicit key to
+   * deduplicate retries of one event.
    */
   idempotencyKey?: string;
 }
@@ -266,6 +266,8 @@ export interface PunishmentServiceOptions {
   clock?: ModerationClock;
   /** Echo correlation window in ms. Defaults to 30000. */
   echoWindowMs?: number;
+  /** Bound on an echo admin identity lookup before falling back. Defaults to 2000. */
+  echoResolutionTimeoutMs?: number;
   /** Per-webhook timeout in ms. Defaults to 5000. */
   webhookTimeoutMs?: number;
 }

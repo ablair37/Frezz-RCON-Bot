@@ -462,6 +462,79 @@ describe('PunishmentService echo deduplication', () => {
     await service.flush();
   });
 
+  it('does not block an unrelated server while an echo resolver lookup is held', async () => {
+    const held = createDeferred<{ playFabId: string } | null>();
+    let discordQueries = 0;
+    const resolver: AdminIdentityResolver = {
+      resolveAdmin: vi.fn((query: AdminResolutionQuery) => {
+        if (query.discordId === DISCORD_ADMIN) {
+          discordQueries += 1;
+          return held.promise;
+        }
+        return Promise.resolve(null);
+      }),
+    };
+    const { service, store } = createHarness({ identityResolver: resolver });
+    service.registerExpectedEcho({
+      serverId: 'eu_1',
+      type: 'ban',
+      targetId: PLAYER_ID_B,
+      admin: { source: 'discord', discordId: DISCORD_ADMIN },
+    });
+    const europePromise = service.handlePunishmentBroadcast('eu_1', broadcastEvent());
+    for (let attempt = 0; attempt < 20 && discordQueries === 0; attempt += 1) {
+      await Promise.resolve();
+    }
+    expect(discordQueries).toBe(1);
+
+    // The EU resolver is still held; an unrelated NA broadcast must complete immediately.
+    const northAmerica = await service.handlePunishmentBroadcast(
+      'na_1',
+      broadcastEvent({
+        adminId: PLAYFAB_ADMIN_B,
+        adminName: 'Other',
+        targetId: PLAYER_ID,
+        reason: 'unrelated server',
+      }),
+    );
+    expect(northAmerica.suppressed).toBe(false);
+    if (!northAmerica.suppressed) {
+      expect(northAmerica.record.duplicate).toBe(false);
+    }
+    expect(store.punishments).toHaveLength(1);
+    expect(store.punishments[0]?.serverId).toBe('na_1');
+
+    held.resolve({ playFabId: PLAYFAB_ADMIN });
+    await expect(europePromise).resolves.toEqual({ suppressed: true });
+    await service.flush();
+  });
+
+  it('bounds a stalled echo resolver and records the broadcast via safe fallback', async () => {
+    const never = new Promise<never>(() => undefined);
+    const resolver: AdminIdentityResolver = {
+      resolveAdmin: vi.fn((query: AdminResolutionQuery) =>
+        query.discordId === DISCORD_ADMIN ? never : Promise.resolve(null),
+      ),
+    };
+    const { service, store, warnings } = createHarness({
+      identityResolver: resolver,
+      echoResolutionTimeoutMs: 20,
+    });
+    service.registerExpectedEcho({
+      serverId: 'eu_1',
+      type: 'ban',
+      targetId: PLAYER_ID_B,
+      admin: { source: 'discord', discordId: DISCORD_ADMIN },
+    });
+    const result = await service.handlePunishmentBroadcast('eu_1', broadcastEvent());
+    expect(result.suppressed).toBe(false);
+    expect(store.punishments).toHaveLength(1);
+    expect(
+      warnings.some((warning) => JSON.stringify(warning).includes('echo_admin_resolve_timeout')),
+    ).toBe(true);
+    await service.flush();
+  });
+
   it('suppresses only one of two concurrent matching broadcasts for a single expected echo', async () => {
     const gate = createDeferred<{ playFabId: string } | null>();
     let discordQueries = 0;
@@ -930,18 +1003,59 @@ describe('PunishmentService history and idempotency', () => {
     expect(third.duplicate).toBe(true);
   });
 
-  it('derives a stable default idempotency key from caller content across clock changes', async () => {
-    let now = BASE_TIME;
-    const { service, store } = createHarness({ clock: { now: () => now } });
+  it('generates unique default occurrence keys for identical calls and dedups explicit-key retries', async () => {
+    const { service, store, webhookCalls } = createHarness();
     const first = await service.recordPunishment(baseInput());
-    now += 60_000;
-    const duplicate = await service.recordPunishment(baseInput());
-    const different = await service.recordPunishment(baseInput({ reason: 'Different reason' }));
+    const second = await service.recordPunishment(baseInput());
     expect(first.duplicate).toBe(false);
-    expect(duplicate.duplicate).toBe(true);
-    expect(different.duplicate).toBe(false);
+    expect(second.duplicate).toBe(false);
     expect(store.punishments).toHaveLength(2);
+
+    const explicitFirst = await service.recordPunishment(baseInput({ idempotencyKey: 'same-key' }));
+    const explicitRetry = await service.recordPunishment(baseInput({ idempotencyKey: 'same-key' }));
+    expect(explicitFirst.duplicate).toBe(false);
+    expect(explicitRetry.duplicate).toBe(true);
+    expect(store.punishments).toHaveLength(3);
     await service.flush();
+    expect(webhookCalls.filter((call) => call.kind === 'report')).toHaveLength(3);
+  });
+
+  it('records separate identical broadcasts as separate history/action entries and dedups explicit-key retries', async () => {
+    let now = BASE_TIME;
+    const { service, store, webhookCalls } = createHarness({ clock: { now: () => now } });
+    const event = broadcastEvent();
+
+    const first = await service.handlePunishmentBroadcast('eu_1', event);
+    now += 24 * 60 * 60 * 1000;
+    const second = await service.handlePunishmentBroadcast('eu_1', event);
+    await service.flush();
+    expect(first.suppressed).toBe(false);
+    expect(second.suppressed).toBe(false);
+    if (!first.suppressed && !second.suppressed) {
+      expect(first.record.duplicate).toBe(false);
+      expect(second.record.duplicate).toBe(false);
+    }
+    expect(store.punishments).toHaveLength(2);
+    expect(store.adminActions.size).toBe(2);
+    expect([...store.adminActions.values()].reduce((sum, action) => sum + action.count, 0)).toBe(2);
+    expect(webhookCalls.filter((call) => call.kind === 'report')).toHaveLength(2);
+
+    const third = await service.handlePunishmentBroadcast('eu_1', event, {
+      idempotencyKey: 'broadcast-event-1',
+    });
+    const retry = await service.handlePunishmentBroadcast('eu_1', event, {
+      idempotencyKey: 'broadcast-event-1',
+    });
+    await service.flush();
+    expect(third.suppressed).toBe(false);
+    expect(retry.suppressed).toBe(false);
+    if (!third.suppressed && !retry.suppressed) {
+      expect(third.record.duplicate).toBe(false);
+      expect(retry.record.duplicate).toBe(true);
+    }
+    expect(store.punishments).toHaveLength(3);
+    expect([...store.adminActions.values()].reduce((sum, action) => sum + action.count, 0)).toBe(3);
+    expect(webhookCalls.filter((call) => call.kind === 'report')).toHaveLength(3);
   });
 
   it('rolls back an inserted punishment when AdminAction fails so a retry repairs both writes and report', async () => {
