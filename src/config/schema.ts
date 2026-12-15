@@ -12,7 +12,7 @@ const nonNegativeInt = z.number().int().nonnegative();
 
 const playfabId = z
   .string()
-  .regex(/^[A-Fa-f0-9]{16}$/, 'must be a 16-character hexadecimal PlayFab ID');
+  .regex(/^[A-Fa-f0-9]{14,16}$/, 'must be a 14-16 character hexadecimal PlayFab ID');
 
 const banLimitOverrideFlags = z.strictObject({
   all: z.boolean().default(false),

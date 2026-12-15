@@ -255,6 +255,7 @@ describe('parseConfig', () => {
         { role: 'Head Admin', durationCap: true, permanent: true },
         { discordUserId: '100000000000000099', bypassBanLimits: true, servers: ['eu_1'] },
         { playfabId: 'A1B2C3D4E5F60708', perAdminWindow: true },
+        { playfabId: '909275ECE8FEDDB', durationCap: true },
       ],
     };
     raw.servers = [
@@ -348,6 +349,7 @@ describe('parseConfig', () => {
       overrides: [
         { role: 'Ghost Role', servers: ['missing_srv'], bypassBanLimits: true },
         { playfabId: 'not-hex', durationCap: true },
+        { playfabId: '100000000000000099', durationCap: true },
         { bypassBanLimits: true },
         { role: 'Moderator' },
       ],
@@ -358,9 +360,10 @@ describe('parseConfig', () => {
       expect.arrayContaining([
         'config.json banLimits.overrides[0].role: unknown role name "Ghost Role"',
         'config.json banLimits.overrides[0].servers[0]: unknown server id "missing_srv"',
-        'config.json banLimits.overrides[1].playfabId: must be a 16-character hexadecimal PlayFab ID',
-        'config.json banLimits.overrides[2]: must specify at least one of role, discordUserId, or playfabId',
-        'config.json banLimits.overrides[3]: must enable bypassBanLimits or at least one granular flag (durationCap, permanent, perTargetWindow, perAdminWindow)',
+        'config.json banLimits.overrides[1].playfabId: must be a 14-16 character hexadecimal PlayFab ID',
+        'config.json banLimits.overrides[2].playfabId: must be a 14-16 character hexadecimal PlayFab ID',
+        'config.json banLimits.overrides[3]: must specify at least one of role, discordUserId, or playfabId',
+        'config.json banLimits.overrides[4]: must enable bypassBanLimits or at least one granular flag (durationCap, permanent, perTargetWindow, perAdminWindow)',
       ]),
     );
   });
