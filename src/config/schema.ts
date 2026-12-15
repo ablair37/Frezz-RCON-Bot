@@ -278,6 +278,14 @@ const serverSchema = z.strictObject({
   saveAdminActivity: z.boolean().default(true),
   teleportSystem: z.boolean().default(false),
   automod: z.boolean().default(false),
+  whitelist: z
+    .strictObject({
+      /** Enforced by default until a per-server stored whitelist state overrides it. */
+      enabled: z.boolean().default(false),
+      /** When enabling via Discord/helpers, also kick non-whitelisted players already online. */
+      kickOnlineOnEnable: z.boolean().default(true),
+    })
+    .prefault({}),
   punishments: z.strictObject({ save: z.boolean().default(true) }).prefault({}),
   killstreaks: z
     .strictObject({

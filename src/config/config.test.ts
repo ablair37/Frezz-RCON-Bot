@@ -47,6 +47,7 @@ describe('parseConfig', () => {
     });
     expect(server?.mapVote.enabled).toBe(false);
     expect(server?.killstreaks).toEqual({ enabled: false, countBotKills: false });
+    expect(server?.whitelist).toEqual({ enabled: false, kickOnlineOnEnable: true });
     expect(server?.logChannels).toEqual({});
     expect(server?.banLimits).toBeUndefined();
     expect(config.banLimits).toEqual({
