@@ -2,6 +2,7 @@
 import { addServerOption } from '../registry.js';
 import type { SlashCommand } from '../types.js';
 import {
+  deliverAudit,
   MAX_SAY_LENGTH,
   MESSAGES,
   readAdmin,
@@ -43,6 +44,12 @@ export function createSayCommand(deps: ModerationDeps = {}): SlashCommand {
         await ctx.reply(MESSAGES.noServer);
         return;
       }
+      // Every /say must be audited, so without an audit destination nothing is sent.
+      const auditSink = resolved.auditSink;
+      if (!auditSink) {
+        await ctx.reply(MESSAGES.noAuditSink);
+        return;
+      }
       const message = readRequiredText(ctx, MESSAGE_OPTION, MAX_SAY_LENGTH);
       if (!message) {
         await ctx.reply('The message cannot be empty.');
@@ -55,25 +62,29 @@ export function createSayCommand(deps: ModerationDeps = {}): SlashCommand {
         await ctx.reply(sent.message);
         return;
       }
-      if (resolved.auditSink) {
-        try {
-          await resolved.auditSink({
-            action: 'say',
-            serverId: server.id,
-            serverName: server.name,
-            channelId: server.logChannels.audit ?? null,
-            adminDiscordId: admin.discordId,
-            adminName: admin.name,
-            text: message,
-            date: resolved.now?.() ?? new Date(),
-          });
-        } catch (error) {
-          ctx.logger.warn({ err: error, serverId: server.id }, 'Could not audit /say');
-        }
-      } else {
-        ctx.logger.warn({ serverId: server.id }, 'No moderation audit sink: /say was not audited');
-      }
-      await ctx.reply(`Done: said on ${safeText(server.name)}: ${safeText(message)}`);
+      const audited = await deliverAudit(
+        auditSink,
+        {
+          action: 'say',
+          serverId: server.id,
+          serverName: server.name,
+          channelId: server.logChannels.audit ?? null,
+          adminDiscordId: admin.discordId,
+          adminName: admin.name,
+          text: message,
+          date: resolved.now?.() ?? new Date(),
+        },
+        ctx.logger,
+        resolved.auditTimeoutMs,
+      );
+      // The message is already out, so this is still a success; say if the audit post failed.
+      const warning =
+        audited === 'ok'
+          ? ''
+          : audited === 'timeout'
+            ? '\nWarning: the audit log did not answer in time; the bot logged it instead.'
+            : '\nWarning: this could not be posted to the audit log; the bot logged it instead.';
+      await ctx.reply(`Done: said on ${safeText(server.name)}: ${safeText(message)}${warning}`);
     },
   };
 }

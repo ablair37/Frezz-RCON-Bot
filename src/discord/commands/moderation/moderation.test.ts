@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import pino from 'pino';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig, ServerConfig } from '../../../config/index.js';
 import {
   PunishmentService,
@@ -23,9 +23,11 @@ import {
   createMuteCommand,
   createRenameCommand,
   createSayCommand,
+  createDiscordModerationAuditSink,
   createUnbanCommand,
   isModerationFailureResponse,
   sanitizeRconText,
+  setDefaultModerationAuditSink,
   type ModerationAuditEntry,
   type ModerationDeps,
   type ModerationManagerLike,
@@ -353,6 +355,40 @@ describe('/say', () => {
     expect(lastText(replies)).toMatch(/Done/);
   });
 
+  it('replies even when the audit sink never settles', async () => {
+    const h = harness();
+    h.deps.auditSink = () => new Promise<void>(() => {});
+    h.deps.auditTimeoutMs = 20;
+    const c = context({ message: 'hi' });
+    const outcome = await Promise.race([
+      createSayCommand(h.deps)
+        .execute(c.ctx)
+        .then(() => 'finished'),
+      new Promise((resolve) => setTimeout(() => resolve('hung'), 1000)),
+    ]);
+    expect(outcome).toBe('finished');
+    expect(h.sent).toHaveLength(1);
+    expect(lastText(c.replies)).toMatch(/^Done/);
+    expect(lastText(c.replies)).toMatch(/audit log/);
+  });
+
+  it('says it was sent but warns when the audit sink fails', async () => {
+    const h = harness();
+    h.deps.auditSink = () => Promise.reject(new Error('Discord down'));
+    const { replies } = await run(createSayCommand(h.deps), { message: 'hi' });
+    expect(h.sent).toHaveLength(1);
+    expect(lastText(replies)).toMatch(/^Done/);
+    expect(lastText(replies)).toMatch(/could not be posted to the audit log/);
+  });
+
+  it('refuses to send when no audit sink is set up', async () => {
+    const h = harness();
+    delete h.deps.auditSink;
+    const { replies } = await run(createSayCommand(h.deps), { message: 'hi' });
+    expect(h.sent).toEqual([]);
+    expect(lastText(replies)).toMatch(/audit log is not set up/);
+  });
+
   it('does not audit or claim success when the server refuses', async () => {
     const h = harness({ reply: 'Unknown command' });
     const { replies } = await run(createSayCommand(h.deps), { message: 'hi' });
@@ -528,6 +564,70 @@ describe('unsupported online player ids', () => {
     expect(lastText(replies)).toMatch(/PlayFab/);
     expect(send).not.toHaveBeenCalled();
     expect(h.echoes).toEqual([]);
+  });
+});
+
+describe('moderation audit sink wiring', () => {
+  afterEach(() => {
+    setDefaultModerationAuditSink(undefined);
+  });
+
+  it('uses the default audit sink when the command was created without one', async () => {
+    const h = harness();
+    delete h.deps.auditSink;
+    const audits: ModerationAuditEntry[] = [];
+    setDefaultModerationAuditSink((entry) => {
+      audits.push(entry);
+    });
+    const { replies } = await run(createSayCommand(h.deps), { message: 'hi' });
+    expect(h.sent).toHaveLength(1);
+    expect(audits).toHaveLength(1);
+    expect(lastText(replies)).toBe('Done: said on EU 1: hi');
+  });
+
+  it('posts /say audits to the server audit channel without pings', async () => {
+    const post = vi.fn<(route: string, options: { body: unknown }) => Promise<unknown>>(() =>
+      Promise.resolve({}),
+    );
+    const sink = createDiscordModerationAuditSink({ post });
+    await sink({
+      action: 'say',
+      serverId: 'eu1',
+      serverName: 'EU 1',
+      channelId: '555555555555555555',
+      adminDiscordId: ADMIN_ID,
+      adminName: 'Mod *Joe*',
+      text: 'hi @everyone',
+      date: new Date('2026-12-15T00:00:00Z'),
+    });
+    expect(post).toHaveBeenCalledOnce();
+    const [route, options] = post.mock.calls[0]!;
+    expect(route).toBe('/channels/555555555555555555/messages');
+    const body = options.body as { content: string; allowed_mentions: unknown };
+    expect(body.allowed_mentions).toEqual({ parse: [] });
+    expect(body.content).toContain('/say');
+    expect(body.content).toContain('EU 1');
+    expect(body.content).toContain(ADMIN_ID);
+    expect(body.content).toContain('Mod \\*Joe\\*');
+    expect(body.content).not.toContain('@everyone');
+  });
+
+  it('fails (so /say warns) when the server has no audit channel', async () => {
+    const post = vi.fn(() => Promise.resolve({}));
+    const sink = createDiscordModerationAuditSink({ post });
+    await expect(
+      sink({
+        action: 'say',
+        serverId: 'eu1',
+        serverName: 'EU 1',
+        channelId: null,
+        adminDiscordId: ADMIN_ID,
+        adminName: 'Mod Joe',
+        text: 'hi',
+        date: new Date(),
+      }),
+    ).rejects.toThrow(/No audit channel/);
+    expect(post).not.toHaveBeenCalled();
   });
 });
 

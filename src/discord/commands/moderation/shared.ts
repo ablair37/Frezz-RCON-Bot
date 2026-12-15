@@ -1,4 +1,5 @@
 import { escapeMarkdown, SlashCommandBuilder } from 'discord.js';
+import type { Logger } from 'pino';
 import type { ServerConfig } from '../../../config/index.js';
 import { isValidPlayFabId, type PunishmentType } from '../../../db/models/index.js';
 import type {
@@ -46,18 +47,79 @@ export interface ModerationDeps {
   auditSink?: ModerationAuditSink;
   /** RCON timeout in ms; defaults to the server's `rcon.commandTimeoutMs`. */
   timeoutMs?: number;
+  /** How long a reply waits for the audit sink, in ms. Default `DEFAULT_AUDIT_TIMEOUT_MS`. */
+  auditTimeoutMs?: number;
   now?: () => Date;
 }
 
+/** Keeps a stalled audit destination well inside Discord's 15-minute deferred-reply window. */
+export const DEFAULT_AUDIT_TIMEOUT_MS = 3000;
+
 let defaults: ModerationDeps = {};
+let defaultAuditSink: ModerationAuditSink | undefined;
 
 /** Composition-root hook: the live manager, punishment service and audit sink. */
 export function setDefaultModerationDeps(deps: ModerationDeps): void {
   defaults = { ...deps };
 }
 
+/**
+ * Composition-root hook for the audit sink alone, so the Discord client can wire it (like the
+ * RCON audit sink) before the manager and punishment service exist. A sink passed through
+ * `setDefaultModerationDeps` or to a command factory takes precedence.
+ */
+export function setDefaultModerationAuditSink(sink: ModerationAuditSink | undefined): void {
+  defaultAuditSink = sink;
+}
+
+export function getDefaultModerationAuditSink(): ModerationAuditSink | undefined {
+  return defaultAuditSink;
+}
+
 export function resolveDeps(options: ModerationDeps): ModerationDeps {
-  return { ...defaults, ...options };
+  const resolved = { ...defaults, ...options };
+  resolved.auditSink ??= defaultAuditSink;
+  return resolved;
+}
+
+export type AuditDelivery = 'ok' | 'failed' | 'timeout';
+
+/**
+ * Posts one audit entry, waiting at most `timeoutMs`. The entry is always written to the bot's
+ * own log first, so it survives a failed or stalled sink. Never throws; a sink that settles
+ * after the timeout is still logged if it fails.
+ */
+export async function deliverAudit(
+  sink: ModerationAuditSink,
+  entry: ModerationAuditEntry,
+  logger: Pick<Logger, 'info' | 'warn'>,
+  timeoutMs = DEFAULT_AUDIT_TIMEOUT_MS,
+): Promise<AuditDelivery> {
+  logger.info({ audit: entry }, 'Moderation action audited');
+  // An async wrapper turns a synchronous throw from the sink into a rejection.
+  const delivery = (async () => {
+    await sink(entry);
+  })();
+  const settled = delivery.then(
+    (): AuditDelivery => 'ok',
+    (error: unknown): AuditDelivery => {
+      logger.warn({ err: error, serverId: entry.serverId }, 'Moderation audit sink failed');
+      return 'failed';
+    },
+  );
+  let timer: NodeJS.Timeout | undefined;
+  const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_AUDIT_TIMEOUT_MS;
+  const timedOut = new Promise<AuditDelivery>((resolve) => {
+    timer = setTimeout(() => {
+      logger.warn({ serverId: entry.serverId }, 'Moderation audit sink timed out');
+      resolve('timeout');
+    }, limit);
+  });
+  try {
+    return await Promise.race([settled, timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export const PLAYER_OPTION = 'player';
@@ -76,6 +138,7 @@ export const MESSAGES = {
   notOnline: 'That player is not online on this server.',
   cancelled: 'Cancelled: nothing was done.',
   timeout: 'Timed out: nothing was done.',
+  noAuditSink: 'The audit log is not set up on this bot, so /say is disabled. Nothing was sent.',
   unsupportedId:
     'That player has no PlayFab id on this server (for example a Steam id), so the action could not be logged. Nothing was done.',
 } as const;
