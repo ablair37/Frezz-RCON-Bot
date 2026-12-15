@@ -1,3 +1,10 @@
+import { addAdminCommand } from './addadmin.js';
+import { whitelistCommand } from '../../features/whitelist/command.js';
+import { killstreaksCommand } from './killstreaks.js';
+import { adminsCommand } from './admins.js';
+import { globalAddAdminCommand } from './globaladdadmin.js';
+import { globalRemoveAdminCommand } from './globalremoveadmin.js';
+import { historyCommands } from './history/index.js';
 import {
   chatlogCommand,
   infoCommand,
@@ -7,8 +14,35 @@ import {
 } from './info/index.js';
 import { linkCommand } from './link.js';
 import { rconCommand } from './owner/index.js';
+import { removeAdminCommand } from './removeadmin.js';
 import type { SlashCommand } from './types.js';
 
+export { addAdminCommand, createAddAdminCommand } from './addadmin.js';
+export {
+  addDiscordUserOption,
+  addPlayFabOption,
+  adminCommandAllowed,
+  confirmAdminAction,
+  formatGlobalAdminResult,
+  formatServerAdminResult,
+  getDefaultAdminService,
+  setDefaultAdminService,
+  type AdminCommandOptions,
+  type AdminConfirmFn,
+  type AdminMutationServiceLike,
+  type AdminReportServiceLike,
+  type AdminServiceLike,
+} from './admin-shared.js';
+export {
+  adminsCommand,
+  createAdminsCommand,
+  formatPlaytime,
+  type AdminsCommandOptions,
+} from './admins.js';
+export { createGlobalAddAdminCommand, globalAddAdminCommand } from './globaladdadmin.js';
+export { createGlobalRemoveAdminCommand, globalRemoveAdminCommand } from './globalremoveadmin.js';
+export * from './info/index.js';
+export * from './history/index.js';
 export {
   canManageAdminLinks,
   createLinkCommand,
@@ -16,14 +50,21 @@ export {
   linkCommand,
   type LinkCommandOptions,
 } from './link.js';
+export * from './owner/index.js';
 export {
+  addOptionalServerOption,
   addServerOption,
   CommandRegistry,
   registerGuildCommands,
   SERVER_OPTION,
 } from './registry.js';
-export * from './info/index.js';
-export * from './owner/index.js';
+export {
+  createKillstreaksCommand,
+  killstreaksCommand,
+  setDefaultKillstreaksSource,
+  type KillstreaksCommandSource,
+} from './killstreaks.js';
+export { createRemoveAdminCommand, removeAdminCommand } from './removeadmin.js';
 export type {
   AutocompleteContext,
   CommandContext,
@@ -34,6 +75,14 @@ export type {
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
 export const commands: readonly SlashCommand[] = [
+  killstreaksCommand,
+  whitelistCommand,
+  ...historyCommands,
+  adminsCommand,
+  addAdminCommand,
+  removeAdminCommand,
+  globalAddAdminCommand,
+  globalRemoveAdminCommand,
   linkCommand,
   playersCommand,
   serverCommand,

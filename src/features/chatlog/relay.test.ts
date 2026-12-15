@@ -251,11 +251,11 @@ describe('ChatRelay', () => {
     expect(euCalls[0]?.signal).toBeInstanceOf(AbortSignal);
 
     expect(euCalls[0]?.payload).toEqual({
-      content: '[Player] [say] EU #1 (eu_1) Bob: hello everyone',
+      content: '[Player] [say] EU \\#1 (eu_1) Bob: hello everyone',
       allowed_mentions: { parse: [] },
     });
-    expect(euCalls[1]?.payload.content).toBe('[Admin] [team] EU #1 (eu_1) Alice: watch left');
-    expect(naCalls[0]?.payload.content).toBe('[Player] [team] NA #1 (na_1) Bob: flank left!');
+    expect(euCalls[1]?.payload.content).toBe('[Admin] [team] EU \\#1 (eu_1) Alice: watch left');
+    expect(naCalls[0]?.payload.content).toBe('[Player] [team] NA \\#1 (na_1) Bob: flank left!');
 
     const euStatus = relay.getServerStatus('eu_1');
     const naStatus = relay.getServerStatus('na_1');
@@ -297,7 +297,7 @@ describe('ChatRelay', () => {
     await relay.flush();
 
     expect(mock.calls[0]?.payload.content).toBe(
-      '[Admin] [admin] EU #1 (eu_1) Mod: secret admin note',
+      '[Admin] [admin] EU \\#1 (eu_1) Mod: secret admin note',
     );
     await relay.stop();
   });
@@ -319,7 +319,7 @@ describe('ChatRelay', () => {
     );
     await relay.flush();
 
-    expect(mock.calls[0]?.payload.content).toBe('[Player] [say] EU #1 (eu_1) Alice: hello');
+    expect(mock.calls[0]?.payload.content).toBe('[Player] [say] EU \\#1 (eu_1) Alice: hello');
     await relay.stop();
   });
 
@@ -610,10 +610,10 @@ describe('ChatRelay', () => {
     await relay.flush();
 
     expect(mock.calls.map((call) => call.payload.content)).toEqual([
-      '[Player] [say] EU #1 (eu_1) Alice: message 1',
-      '[Player] [say] EU #1 (eu_1) Alice: message 4',
-      '[Player] [say] EU #1 (eu_1) Alice: message 5',
-      '[Player] [say] EU #1 (eu_1) Alice: message 6',
+      '[Player] [say] EU \\#1 (eu_1) Alice: message 1',
+      '[Player] [say] EU \\#1 (eu_1) Alice: message 4',
+      '[Player] [say] EU \\#1 (eu_1) Alice: message 5',
+      '[Player] [say] EU \\#1 (eu_1) Alice: message 6',
     ]);
     expect(relay.getServerStatus('eu_1')).toMatchObject({
       pending: 0,

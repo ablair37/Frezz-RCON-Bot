@@ -27,6 +27,14 @@ export interface Punishment {
   date: Date;
   /** Optional original ObjectId string from the legacy Schweppes `logs` collection for idempotent import. */
   legacyId?: string;
+  /** Optional idempotency key for deduplicating retries and bot-issued echo events. */
+  idempotencyKey?: string;
+  /**
+   * True until the AdminAction count commits; false until its best-effort report is claimed.
+   * The count and true-to-false transition share a transaction. Absent (including legacy and
+   * imported rows) means already handled. Retries must use the same idempotency key.
+   */
+  adminActionPending?: boolean;
 }
 
 const punishmentSchema = new Schema<Punishment>(
@@ -54,6 +62,8 @@ const punishmentSchema = new Schema<Punishment>(
     admin: { type: adminIdentitySchema, required: true },
     date: { type: Date, required: true, default: () => new Date() },
     legacyId: { type: String, trim: true },
+    idempotencyKey: { type: String, trim: true },
+    adminActionPending: { type: Boolean },
   },
   {
     collection: 'punishments',
@@ -72,6 +82,8 @@ punishmentSchema.index({ serverId: 1, date: -1 });
 punishmentSchema.index({ date: -1 });
 // Idempotent M7 import from legacy Mongo logs.
 punishmentSchema.index({ legacyId: 1 }, { unique: true, sparse: true });
+// Idempotent moderation event recording (retries / bot echo suppression).
+punishmentSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
 
 export const PunishmentModel: Model<Punishment> =
   (mongoose.models.Punishment as Model<Punishment> | undefined) ??
