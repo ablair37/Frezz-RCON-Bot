@@ -385,6 +385,8 @@ export class AdminGuard {
     // unchanged baseline would repeatedly ping for the same uncorrected admin change.
     if (!this.running || !state.resolved.rollbackEnabled || this.reconnectChecks.has(serverId))
       return;
+    // Fresh reconnect recovery owns this server's unresolved changes until it settles.
+    this.cancelAdminRecheck(serverId);
     const generation = state.connectionGeneration;
     const handle = this.setTimer(
       () => {
@@ -462,6 +464,7 @@ export class AdminGuard {
           }
           const freshCurrent = normalizeIdSet(fresh.admins);
           this.applyObservedApprovals(state, freshCurrent);
+          this.cancelAdminRecheck(serverId);
           const previous = new Set(state.expected);
           await this.processAdminListDiff(
             {
@@ -682,6 +685,10 @@ export class AdminGuard {
   /** Coalesce skipped changes, then observe again instead of replaying an old diff. */
   private scheduleAdminRecheck(state: ServerState, delay: number, unknownDeadline?: number): void {
     const serverId = state.resolved.config.id;
+    if (this.reconnectChecks.has(serverId)) {
+      this.cancelAdminRecheck(serverId);
+      return;
+    }
     if (!this.running || this.adminRecheckTimers.has(serverId)) return;
     const handle = this.setTimer(
       () => {

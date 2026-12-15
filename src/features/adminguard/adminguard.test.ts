@@ -1732,6 +1732,59 @@ describe('AdminGuard batch rollback lifecycle', () => {
 });
 
 describe('AdminGuard reconnect reconciliation', () => {
+  it('lets reconnect recovery own a cooldown-skipped target without a second rollback', async () => {
+    const h = setup({ rollbackAdmins: true });
+    h.manager.setServerState('eu_1', { admins: [ADMIN_1] });
+    h.guard.start();
+    h.manager.setServerState('eu_1', { admins: [ADMIN_1, ADMIN_2] });
+    h.manager.emit('adminListDiff', makeDiff({ previous: [ADMIN_1], added: [ADMIN_2] }));
+    await flush();
+    h.advance(1000);
+    h.manager.setServerState('eu_1', { admins: [ADMIN_1] });
+    reconnect(h);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.manager.refreshHandler = async (serverId) => {
+      await held;
+      h.manager.setServerState(serverId, {
+        admins: [ADMIN_1, ADMIN_3],
+        adminsRefreshedAt: new Date(h.now()),
+      });
+      h.manager.emit('adminListDiff', makeDiff({ previous: [ADMIN_1], added: [ADMIN_3] }));
+    };
+    // Simulate authentication's independent refresh observing X while cooldown is active.
+    const refresh = h.manager.refreshServer('eu_1');
+    h.advance(250);
+    await flush();
+    release();
+    await refresh;
+    await flush();
+    h.manager.refreshHandler = (serverId) =>
+      h.manager.setServerState(serverId, {
+        admins: [ADMIN_1, ADMIN_3],
+        adminsRefreshedAt: new Date(h.now()),
+      });
+    h.advance(3750);
+    await flush();
+    // The cached list intentionally remains stale after the successful RCON command.
+    for (const delay of [1, 5000, 5000]) {
+      h.advance(delay);
+      await flush();
+    }
+    expect(h.manager.sent.map((entry) => entry.command)).toEqual([
+      `removeadmin ${ADMIN_2}`,
+      `removeadmin ${ADMIN_3}`,
+    ]);
+    expect(
+      h.alerts.filter(
+        (alert) => alert.adminId === ADMIN_3 && alert.rollback.skippedReason !== 'rate_limited',
+      ),
+    ).toHaveLength(1);
+    expect(h.timers.pendingCount()).toBe(0);
+    h.guard.stop();
+  });
   function reconnect(h: ReturnType<typeof setup>, known = true): void {
     for (const connected of [false, true]) {
       h.manager.setServerState('eu_1', { connected, adminsKnown: connected && known });
