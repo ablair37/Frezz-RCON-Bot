@@ -179,11 +179,15 @@ describe('PlayerLinkService', () => {
       linkedByDiscordId: OWNER_ID,
     });
 
-    // Someone else tries to redeem a code for PLAYFAB_A using DISCORD_B -> PLAYFAB_CONFLICT.
+    // Someone else tries to redeem a code for PLAYFAB_A using DISCORD_B -> PLAYFAB_CONFLICT
+    // without leaking the existing owner's Discord ID.
     const codeA = await service.createVerificationCode({ playFabId: PLAYFAB_A });
-    await expect(
-      service.redeemVerificationCode({ code: codeA.code, discordId: DISCORD_B }),
-    ).rejects.toMatchObject({ code: 'PLAYFAB_CONFLICT' });
+    const conflictErr = await service
+      .redeemVerificationCode({ code: codeA.code, discordId: DISCORD_B })
+      .catch((err: unknown) => err);
+    expect(conflictErr).toBeInstanceOf(LinkServiceError);
+    expect((conflictErr as LinkServiceError).code).toBe('PLAYFAB_CONFLICT');
+    expect((conflictErr as LinkServiceError).message).not.toContain(DISCORD_A);
 
     // Code was unconsumed on conflict, so DISCORD_A (owner of PLAYFAB_A) can still redeem/refresh it.
     const refreshed = await service.redeemVerificationCode({

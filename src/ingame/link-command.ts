@@ -25,12 +25,13 @@ export interface InGameLinkCommandResult {
 }
 
 /**
- * Strips control characters and collapses whitespace so player names or other text interpolated
- * into Mordhau RCON `Say` / chat replies can never inject newlines or RCON command separators.
+ * Strips all Unicode control characters (C0/DEL/C1, including NUL, ESC, CR, LF, TAB) and collapses
+ * whitespace so player names or other text interpolated into Mordhau RCON replies can never fail
+ * NUL-byte wire validation or inject control sequences / command separators.
  */
 function sanitizeRconText(value: string): string {
   return value
-    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\p{Cc}+/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -41,9 +42,13 @@ function formatExpiryMinutes(ttlMs: number): string {
 }
 
 /**
- * Handles the in-game `!link` command for admins/players initiating self-service Discord linking.
+ * Handles the in-game `!link` command for admins initiating self-service Discord linking.
  * Generates a short-lived, single-use verification code tied to the caller's PlayFab ID and
- * returns a sanitized in-game reply message for the RCON chat/whisper layer (#17/#18) to send.
+ * returns a sanitized in-game reply message.
+ *
+ * Security note for `#17`/`#18` wiring: the reply contains the single-use verification code, so
+ * the in-game router must gate `!link` to authorized admins and deliver the reply privately
+ * (whisper/private admin feedback) rather than broadcasting it to public server chat.
  */
 export async function handleInGameLinkCommand(
   input: InGameLinkCommandInput,

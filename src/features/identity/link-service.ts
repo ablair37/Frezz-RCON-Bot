@@ -507,7 +507,7 @@ export function createPlayerLinkService(options: PlayerLinkServiceOptions = {}):
         if (byPlayFab && byPlayFab.discordId !== discordId) {
           throw new LinkServiceError(
             'PLAYFAB_CONFLICT',
-            `PlayFab ID ${playFabId} is already linked to another Discord account (<@${byPlayFab.discordId}>). Ask a senior admin to unlink it first.`,
+            `PlayFab ID ${playFabId} is already linked to another Discord account. Ask a senior admin to unlink it first.`,
           );
         }
         if (byDiscord && byDiscord.playFabId !== playFabId) {
