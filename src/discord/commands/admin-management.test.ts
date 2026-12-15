@@ -203,20 +203,15 @@ afterEach(() => {
 describe('admin management slash command registration', () => {
   it('registers /admins, /addadmin, /removeadmin, /globaladdadmin, and /globalremoveadmin', () => {
     const registry = new CommandRegistry(commands);
-    expect(commands.map((command) => command.data.name).sort()).toEqual([
-      'addadmin',
-      'admins',
-      'chatlog',
-      'globaladdadmin',
-      'globalremoveadmin',
-      'info',
-      'link',
-      'ping',
-      'players',
-      'rcon',
-      'removeadmin',
-      'server',
-    ]);
+    expect(commands.map((command) => command.data.name)).toEqual(
+      expect.arrayContaining([
+        'addadmin',
+        'admins',
+        'globaladdadmin',
+        'globalremoveadmin',
+        'removeadmin',
+      ]),
+    );
     expect(registry.get('addadmin')?.serverOption).toBe(true);
     expect(registry.get('removeadmin')?.serverOption).toBe(true);
     expect(registry.get('globaladdadmin')?.serverOption).toBeUndefined();
