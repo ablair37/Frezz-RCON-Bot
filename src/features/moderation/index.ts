@@ -72,3 +72,17 @@ export type {
   WebhookSendRequest,
   WebhookSender,
 } from './types.js';
+export {
+  BanLimitChecker,
+  MongoPunishmentCounter,
+  limitedActionFor,
+  resolveBanLimits,
+  type BanLimitCheckInput,
+  type BanLimitCheckerOptions,
+  type BanLimitExemptions,
+  type BanLimitKind,
+  type BanLimitResult,
+  type EffectiveBanLimits,
+  type LimitedAction,
+  type PunishmentCounter,
+} from './ban-limits.js';
