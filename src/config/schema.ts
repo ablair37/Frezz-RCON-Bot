@@ -349,6 +349,8 @@ export const configSchema = z
   .strictObject({
     discord: z.strictObject({
       guildId: snowflake,
+      /** Discord user ID allowed to run owner-only commands such as `/rcon` (fail closed if unset). */
+      ownerId: snowflake.optional(),
       roles: z.array(role).default([]),
     }),
     timezone: timezone.default('UTC'),

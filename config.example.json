@@ -1,6 +1,7 @@
 {
   "discord": {
     "guildId": "100000000000000001",
+    "ownerId": "100000000000000099",
     "roles": [
       {
         "name": "Owner",

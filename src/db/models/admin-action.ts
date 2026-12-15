@@ -1,10 +1,12 @@
 import mongoose, { Schema, type Model } from 'mongoose';
 import {
+  ADMIN_SOURCES,
   DISCORD_ID_ERROR,
   DISCORD_ID_REGEX,
   PLAYFAB_ID_ERROR,
   PLAYFAB_ID_REGEX,
   UTC_DATE_KEY_REGEX,
+  type AdminSource,
 } from './shared.js';
 
 export interface AdminAction {
@@ -14,10 +16,20 @@ export interface AdminAction {
   adminName: string;
   playFabId?: string;
   discordId?: string;
+  /** Execution source when known (discord/ingame/console/automod/system). */
+  source?: AdminSource;
   command: string;
   /** UTC day bucket in YYYY-MM-DD format. */
   date: string;
   count: number;
+  /** Most recent raw input/command for audited one-off commands such as `/rcon`. */
+  lastCommand?: string;
+  /** Timestamp of the most recent audited invocation. */
+  lastTimestamp?: Date;
+  /** Whether the most recent audited invocation succeeded. */
+  lastSuccess?: boolean;
+  /** Error/denial reason from the most recent audited invocation, if it failed. */
+  lastError?: string;
 }
 
 const adminActionSchema = new Schema<AdminAction>(
@@ -35,6 +47,7 @@ const adminActionSchema = new Schema<AdminAction>(
       trim: true,
       match: [DISCORD_ID_REGEX, DISCORD_ID_ERROR],
     },
+    source: { type: String, enum: ADMIN_SOURCES },
     command: { type: String, required: true, trim: true, lowercase: true, minlength: 1 },
     date: {
       type: String,
@@ -47,6 +60,10 @@ const adminActionSchema = new Schema<AdminAction>(
       default: 0,
       min: [0, 'count cannot be negative'],
     },
+    lastCommand: { type: String, trim: true },
+    lastTimestamp: { type: Date },
+    lastSuccess: { type: Boolean },
+    lastError: { type: String, trim: true },
   },
   {
     collection: 'admin_actions',
