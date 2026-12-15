@@ -6,18 +6,13 @@
         "name": "Owner",
         "ids": ["100000000000000002"],
         "commands": ["*"],
-        "receiveMentions": true,
-        "bypassBanLimits": true
+        "receiveMentions": true
       },
       {
         "name": "Head Admin",
         "ids": ["100000000000000005"],
         "commands": ["*"],
-        "receiveMentions": true,
-        "bypassBanLimits": {
-          "durationCap": true,
-          "permanent": true
-        }
+        "receiveMentions": true
       },
       {
         "name": "Moderator",
@@ -82,6 +77,10 @@
       "alertOnTrip": true
     },
     "overrides": [
+      {
+        "role": "Owner",
+        "bypassBanLimits": true
+      },
       {
         "role": "Head Admin",
         "durationCap": true,

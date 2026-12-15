@@ -82,7 +82,7 @@ describe('parseConfig', () => {
     expect(config.banLimits.enabled).toBe(true);
     expect(config.banLimits.banDurationCapsMinutes).toEqual([15, 60, 1440, 4320, 20160]);
     expect(config.banLimits.muteDurationCapsMinutes).toEqual([60, 60, 1440, 4320, 20160]);
-    expect(config.banLimits.overrides).toHaveLength(2);
+    expect(config.banLimits.overrides).toHaveLength(3);
     expect(config.globalPunishments.retryQueue.maxAttempts).toBe(5);
     expect(config.servers[0]?.logChannels.audit).toBe('100000000000000021');
     expect(config.servers[0]?.logChannels.overrides).toBe('100000000000000022');
@@ -223,7 +223,7 @@ describe('parseConfig', () => {
     ]);
   });
 
-  it('accepts per-server banLimits overrides, role bypasses, and explicit overrides', () => {
+  it('accepts per-server banLimits overrides and explicit role/user/PlayFab overrides', () => {
     const raw = minimalConfig();
     raw.discord = {
       guildId: '100000000000000001',
@@ -232,26 +232,25 @@ describe('parseConfig', () => {
           name: 'Owner',
           ids: ['100000000000000002'],
           commands: ['*'],
-          bypassBanLimits: true,
         },
         {
           name: 'Head Admin',
           ids: ['100000000000000003'],
           commands: ['*'],
-          bypassBanLimits: { durationCap: true, permanent: true },
         },
       ],
     };
     raw.banLimits = {
       enabled: true,
       maxBanDurationMinutes: null,
-      maxMuteDurationMinutes: 0,
+      maxMuteDurationMinutes: 20160,
       banDurationCapsMinutes: [15, 60, 1440, 4320, 20160],
       muteDurationCapsMinutes: [60, 60, 1440, 4320, 20160],
       allowPermanent: true,
       perTargetWindow: { maxBans: 3, maxMutes: null, windowHours: 72 },
       perAdminWindow: { maxActions: 8, windowMinutes: 15, autoLockout: false, alertOnTrip: true },
       overrides: [
+        { role: 'Owner', bypassBanLimits: true },
         { role: 'Head Admin', durationCap: true, permanent: true },
         { discordUserId: '100000000000000099', bypassBanLimits: true, servers: ['eu_1'] },
         { playfabId: 'A1B2C3D4E5F60708', perAdminWindow: true },
@@ -278,16 +277,9 @@ describe('parseConfig', () => {
     ];
 
     const config = parseConfig(raw, validEnv);
-    expect(config.discord.roles[0]?.bypassBanLimits).toBe(true);
-    expect(config.discord.roles[1]?.bypassBanLimits).toEqual({
-      all: false,
-      durationCap: true,
-      permanent: true,
-      perTargetWindow: false,
-      perAdminWindow: false,
-    });
     expect(config.banLimits.maxBanDurationMinutes).toBeNull();
-    expect(config.banLimits.maxMuteDurationMinutes).toBe(0);
+    expect(config.banLimits.maxMuteDurationMinutes).toBe(20160);
+    expect(config.banLimits.overrides).toHaveLength(5);
     expect(config.banLimits.perTargetWindow).toEqual({
       maxBans: 3,
       maxMutes: null,
@@ -304,7 +296,7 @@ describe('parseConfig', () => {
   it('rejects negative or zero values in banLimits and globalPunishments', () => {
     const raw = minimalConfig();
     raw.banLimits = {
-      maxBanDurationMinutes: -1,
+      maxBanDurationMinutes: 0,
       maxMuteDurationMinutes: -5,
       banDurationCapsMinutes: [0],
       muteDurationCapsMinutes: [],
@@ -337,6 +329,32 @@ describe('parseConfig', () => {
     expect(
       problems.some((p) => p.startsWith('config.json globalPunishments.retryQueue.ttlHours:')),
     ).toBe(true);
+  });
+
+  it('rejects decreasing duration caps, caps above max duration, and duplicate role names', () => {
+    const raw = minimalConfig();
+    raw.discord = {
+      guildId: '100000000000000001',
+      roles: [
+        { name: 'Owner', ids: ['100000000000000002'] },
+        { name: 'Owner', ids: ['100000000000000003'] },
+      ],
+    };
+    raw.banLimits = {
+      maxBanDurationMinutes: 1440,
+      banDurationCapsMinutes: [20160, 15],
+      maxMuteDurationMinutes: 60,
+      muteDurationCapsMinutes: [30, 120],
+    };
+
+    expect(problemsFor(raw)).toEqual(
+      expect.arrayContaining([
+        'config.json discord.roles[1].name: duplicate role name "Owner"',
+        'config.json banLimits.banDurationCapsMinutes[0]: cannot exceed maxBanDurationMinutes (1440)',
+        'config.json banLimits.banDurationCapsMinutes[1]: must be greater than or equal to previous step (20160)',
+        'config.json banLimits.muteDurationCapsMinutes[1]: cannot exceed maxMuteDurationMinutes (60)',
+      ]),
+    );
   });
 
   it('rejects unknown role names, unknown server ids, and malformed banLimits overrides', () => {
