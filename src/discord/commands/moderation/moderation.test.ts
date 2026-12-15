@@ -493,6 +493,44 @@ describe('expected echo with the real PunishmentService', () => {
   });
 });
 
+describe('unsupported online player ids', () => {
+  const STEAM64 = '76561198000000001';
+
+  it('refuses a SteamID64 player before sending any RCON command', async () => {
+    const { service, store } = realService();
+    const send = vi.fn(() => Promise.resolve(''));
+    const manager: ModerationManagerLike = {
+      getOnlinePlayers: () => [online(STEAM64, 'Steamy')],
+      send,
+    };
+    for (const create of [
+      createKickCommand,
+      createBanCommand,
+      createKillCommand,
+      createRenameCommand,
+    ]) {
+      const { replies } = await run(create({ manager, punishments: service }), {
+        player: STEAM64,
+        duration: 5,
+        name: 'New',
+      });
+      expect(lastText(replies)).toMatch(/PlayFab/);
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(store.punishments).toHaveLength(0);
+  });
+
+  it('refuses a SteamID64 player picked by name too', async () => {
+    const send = vi.fn(() => Promise.resolve(''));
+    const h = harness();
+    h.deps.manager = { getOnlinePlayers: () => [online(STEAM64, 'Steamy')], send };
+    const { replies } = await run(createKickCommand(h.deps), { player: 'Steamy' });
+    expect(lastText(replies)).toMatch(/PlayFab/);
+    expect(send).not.toHaveBeenCalled();
+    expect(h.echoes).toEqual([]);
+  });
+});
+
 describe('autocomplete', () => {
   it('suggests online players from the allowed servers only', async () => {
     const h = harness();

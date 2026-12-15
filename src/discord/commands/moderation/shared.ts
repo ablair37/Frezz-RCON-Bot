@@ -1,6 +1,6 @@
 import { escapeMarkdown, SlashCommandBuilder } from 'discord.js';
 import type { ServerConfig } from '../../../config/index.js';
-import type { PunishmentType } from '../../../db/models/index.js';
+import { isValidPlayFabId, type PunishmentType } from '../../../db/models/index.js';
 import type {
   ExpectedEchoInput,
   ExpectedEchoRegistration,
@@ -76,6 +76,8 @@ export const MESSAGES = {
   notOnline: 'That player is not online on this server.',
   cancelled: 'Cancelled: nothing was done.',
   timeout: 'Timed out: nothing was done.',
+  unsupportedId:
+    'That player has no PlayFab id on this server (for example a Steam id), so the action could not be logged. Nothing was done.',
 } as const;
 
 const FAILURE_RE =
@@ -385,6 +387,13 @@ export async function runTargetedAction(
     return;
   }
   const player = target.player;
+  // The server can list a player under a SteamID64 (or another non-PlayFab id). The punishment
+  // log only accepts PlayFab ids, so acting would run on the server but leave no audit record.
+  // Refuse before anything is sent.
+  if (!isValidPlayFabId(player.id)) {
+    await ctx.reply({ content: MESSAGES.unsupportedId, components: [] });
+    return;
+  }
   const admin = readAdmin(ctx);
 
   // Registered before sending: the broadcast can arrive before the RCON reply does.
