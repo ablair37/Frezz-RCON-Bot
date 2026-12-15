@@ -95,10 +95,12 @@ export class MongoInfractionStore implements InfractionStore {
 
   async countActive(playFabId: string, now: Date, decayDays: number): Promise<number> {
     const cutoff = new Date(now.getTime() - decayDays * 86_400_000);
+    // Legacy imports keep the source casing of the ID, so match it case-insensitively.
+    const id = playFabId.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const rows = await InfractionModel.aggregate<{ total: number }>([
       {
         $match: {
-          playFabId: playFabId.toUpperCase(),
+          playFabId: { $regex: `^${id}$`, $options: 'i' },
           $or: [
             { expiresAt: { $gt: now } },
             // Legacy imports without an expiry decay by age.
