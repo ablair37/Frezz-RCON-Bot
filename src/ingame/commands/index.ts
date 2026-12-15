@@ -2,6 +2,9 @@ import type { InGameCommandManager, InGameCommandRouter } from '../router.js';
 import { createRequestAdminCommand, type RequestAdminOptions } from './requestadmin.js';
 import { createTimeleftCommand } from './timeleft.js';
 
+export { registerDefaultInGameCommands, type DefaultInGameCommandOptions } from './defaults.js';
+export { createInGameLinkCommand, type InGameLinkOptions } from './link.js';
+
 export { registerKillstreakCommands, type KillstreakCommandRegistrar } from './killstreaks.js';
 export {
   createInGameBanLimitCheck,

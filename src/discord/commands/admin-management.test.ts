@@ -214,12 +214,14 @@ describe('admin management slash command registration', () => {
       'globalremoveadmin',
       'history',
       'info',
+      'killstreaks',
       'link',
       'ping',
       'players',
       'rcon',
       'removeadmin',
       'server',
+      'whitelist',
     ]);
     expect(registry.get('addadmin')?.serverOption).toBe(true);
     expect(registry.get('removeadmin')?.serverOption).toBe(true);

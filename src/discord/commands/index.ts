@@ -1,4 +1,6 @@
 import { addAdminCommand } from './addadmin.js';
+import { whitelistCommand } from '../../features/whitelist/command.js';
+import { killstreaksCommand } from './killstreaks.js';
 import { adminsCommand } from './admins.js';
 import { globalAddAdminCommand } from './globaladdadmin.js';
 import { globalRemoveAdminCommand } from './globalremoveadmin.js';
@@ -56,7 +58,12 @@ export {
   registerGuildCommands,
   SERVER_OPTION,
 } from './registry.js';
-export { createKillstreaksCommand, type KillstreaksCommandSource } from './killstreaks.js';
+export {
+  createKillstreaksCommand,
+  killstreaksCommand,
+  setDefaultKillstreaksSource,
+  type KillstreaksCommandSource,
+} from './killstreaks.js';
 export { createRemoveAdminCommand, removeAdminCommand } from './removeadmin.js';
 export type {
   AutocompleteContext,
@@ -68,6 +75,8 @@ export type {
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
 export const commands: readonly SlashCommand[] = [
+  killstreaksCommand,
+  whitelistCommand,
   ...historyCommands,
   adminsCommand,
   addAdminCommand,
