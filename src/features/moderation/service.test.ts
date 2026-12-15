@@ -462,6 +462,46 @@ describe('PunishmentService broadcast durations', () => {
 });
 
 describe('PunishmentService echo deduplication', () => {
+  it('cancels only the reserved echo, idempotently, so a later real action is recorded', async () => {
+    const { service, store } = createHarness();
+    const echo = {
+      serverId: 'eu_1',
+      type: 'ban' as const,
+      targetId: PLAYER_ID_B,
+      admin: { source: 'ingame' as const, playFabId: PLAYFAB_ADMIN },
+    };
+    const cancel = service.registerExpectedEcho(echo);
+    service.registerExpectedEcho(echo);
+    cancel();
+    cancel();
+    expect(await service.handlePunishmentBroadcast('eu_1', broadcastEvent())).toEqual({
+      suppressed: true,
+    });
+    const independent = await service.handlePunishmentBroadcast('eu_1', broadcastEvent());
+    expect(independent.suppressed).toBe(false);
+    expect(store.punishments).toHaveLength(1);
+    await service.flush();
+  });
+
+  it('does not let cancellation after consumption remove a subsequent identical reservation', async () => {
+    const { service } = createHarness();
+    const echo = {
+      serverId: 'eu_1',
+      type: 'ban' as const,
+      targetId: PLAYER_ID_B,
+      admin: { source: 'ingame' as const, playFabId: PLAYFAB_ADMIN },
+    };
+    const cancel = service.registerExpectedEcho(echo);
+    expect(await service.handlePunishmentBroadcast('eu_1', broadcastEvent())).toEqual({
+      suppressed: true,
+    });
+    service.registerExpectedEcho(echo);
+    cancel();
+    expect(await service.handlePunishmentBroadcast('eu_1', broadcastEvent())).toEqual({
+      suppressed: true,
+    });
+  });
+
   it('suppresses a registered bot echo once and logs a later independent action', async () => {
     let now = BASE_TIME;
     const resolver = linkedResolver({
