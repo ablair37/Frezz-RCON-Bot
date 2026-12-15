@@ -574,10 +574,12 @@ export function createAdminIdentityService(
     if (input.from !== undefined) filter.from = input.from;
     if (input.to !== undefined) filter.to = input.to;
 
-    const [punishments, actions] = await Promise.all([
-      auditStore.findPunishments(filter),
-      auditStore.findAdminActions(filter),
-    ]);
+    const [punishments, actions] = auditStore.inTransaction
+      ? [await auditStore.findPunishments(filter), await auditStore.findAdminActions(filter)]
+      : await Promise.all([
+          auditStore.findPunishments(filter),
+          auditStore.findAdminActions(filter),
+        ]);
 
     const punishmentBuckets = new Map<string, InternalAuditBucket>();
     const actionBuckets = new Map<string, InternalAuditBucket>();
@@ -1185,6 +1187,14 @@ export function createAdminIdentityService(
       const to = normalizeDateValue(options.to, 'to');
       validateDateRange(from, to);
       const dryRun = options.dryRun ?? false;
+      if (!dryRun && auditStore.runInTransaction) {
+        return auditStore.runInTransaction((transactionStore) =>
+          createAdminIdentityService({
+            linkService,
+            auditStore: transactionStore,
+          }).rebuildAdminActions(options),
+        );
+      }
       const scope = await resolveAuditSelector(options.admin, createLinkCache(linkService));
       if (scope && !scope.matched) {
         return {

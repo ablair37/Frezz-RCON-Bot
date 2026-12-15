@@ -322,6 +322,10 @@ export interface AdminRecordFilter {
 }
 
 export interface AdminAuditStore {
+  /** Mongo forbids parallel operations within a transaction's session. */
+  inTransaction?: boolean;
+  /** Run a whole read/compute/replace cycle on one snapshot; callback may be retried. */
+  runInTransaction?<T>(operation: (store: AdminAuditStore) => Promise<T>): Promise<T>;
   findPunishments(filter: AdminRecordFilter): Promise<PunishmentRecord[]>;
   findAdminActions(filter: AdminRecordFilter): Promise<AdminActionRecord[]>;
   replaceAdminActions(input: {

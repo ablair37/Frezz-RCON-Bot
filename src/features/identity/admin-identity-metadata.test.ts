@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import mongoose, { type ClientSession } from 'mongoose';
 import { AdminActionModel, PunishmentModel, type AdminAction } from '../../db/index.js';
 import { createAdminIdentityService } from './admin-identity-service.js';
 import { createMongooseAdminAuditStore } from './admin-identity-store.js';
@@ -56,11 +57,17 @@ describe('admin action audit metadata', () => {
         limit() {
           return this;
         },
+        session() {
+          return this;
+        },
         lean() {
           return Promise.resolve(structuredClone(read()));
         },
       });
       vi.spyOn(PunishmentModel, 'find').mockReturnValue(query(() => []) as never);
+      vi.spyOn(mongoose.connection, 'transaction').mockImplementation((operation) =>
+        operation({} as ClientSession),
+      );
       vi.spyOn(AdminActionModel, 'find').mockImplementation(() => query(() => documents) as never);
       vi.spyOn(AdminActionModel, 'deleteMany').mockImplementation(() => {
         const deletedCount = documents.length;

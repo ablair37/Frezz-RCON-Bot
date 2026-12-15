@@ -18,7 +18,7 @@ const CHANNEL_LABELS: Readonly<Record<string, string>> = {
 };
 
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-?]*[ -/]*[@-~]`, 'g');
-const MARKDOWN_CHAR_RE = /[\\`*_~|>]/;
+const MARKDOWN_CHAR_RE = /[\\`*_~|>()[\]#]/;
 
 function isWhitespaceOrControlCode(code: number): boolean {
   return code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029;

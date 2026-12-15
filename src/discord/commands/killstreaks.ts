@@ -13,8 +13,14 @@ export interface KillstreaksCommandSource {
   getAllSnapshots(): KillstreakServerSnapshot[];
 }
 
+let defaultSource: KillstreaksCommandSource | undefined;
+/** Composition supplies the running tracker; clearing it makes the registered command fail closed. */
+export function setDefaultKillstreaksSource(source: KillstreaksCommandSource | undefined): void {
+  defaultSource = source;
+}
+
 /** Builds `/killstreaks [server]`: public, showing top and current streaks. */
-export function createKillstreaksCommand(tracker: KillstreaksCommandSource): SlashCommand {
+export function createKillstreaksCommand(source?: KillstreaksCommandSource): SlashCommand {
   const builder = addOptionalServerOption(
     new SlashCommandBuilder()
       .setName('killstreaks')
@@ -26,6 +32,11 @@ export function createKillstreaksCommand(tracker: KillstreaksCommandSource): Sla
     access: 'public',
     serverOption: true,
     execute: async (ctx) => {
+      const tracker = source ?? defaultSource;
+      if (!tracker) {
+        await ctx.reply('Killstreak tracking is not available.');
+        return;
+      }
       if (ctx.server) {
         const snapshot = tracker.getServerSnapshot(ctx.server.id);
         if (!snapshot) {
@@ -39,3 +50,5 @@ export function createKillstreaksCommand(tracker: KillstreaksCommandSource): Sla
     },
   };
 }
+
+export const killstreaksCommand = createKillstreaksCommand();
