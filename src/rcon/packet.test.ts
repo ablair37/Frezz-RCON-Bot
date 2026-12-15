@@ -9,7 +9,7 @@ describe('packet encoding and decoding', () => {
 
     const packets = decoder.push(encoded);
     expect(packets).toEqual([
-      { id: 42, type: PacketType.ExecCommand, body: 'say "Héllo — 日本語"' },
+      { id: 42, type: PacketType.ExecCommand, body: Buffer.from('say "Héllo — 日本語"', 'utf8') },
     ]);
   });
 
@@ -23,7 +23,11 @@ describe('packet encoding and decoding', () => {
     }
 
     expect(received).toEqual([
-      { id: 7, type: PacketType.Broadcast, body: 'Chat: 123, Player, (All) hi' },
+      {
+        id: 7,
+        type: PacketType.Broadcast,
+        body: Buffer.from('Chat: 123, Player, (All) hi', 'utf8'),
+      },
     ]);
   });
 
@@ -34,10 +38,27 @@ describe('packet encoding and decoding', () => {
     const decoder = new PacketDecoder();
 
     expect(decoder.push(Buffer.concat([a, b, c]))).toEqual([
-      { id: 1, type: PacketType.ResponseValue, body: 'first' },
-      { id: 2, type: PacketType.Broadcast, body: 'second' },
-      { id: 3, type: PacketType.ResponseValue, body: '' },
+      { id: 1, type: PacketType.ResponseValue, body: Buffer.from('first', 'utf8') },
+      { id: 2, type: PacketType.Broadcast, body: Buffer.from('second', 'utf8') },
+      { id: 3, type: PacketType.ResponseValue, body: Buffer.alloc(0) },
     ]);
+  });
+
+  it('preserves raw split UTF-8 bytes without U+FFFD corruption across frames', () => {
+    // U+0141 ('Ł') is UTF-8 bytes [0xC5, 0x81].
+    const part1 = encodePacket(10, PacketType.ResponseValue, Buffer.from([0xc5]));
+    const part2 = encodePacket(10, PacketType.ResponseValue, Buffer.from([0x81]));
+    const decoder = new PacketDecoder();
+
+    const packets = decoder.push(Buffer.concat([part1, part2]));
+    expect(packets).toHaveLength(2);
+    expect(Buffer.concat(packets.map((p) => p.body)).toString('utf8')).toBe('Ł');
+  });
+
+  it('rejects string payloads containing NUL bytes', () => {
+    expect(() => encodePacket(1, PacketType.ExecCommand, 'say hi\0extra')).toThrow(
+      RconProtocolError,
+    );
   });
 
   it('rejects packets shorter than MIN_PACKET_LENGTH', () => {
@@ -66,6 +87,8 @@ describe('packet encoding and decoding', () => {
 
     expect(decoder.push(partial)).toEqual([]);
     decoder.reset();
-    expect(decoder.push(full)).toEqual([{ id: 2, type: PacketType.ResponseValue, body: 'world' }]);
+    expect(decoder.push(full)).toEqual([
+      { id: 2, type: PacketType.ResponseValue, body: Buffer.from('world', 'utf8') },
+    ]);
   });
 });

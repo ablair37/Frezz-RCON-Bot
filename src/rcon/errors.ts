@@ -30,10 +30,18 @@ export class RconDisconnectedError extends RconError {
   }
 }
 
-/** Thrown when the remote peer sends a malformed or oversized RCON frame. */
+/** Thrown when the remote peer sends a malformed or oversized RCON frame, or a command violates wire constraints. */
 export class RconProtocolError extends RconError {
   constructor(message: string) {
     super(message);
     this.name = 'RconProtocolError';
+  }
+}
+
+/** Thrown when the outbound RCON command queue has reached its configured capacity. */
+export class RconQueueFullError extends RconError {
+  constructor(maxQueue: number) {
+    super(`RCON command queue is full (max ${maxQueue})`);
+    this.name = 'RconQueueFullError';
   }
 }

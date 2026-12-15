@@ -1,4 +1,4 @@
-import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { Socket, createServer, type AddressInfo, type Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   PacketDecoder,
@@ -7,10 +7,12 @@ import {
   RconClient,
   RconDisconnectedError,
   RconProtocolError,
+  RconQueueFullError,
   RconTimeoutError,
   encodePacket,
   type RconClientEvents,
   type RconPacket,
+  type UnhandledRconPacket,
 } from './index.js';
 
 interface FakeServerHooks {
@@ -85,31 +87,34 @@ class FakeRconServer {
   }
 
   private handlePacket(packet: RconPacket, socket: Socket): void {
+    const bodyText = packet.body.toString('utf8');
     if (packet.type === PacketType.Auth) {
       if (this.hooks.ignoreAuth) return;
       const expected = this.hooks.password ?? 'secret';
       if (this.hooks.sendEmptyPreAuth) {
         socket.write(encodePacket(packet.id, PacketType.ResponseValue, ''));
       }
-      const replyId = packet.body === expected ? packet.id : -1;
+      const replyId = bodyText === expected ? packet.id : -1;
       socket.write(encodePacket(replyId, PacketType.AuthResponse, ''));
       return;
     }
 
     if (packet.type === PacketType.ExecCommand) {
-      this.receivedCommands.push(packet.body);
+      this.receivedCommands.push(bodyText);
       if (this.hooks.onCommand) {
         this.hooks.onCommand(packet, socket);
       } else {
-        socket.write(encodePacket(packet.id, PacketType.ResponseValue, `ok:${packet.body}`));
+        socket.write(encodePacket(packet.id, PacketType.ResponseValue, `ok:${bodyText}`));
       }
       return;
     }
 
     // Echo terminator packets (ResponseValue with empty body) back as Source RCON does.
-    if (packet.type === PacketType.ResponseValue && packet.body === '') {
+    if (packet.type === PacketType.ResponseValue && packet.body.length === 0) {
       socket.write(encodePacket(packet.id, PacketType.ResponseValue, ''));
-      socket.write(encodePacket(packet.id, PacketType.ResponseValue, '\x00\x01\x00\x00'));
+      socket.write(
+        encodePacket(packet.id, PacketType.ResponseValue, Buffer.from([0x00, 0x01, 0x00, 0x00])),
+      );
     }
   }
 }
@@ -247,7 +252,9 @@ describe('RconClient', () => {
           // Intentionally never reply to trigger timeout.
           return;
         }
-        socket.write(encodePacket(packet.id, PacketType.ResponseValue, `ok:${packet.body}`));
+        socket.write(
+          encodePacket(packet.id, PacketType.ResponseValue, `ok:${packet.body.toString('utf8')}`),
+        );
       },
     });
 
@@ -270,11 +277,12 @@ describe('RconClient', () => {
   it('rejects queued commands on disconnect and never replays them after reconnect', async () => {
     const server = await startServer({
       onCommand: (packet, socket) => {
-        if (packet.body === 'hang-then-drop') {
+        const cmd = packet.body.toString('utf8');
+        if (cmd === 'hang-then-drop') {
           setTimeout(() => socket.destroy(), 20);
           return;
         }
-        socket.write(encodePacket(packet.id, PacketType.ResponseValue, `ok:${packet.body}`));
+        socket.write(encodePacket(packet.id, PacketType.ResponseValue, `ok:${cmd}`));
       },
     });
 
@@ -358,5 +366,260 @@ describe('RconClient', () => {
     await reAuth;
     expect(errors.some((e) => e instanceof RconProtocolError)).toBe(true);
     expect(await client.send('alive')).toBe('ok:alive');
+  });
+
+  it('treats RconAuthError as terminal and does not reconnect even when reconnect: true', async () => {
+    const server = await startServer({ password: 'correct' });
+    const client = makeClient(server.port, {
+      password: 'wrong',
+      reconnect: true,
+      reconnectBaseDelayMs: 20,
+      reconnectMaxDelayMs: 40,
+    });
+    const errors: Error[] = [];
+    const reconnects: number[] = [];
+    client.on('error', (e) => errors.push(e));
+    client.on('reconnecting', (attempt) => reconnects.push(attempt));
+
+    await expect(client.connect()).rejects.toBeInstanceOf(RconAuthError);
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(server.connectionCount).toBe(1);
+    expect(reconnects).toEqual([]);
+    expect(client.state).toBe('disconnected');
+    expect(errors.some((e) => e instanceof RconAuthError)).toBe(true);
+  });
+
+  it('decodes multi-byte UTF-8 characters split across multi-packet response frames', async () => {
+    const server = await startServer({
+      onCommand: (packet, socket) => {
+        // Split U+0141 ('Ł', 0xC5 0x81) and U+1F600 ('😀', 0xF0 0x9F 0x98 0x80) across frames.
+        const full = Buffer.from('Player: Łukasz 😀', 'utf8');
+        const split1 = full.indexOf(0xc5) + 1;
+        const split2 = full.indexOf(0xf0) + 2;
+        socket.write(encodePacket(packet.id, PacketType.ResponseValue, full.subarray(0, split1)));
+        socket.write(
+          encodePacket(packet.id, PacketType.ResponseValue, full.subarray(split1, split2)),
+        );
+        socket.write(encodePacket(packet.id, PacketType.ResponseValue, full.subarray(split2)));
+      },
+    });
+    const client = makeClient(server.port);
+    await client.connect();
+
+    const response = await client.send('playerlist', { multiPacket: true });
+    expect(response).toBe('Player: Łukasz 😀');
+  });
+
+  it('swallows late socket errors emitted during disconnect() and fatal drop without crashing', async () => {
+    const server = await startServer();
+    const client = makeClient(server.port);
+    await client.connect();
+
+    const getSocket = (c: RconClient): Socket => {
+      const sock: unknown = Reflect.get(c, 'socket');
+      if (!(sock instanceof Socket)) {
+        throw new Error('Expected active TCP socket on RconClient');
+      }
+      return sock;
+    };
+
+    const disconnectSock = getSocket(client);
+    const disconnectPromise = client.disconnect();
+    expect(() => disconnectSock.emit('error', new Error('late ECONNRESET'))).not.toThrow();
+    await disconnectPromise;
+
+    await client.connect();
+    const dropSock = getSocket(client);
+    const dropDone = waitForEvent(client, 'disconnect');
+    server.dropAllClients();
+    await dropDone;
+    expect(() => dropSock.emit('error', new Error('late fatal ECONNRESET'))).not.toThrow();
+  });
+
+  it('does not let a late disconnect() close event overwrite a new connect() state', async () => {
+    const server = await startServer();
+    const client = makeClient(server.port);
+    await client.connect();
+
+    // Call disconnect() and immediately start a new connect() without awaiting disconnect().
+    const disconnectPromise = client.disconnect();
+    const reconnectPromise = client.connect();
+    await Promise.all([disconnectPromise, reconnectPromise]);
+
+    expect(client.state).toBe('authenticated');
+    expect(await client.send('ping')).toBe('ok:ping');
+  });
+
+  it('preserves explicit disconnect() requested inside disconnect and reconnecting listeners', async () => {
+    const server = await startServer();
+    const client = makeClient(server.port, {
+      reconnect: true,
+      reconnectBaseDelayMs: 20,
+    });
+    await client.connect();
+
+    client.once('disconnect', () => {
+      void client.disconnect();
+    });
+    server.dropAllClients();
+    await new Promise((r) => setTimeout(r, 120));
+    expect(server.connectionCount).toBe(1);
+    expect(client.state).toBe('disconnected');
+
+    // Reconnect explicitly and verify disconnect() inside 'reconnecting' listener also stops retries.
+    await client.connect();
+    expect(server.connectionCount).toBe(2);
+
+    client.once('reconnecting', () => {
+      void client.disconnect();
+    });
+    server.dropAllClients();
+    await new Promise((r) => setTimeout(r, 120));
+    expect(server.connectionCount).toBe(2);
+    expect(client.state).toBe('disconnected');
+  });
+
+  it('enforces maxQueue and times out queued commands waiting behind a slow head command', async () => {
+    const server = await startServer({
+      onCommand: (packet, socket) => {
+        const cmd = packet.body.toString('utf8');
+        if (cmd === 'slow-head') {
+          setTimeout(() => {
+            if (!socket.destroyed) {
+              socket.write(encodePacket(packet.id, PacketType.ResponseValue, 'ok:slow-head'));
+            }
+          }, 120);
+          return;
+        }
+        socket.write(encodePacket(packet.id, PacketType.ResponseValue, `ok:${cmd}`));
+      },
+    });
+
+    const client = makeClient(server.port, {
+      commandTimeoutMs: 400,
+      maxQueue: 2,
+    });
+    await client.connect();
+
+    const head = client.send('slow-head', { timeoutMs: 300 });
+    const q1 = client.send('expires-in-queue', { timeoutMs: 40 });
+    const q2 = client.send('runs-after-head', { timeoutMs: 300 });
+    const overflow = client.send('overflow-cmd', { timeoutMs: 300 });
+
+    await expect(overflow).rejects.toBeInstanceOf(RconQueueFullError);
+    await expect(q1).rejects.toBeInstanceOf(RconTimeoutError);
+    expect(await head).toBe('ok:slow-head');
+    expect(await q2).toBe('ok:runs-after-head');
+    expect(server.receivedCommands).toEqual(['slow-head', 'runs-after-head']);
+  });
+
+  it('rejects queued commands with RconDisconnectedError when the in-flight command times out', async () => {
+    const server = await startServer({
+      onCommand: () => {
+        // Never reply to force head timeout.
+      },
+    });
+
+    const client = makeClient(server.port, {
+      commandTimeoutMs: 50,
+      reconnect: false,
+    });
+    await client.connect();
+
+    const p1 = client.send('head-timeout');
+    const p2 = client.send('queued-behind', { timeoutMs: 500 });
+
+    await expect(p1).rejects.toBeInstanceOf(RconTimeoutError);
+    await expect(p2).rejects.toBeInstanceOf(RconDisconnectedError);
+  });
+
+  it('isolates throwing broadcast and disconnect listeners without crashing or skipping reconnect', async () => {
+    const server = await startServer();
+    const client = makeClient(server.port, {
+      reconnect: true,
+      reconnectBaseDelayMs: 25,
+    });
+    const surfacedErrors: Error[] = [];
+    const receivedBroadcasts: string[] = [];
+
+    client.on('error', (err) => surfacedErrors.push(err));
+    client.on('broadcast', () => {
+      throw new Error('broadcast listener boom');
+    });
+    client.on('broadcast', (msg) => receivedBroadcasts.push(msg));
+    client.once('disconnect', () => {
+      throw new Error('disconnect listener boom');
+    });
+
+    await client.connect();
+    server.broadcast('Chat: 1, Bob, (All) hi');
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(receivedBroadcasts).toEqual(['Chat: 1, Bob, (All) hi']);
+    expect(surfacedErrors.some((e) => e.message === 'broadcast listener boom')).toBe(true);
+
+    const reAuth = waitForEvent(client, 'authenticated');
+    server.dropAllClients();
+    await reAuth;
+
+    expect(surfacedErrors.some((e) => e.message === 'disconnect listener boom')).toBe(true);
+    expect(server.connectionCount).toBeGreaterThanOrEqual(2);
+    expect(await client.send('alive')).toBe('ok:alive');
+  });
+
+  it('rejects outgoing commands containing NUL bytes with RconProtocolError', async () => {
+    const server = await startServer();
+    const client = makeClient(server.port);
+    await client.connect();
+
+    await expect(client.send('say hello\0world')).rejects.toBeInstanceOf(RconProtocolError);
+    expect(server.receivedCommands).toEqual([]);
+    // Connection remains healthy after rejected invalid input.
+    expect(await client.send('info')).toBe('ok:info');
+  });
+
+  it('surfaces unexpected packets via unhandledPacket and isolates failures between two clients', async () => {
+    const serverA = await startServer();
+    const serverB = await startServer();
+    const clientA = makeClient(serverA.port);
+    const clientB = makeClient(serverB.port);
+
+    const unhandled: UnhandledRconPacket[] = [];
+    clientA.on('unhandledPacket', (pkt) => unhandled.push(pkt));
+
+    await Promise.all([clientA.connect(), clientB.connect()]);
+
+    serverA.sendRaw(encodePacket(777, PacketType.ResponseValue, 'unexpected'));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(unhandled).toEqual([{ id: 777, type: PacketType.ResponseValue, bodyLength: 10 }]);
+
+    // Dropping serverA must not affect clientB.
+    serverA.dropAllClients();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(clientA.isConnected).toBe(false);
+    expect(clientB.isConnected).toBe(true);
+    expect(await clientB.send('still-up')).toBe('ok:still-up');
+  });
+
+  it('returns the in-flight connect promise if connect() is called during an auto-reconnect', async () => {
+    const server = await startServer();
+    const client = makeClient(server.port, {
+      authTimeoutMs: 500,
+      reconnect: true,
+      reconnectBaseDelayMs: 20,
+    });
+
+    await client.connect();
+
+    // Hold the next auth briefly so connect() joins the in-flight auto-reconnect.
+    server.setHooks({ ignoreAuth: true });
+    const connecting = waitForEvent(client, 'connect');
+    server.dropAllClients();
+    await connecting;
+
+    const joined = client.connect();
+    await client.disconnect();
+    await expect(joined).rejects.toBeInstanceOf(RconDisconnectedError);
   });
 });
