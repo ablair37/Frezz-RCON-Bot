@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import type { Logger } from 'pino';
 import type { ServerConfig } from '../config/index.js';
 import {
+  RconAuthError,
   RconClient,
   RconDisconnectedError,
   parseBroadcast,
@@ -77,6 +78,8 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
   private players = new Map<string, OnlinePlayer>();
   private admins = new Set<string>();
   private adminsInitialized = false;
+  private adminsKnown = false;
+  private adminsRefreshedAt: Date | null = null;
   private subscribedChannels = new Set<ListenChannel>();
 
   private lastConnectedAt: Date | null = null;
@@ -88,6 +91,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
   private downTimer: NodeJS.Timeout | null = null;
   private refreshInterval: NodeJS.Timeout | null = null;
   private refreshInFlight: Promise<void> | null = null;
+  private refreshQueued = false;
   private periodicTickInFlight = false;
 
   private readonly onAuthenticatedBound: () => void;
@@ -131,6 +135,11 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
       this.logger?.info({ attempt, delayMs }, 'Reconnecting to RCON server');
     };
     this.onErrorBound = (err: Error) => {
+      if (err instanceof RconAuthError) {
+        this.logger?.error(
+          'RCON authentication failed: wrong password is terminal and requires fixing credentials and restarting the bot',
+        );
+      }
       this.reportError(err, 'rcon');
     };
   }
@@ -166,6 +175,8 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
       rawMatchState: this.rawMatchState,
       players: new Map(this.players),
       admins: new Set(this.admins),
+      adminsKnown: this.adminsKnown,
+      adminsRefreshedAt: this.adminsRefreshedAt,
       lastConnectedAt: this.lastConnectedAt,
       lastDisconnectedAt: this.lastDisconnectedAt,
       downSince: this.downSince,
@@ -174,23 +185,44 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     };
   }
 
-  /** Returns a snapshot list of currently online players on this server. */
+  /** Returns a snapshot list of currently online players on this server (empty while disconnected). */
   getOnlinePlayers(): OnlinePlayer[] {
+    if (!this.isConnected) {
+      return [];
+    }
     return [...this.players.values()];
   }
 
-  /** Returns an online player by PlayFab/Steam ID (case-insensitive) if present on this server. */
+  /**
+   * Returns an online player by PlayFab/Steam ID (case-insensitive) if present on this server.
+   * Returns `undefined` when the server is disconnected or the player is not tracked.
+   */
   getOnlinePlayer(playFabId: string): OnlinePlayer | undefined {
+    if (!this.isConnected) {
+      return undefined;
+    }
     return this.players.get(normalizePlayerId(playFabId));
   }
 
-  /** Returns a copy of the live cached admin PlayFab/Steam IDs. */
+  /**
+   * Returns a copy of the live cached admin PlayFab/Steam IDs.
+   * On disconnect the last-known set is retained for diffing on reconnect; check
+   * `getState().adminsKnown` before treating it as live.
+   */
   getAdmins(): Set<string> {
     return new Set(this.admins);
   }
 
-  /** Checks whether a PlayFab/Steam ID (case-insensitive) is present in the live admin list. */
-  isLiveAdmin(playFabId: string): boolean {
+  /**
+   * Checks whether a PlayFab/Steam ID (case-insensitive) is present in the live admin list.
+   * Returns `null` when the server is disconnected or the admin list has not been refreshed
+   * on the current connection yet, so callers can wait/re-check instead of acting on an
+   * unknown list.
+   */
+  isLiveAdmin(playFabId: string): boolean | null {
+    if (!this.isConnected || !this.adminsKnown) {
+      return null;
+    }
     return this.admins.has(normalizePlayerId(playFabId));
   }
 
@@ -256,6 +288,10 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     this.downReason = null;
     this.downAlertSent = false;
     this.subscribedChannels.clear();
+    this.players.clear();
+    this.adminsKnown = false;
+    this.adminsRefreshedAt = null;
+    this.refreshQueued = false;
 
     try {
       await this.client.disconnect();
@@ -276,13 +312,38 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
       return this.refreshInFlight;
     }
     const gen = this.authGeneration;
-    const promise = this.runRefresh(gen).finally(() => {
-      if (this.refreshInFlight === promise) {
+    const promise = (async () => {
+      try {
+        do {
+          this.refreshQueued = false;
+          await this.runRefresh(gen);
+        } while (
+          this.refreshQueued &&
+          !this.stopping &&
+          gen === this.authGeneration &&
+          this.connected
+        );
+      } finally {
         this.refreshInFlight = null;
       }
-    });
+    })();
     this.refreshInFlight = promise;
     return promise;
+  }
+
+  /**
+   * Requests a state refresh, coalescing ordinary calls on an in-flight refresh but guaranteeing
+   * a follow-up refresh when one is already running (e.g., match state changes mid-refresh).
+   */
+  private queueRefresh(): void {
+    if (this.stopping || !this.connected) {
+      return;
+    }
+    if (this.refreshInFlight) {
+      this.refreshQueued = true;
+      return;
+    }
+    void this.refreshState();
   }
 
   private async handleAuthenticated(): Promise<void> {
@@ -295,6 +356,10 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     this.hasConnectedOnce = true;
     this.connected = true;
     this.subscribedChannels.clear();
+    this.players.clear();
+    this.adminsKnown = false;
+    this.adminsRefreshedAt = null;
+    this.refreshQueued = false;
 
     const now = new Date(this.timers.now());
     this.lastConnectedAt = now;
@@ -354,6 +419,14 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     const wasConnected = this.connected;
     this.connected = false;
     this.lastDisconnectedAt = new Date(this.timers.now());
+    // Do not report stale pre-disconnect players as online; emit nothing here and let
+    // consumers treat disconnected state / stateChange as everyone having left.
+    this.players.clear();
+    // Keep the cached admin set for diffing on reconnect, but mark it unknown until
+    // the first successful adminlist refresh on the new connection.
+    this.adminsKnown = false;
+    this.adminsRefreshedAt = null;
+    this.refreshQueued = false;
 
     this.logger?.warn({ reason, wasConnected }, 'Disconnected from RCON server');
 
@@ -412,8 +485,11 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     }, delayMs);
   }
 
-  private async subscribeListenChannels(gen: number): Promise<void> {
-    for (const channel of LISTEN_CHANNELS) {
+  private async subscribeListenChannels(
+    gen: number,
+    channels: readonly ListenChannel[] = LISTEN_CHANNELS,
+  ): Promise<void> {
+    for (const channel of channels) {
       if (this.stopping || gen !== this.authGeneration || !this.connected) {
         return;
       }
@@ -439,6 +515,14 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
         }
       }
     }
+  }
+
+  private async resubscribeMissingChannels(gen: number): Promise<void> {
+    const missing = LISTEN_CHANNELS.filter((channel) => !this.subscribedChannels.has(channel));
+    if (missing.length === 0) {
+      return;
+    }
+    await this.subscribeListenChannels(gen, missing);
   }
 
   private async runRefresh(gen: number): Promise<void> {
@@ -493,6 +577,8 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
       const nextAdmins = parseAdminList(adminsRaw);
       const previousAdmins = this.admins;
       this.admins = nextAdmins;
+      this.adminsKnown = true;
+      this.adminsRefreshedAt = new Date(this.timers.now());
 
       if (this.adminsInitialized) {
         const added: string[] = [];
@@ -547,6 +633,14 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
       }
 
       await this.refreshState();
+      if (
+        !this.stopping &&
+        gen === this.authGeneration &&
+        this.connected &&
+        this.subscribedChannels.size < LISTEN_CHANNELS.length
+      ) {
+        await this.resubscribeMissingChannels(gen);
+      }
     } finally {
       this.periodicTickInFlight = false;
     }
@@ -641,8 +735,9 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
           previousState,
         });
         // Refresh map/players when a new match enters progress or starts waiting so currentMap stays fresh.
+        // If a refresh is already in flight, queue one follow-up so the map doesn't wait for the next tick.
         if (parsed.state === 'in_progress' || parsed.state === 'waiting_to_start') {
-          void this.refreshState();
+          this.queueRefresh();
         }
         break;
       }

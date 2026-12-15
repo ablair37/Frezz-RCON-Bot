@@ -82,6 +82,15 @@ export interface ServerLiveState {
   readonly rawMatchState: string | null;
   readonly players: ReadonlyMap<string, OnlinePlayer>;
   readonly admins: ReadonlySet<string>;
+  /**
+   * True once an `adminlist` refresh has succeeded on the current connection.
+   * False on disconnect and after auth until the first adminlist refresh completes.
+   * Consumers such as the admin guard should wait/re-check when false (or when
+   * `isLiveAdmin()` returns `null`) instead of acting on an unknown list.
+   */
+  readonly adminsKnown: boolean;
+  /** Timestamp of the last successful `adminlist` refresh on this server, or null if unknown. */
+  readonly adminsRefreshedAt: Date | null;
   readonly lastConnectedAt: Date | null;
   readonly lastDisconnectedAt: Date | null;
   readonly downSince: Date | null;
