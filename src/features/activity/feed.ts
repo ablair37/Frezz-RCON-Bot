@@ -191,8 +191,10 @@ export class ActivityFeed {
       // Map-change carryover: the player came straight back. Post neither the leave nor the join.
       this.timers.clearTimeout(pending.timer);
       state.pendingLeaves.delete(id);
+      // Restore the same object: a still-pending join lookup writes totalBans onto it.
       const name = payload.player.name || payload.event.name;
-      state.present.set(id, { ...pending.entry, name: name || pending.entry.name });
+      if (name) pending.entry.name = name;
+      state.present.set(id, pending.entry);
       return;
     }
     if (state.present.has(id)) {
@@ -241,9 +243,11 @@ export class ActivityFeed {
       return;
     }
     const known = state.present.get(id);
+    // A player the feed never saw join (online before the bot connected) has no known session
+    // start: ServerConnection's joinedAt is only when its first playerlist refresh saw them.
     const entry: PresentPlayer = known ?? {
       name: payload.player?.name || payload.event.name,
-      joinedAt: payload.player?.joinedAt.getTime() ?? null,
+      joinedAt: null,
       totalBans: null,
     };
     state.present.delete(id);

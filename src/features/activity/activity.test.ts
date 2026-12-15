@@ -246,6 +246,60 @@ describe('ActivityFeed', () => {
     ]);
   });
 
+  it('keeps a slow lookup result across a map-change carryover, so the wanted leave is posted', async () => {
+    let release: (value: BanHistory) => void = () => undefined;
+    const t = setup({
+      lookup: () =>
+        new Promise<BanHistory>((resolve) => {
+          release = resolve;
+        }),
+    });
+    t.login('eu1', PF);
+    t.leavingMap('eu1');
+    t.logout('eu1', PF);
+    t.timers.advance(10_000);
+    t.login('eu1', PF);
+    await vi.waitFor(() => {
+      expect(t.lookup).toHaveBeenCalled();
+    });
+    release(history(3));
+    await t.feed.flush();
+
+    t.timers.advance(120_000);
+    t.logout('eu1', PF);
+    await t.feed.flush();
+
+    expect(t.posts.map((p) => `${p.feed}:${p.kind}`)).toEqual([
+      'activity:join',
+      'wanted:join',
+      'activity:leave',
+      'wanted:leave',
+    ]);
+    expect(t.posts[2]?.totalBans).toBe(3);
+  });
+
+  it('reports no session length for a player the feed never saw join', async () => {
+    const t = setup();
+    // Already online before the bot connected: ServerConnection stamps joinedAt on its first
+    // playerlist refresh, which is not when the player really joined.
+    t.timers.advance(30 * 60_000);
+    t.emitter.emit('logout', {
+      serverId: 'eu1',
+      serverName: 'EU 1',
+      event: { type: 'login', action: 'out', playFabId: PF, name: 'Bob', timestamp: null, raw: '' },
+      player: {
+        playFabId: PF,
+        name: 'Bob',
+        ping: null,
+        team: null,
+        joinedAt: new Date(t.timers.now() - 30 * 60_000),
+      },
+    });
+    await t.feed.flush();
+    expect(t.posts.map((p) => p.kind)).toEqual(['leave']);
+    expect(t.posts[0]?.content).not.toContain('after');
+  });
+
   it('isolates servers: a throwing sink on one server does not stop another', async () => {
     const emitter = new EventEmitter<ServerManagerEvents>();
     const delivered: string[] = [];
@@ -398,6 +452,27 @@ describe('createMongoBanHistoryProvider', () => {
     expect(result.recent).toHaveLength(2);
     expect(result.recent[0]).toMatchObject({ type: 'globalban', durationMinutes: 0 });
     expect(result.recent[1]).toMatchObject({ durationMinutes: null, reason: null });
-    expect(calls[0]).toEqual({ playFabId: PF, type: { $in: ['ban', 'globalban'] } });
+    expect(calls[0]).toMatchObject({ type: { $in: ['ban', 'globalban'] } });
+  });
+
+  it('matches legacy rows stored with lowercase or mixed-case PlayFab IDs', async () => {
+    let filter: Record<string, unknown> = {};
+    const model: BanQueryModel = {
+      countDocuments: (f) => {
+        filter = f;
+        return { exec: () => Promise.resolve(0) };
+      },
+      find: () => ({
+        sort: () => ({ limit: () => ({ lean: () => ({ exec: () => Promise.resolve([]) }) }) }),
+      }),
+    };
+    await createMongoBanHistoryProvider(model)(PF);
+    const idFilter = filter.playFabId as { $regex: string; $options: string };
+    const re = new RegExp(idFilter.$regex, idFilter.$options);
+    expect(re.test(PF)).toBe(true);
+    expect(re.test(PF.toLowerCase())).toBe(true);
+    expect(re.test('AaBbCcDdEeFf0011')).toBe(true);
+    expect(re.test(`${PF}0`)).toBe(false);
+    expect(re.test(`x${PF}`)).toBe(false);
   });
 });

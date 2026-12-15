@@ -22,6 +22,10 @@ export interface BanQueryModel {
   };
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function toEntry(row: BanRow): BanHistoryEntry {
   return {
     type: row.type === 'globalban' ? 'globalban' : 'ban',
@@ -42,7 +46,11 @@ export function createMongoBanHistoryProvider(
   recentLimit = DEFAULT_RECENT_LIMIT,
 ): BanHistoryProvider {
   return async (playFabId: string): Promise<BanHistory> => {
-    const filter = { playFabId: playFabId.toUpperCase(), type: { $in: BAN_TYPES } };
+    // Case-insensitive: legacy imported rows keep their original PlayFab ID casing.
+    const filter = {
+      playFabId: { $regex: `^${escapeRegex(playFabId.trim())}$`, $options: 'i' },
+      type: { $in: BAN_TYPES },
+    };
     const [totalBans, rows] = await Promise.all([
       model.countDocuments(filter).exec(),
       model.find(filter).sort({ date: -1 }).limit(recentLimit).lean().exec(),
