@@ -19,6 +19,11 @@ export interface WarnAction extends WarnInput {
 }
 export interface WarnActionResult {
   success: boolean;
+  applied?: string[];
+  failed?: string[];
+  skipped?: string[];
+  auditFailed?: boolean;
+  messageFailed?: string[];
   /** Safe diagnostic text, without raw network errors or secrets. */
   detail?: string;
 }
@@ -32,6 +37,7 @@ export interface WarnResult {
   action?: WarnAction;
   actionResult?: WarnActionResult;
   reportFailed?: boolean;
+  resetFailed?: boolean;
 }
 export interface WarnEvent extends WarnInput {
   eventId: string;

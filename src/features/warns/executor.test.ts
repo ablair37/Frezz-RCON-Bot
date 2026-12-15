@@ -69,8 +69,12 @@ describe('warning escalation RCON adapter', () => {
     expect(send.mock.calls).toEqual([
       ['eu_1', 'mute 8DB047B901A3A6D0 5'],
       ['na_1', 'mute 8DB047B901A3A6D0 5'],
+      ['na_1', 'say warning'],
     ]);
     expect(recordPunishment).toHaveBeenCalledTimes(1);
+    expect(recordPunishment).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'globalmute', serverId: 'GLOBAL' }),
+    );
   });
   it('bounds a hung server and still dispatches the other server', async () => {
     vi.useFakeTimers();
@@ -100,5 +104,56 @@ describe('warning escalation RCON adapter', () => {
     send.mockClear();
     await expect(execute({ ...action, durationMinutes: -1 })).rejects.toThrow();
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(['', 'hello world', 'Command processed successfully\0'])(
+    'accepts the Mordhau say acknowledgement %j',
+    async (reply) => {
+      const { execute, send } = ports();
+      send.mockResolvedValue(reply);
+      expect(
+        await execute({ ...action, action: 'message', durationMinutes: undefined }),
+      ).toMatchObject({ success: true });
+    },
+  );
+  it.each(['Error: denied', 'Not authenticated', 'Unknown command say', 'Permission denied'])(
+    'rejects the say failure %j',
+    async (reply) => {
+      const { execute, send } = ports();
+      send.mockResolvedValue(reply);
+      expect(
+        await execute({ ...action, action: 'message', durationMinutes: undefined }),
+      ).toMatchObject({ success: false });
+    },
+  );
+  it('reports message failure separately after applying a punishment', async () => {
+    const { execute, send } = ports();
+    send.mockResolvedValueOnce('succeeded').mockResolvedValueOnce('error: say denied');
+    expect(await execute(action)).toMatchObject({
+      success: true,
+      applied: ['eu_1'],
+      messageFailed: ['eu_1'],
+    });
+  });
+  it('uses each server command timeout instead of a fixed timeout', async () => {
+    vi.useFakeTimers();
+    const { recordPunishment, registerExpectedEcho } = ports();
+    const send = vi
+      .fn<WarnExecutorOptions['manager']['send']>()
+      .mockImplementation(() => new Promise(() => {}));
+    const execute = createRconWarnExecutor({
+      manager: { send },
+      punishments: { recordPunishment, registerExpectedEcho },
+      servers: [{ id: 'eu_1', ignoreGlobalPunishments: false, rcon: { commandTimeoutMs: 75 } }],
+    });
+    const settled = vi.fn();
+    const pending = execute(action).then((result) => {
+      settled();
+      return result;
+    });
+    await vi.advanceTimersByTimeAsync(74);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toMatchObject({ success: false, failed: ['eu_1'] });
   });
 });

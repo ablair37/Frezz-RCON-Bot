@@ -252,7 +252,7 @@ export class PunishmentService {
       }
       throw error;
     }
-    this.scheduleReport(persisted.punishment);
+    if (!input.suppressReport) this.scheduleReport(persisted.punishment);
     return {
       duplicate: false,
       punishment: persisted.punishment,
@@ -265,7 +265,7 @@ export class PunishmentService {
    * issued. Correlation uses server + action + target + admin inside a short bounded window;
    * matching is one-shot so a real independent action by the same admin/target is still logged.
    */
-  registerExpectedEcho(input: ExpectedEchoInput): void {
+  registerExpectedEcho(input: ExpectedEchoInput): () => void {
     const serverId = normalizeRequiredText(input.serverId, 'serverId');
     const type = normalizePunishmentType(input.type);
     const action = toBroadcastAction(type);
@@ -281,14 +281,19 @@ export class PunishmentService {
     }
     const now = this.clock.now();
     this.pruneExpiredEchoes(now);
-    this.expectedEchoes.push({
+    const expected: ExpectedEcho = {
       serverId,
       action,
       targetId,
       ...correlation,
       adminQuery: adminQueryFromParsed(parsed),
       expiresAt: now + ttlMs,
-    });
+    };
+    this.expectedEchoes.push(expected);
+    return () => {
+      const index = this.expectedEchoes.indexOf(expected);
+      if (index >= 0) this.expectedEchoes.splice(index, 1);
+    };
   }
 
   /**

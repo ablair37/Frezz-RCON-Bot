@@ -93,7 +93,7 @@ export class WarnService {
   constructor(private readonly options: WarnServiceOptions) {
     validateSettings(options.settings);
     this.settings = structuredClone(options.settings);
-    this.timeout = options.effectTimeoutMs ?? 10_000;
+    this.timeout = options.effectTimeoutMs ?? 30_000;
     if (!Number.isFinite(this.timeout) || this.timeout <= 0)
       throw new WarnValidationError('Invalid effect timeout.');
   }
@@ -129,6 +129,7 @@ export class WarnService {
     const previousCount = await this.options.store.countActive(input.playerId, now);
     const eventId = randomUUID();
     let action: WarnAction | undefined;
+    let count = previousCount;
     if (operation === 'warn') {
       const step = selectWarnStep(this.settings, previousCount + 1);
       if (step) {
@@ -165,15 +166,18 @@ export class WarnService {
         createdAt: now,
         expiresAt,
       });
+      count = previousCount + 1;
     } else if (operation === 'unwarn') {
-      await this.options.store.removeOne(input.playerId, now);
+      if (await this.options.store.removeOne(input.playerId, now))
+        count = Math.max(0, previousCount - 1);
     } else {
       await this.options.store.reset(input.playerId);
+      count = 0;
     }
     const result: WarnResult = {
       operation,
       previousCount,
-      count: await this.options.store.countActive(input.playerId, now),
+      count,
     };
     if (operation === 'warn') result.reachedCount = result.count;
     if (action) {
@@ -188,12 +192,16 @@ export class WarnService {
       }
       const maximum = Math.max(...this.settings.thresholds.map((entry) => entry.at));
       if (
-        result.actionResult.success &&
+        (result.actionResult.success || (result.actionResult.applied?.length ?? 0) > 0) &&
         !this.settings.infiniteDurationScaling &&
         result.count % maximum === 0
       ) {
-        await this.options.store.reset(input.playerId);
-        result.count = 0;
+        try {
+          await this.options.store.reset(input.playerId);
+          result.count = 0;
+        } catch {
+          result.resetFailed = true;
+        }
       }
     }
     if (this.options.report) {
@@ -224,7 +232,14 @@ export function formatWarnResult(result: WarnResult): string {
           : ` (${result.action.durationMinutes} minutes)`
         : ''
     }.`;
-    if (!result.actionResult?.success) text += ' Escalation failed; the warning remains recorded.';
+    if ((result.actionResult?.applied?.length ?? 0) > 0 && !result.actionResult?.success)
+      text += ' Escalation partially applied.';
+    else if (!result.actionResult?.success)
+      text += ' Escalation failed; the warning remains recorded.';
+    if (result.actionResult?.detail) text += ` ${result.actionResult.detail}`;
+    if (result.resetFailed)
+      text +=
+        ' The action was applied, but the warning cycle reset failed. Check the count before warning again.';
     else if (result.count === 0) text += ' Warning cycle reset.';
   }
   if (result.reportFailed) text += ' The warning change was saved, but its audit report failed.';

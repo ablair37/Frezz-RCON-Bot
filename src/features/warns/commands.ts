@@ -5,7 +5,7 @@ import { addServerOption } from '../../discord/commands/registry.js';
 import { resolveOwnerDiscordId } from '../../discord/commands/owner/shared.js';
 import type { SlashCommand } from '../../discord/commands/types.js';
 import type { InGameCommandDefinition, InGameCommandRouter } from '../../ingame/router.js';
-import { escapeDiscordText } from '../moderation/report.js';
+import { escapeWarnText as escapeDiscordText } from './text.js';
 import { formatWarnResult, WarnService } from './service.js';
 import type { WarnInput, WarnOperation } from './types.js';
 

@@ -1,5 +1,5 @@
 import { AdminActionModel } from '../../db/index.js';
-import { escapeDiscordText } from '../moderation/report.js';
+import { escapeWarnText as escapeDiscordText } from './text.js';
 import type { PunishmentService } from '../moderation/service.js';
 import { adminKeyFor, utcDateKey } from '../moderation/validation.js';
 import { formatWarnResult } from './service.js';
@@ -47,6 +47,8 @@ export function createWarnReporter(
   options: WarnReporterOptions,
 ): (event: WarnEvent) => Promise<void> {
   return async (event) => {
+    if (event.result.operation === 'unwarn' && event.result.previousCount === event.result.count)
+      return;
     if (event.result.operation === 'warn') {
       await options.punishments.recordPunishment({
         playerId: event.playerId,
@@ -57,6 +59,7 @@ export function createWarnReporter(
         reason: event.reason,
         date: event.date,
         idempotencyKey: `warn-history:${event.eventId}`,
+        suppressReport: true,
       });
     } else await (options.recordAdjustment ?? recordAdjustment)(event);
     const content = [
@@ -65,7 +68,8 @@ export function createWarnReporter(
       ...(event.reason ? [`Reason: ${escapeDiscordText(event.reason)}`] : []),
     ]
       .join('\n')
-      .slice(0, 1900);
+      .slice(0, 1900)
+      .replace(/\\+$/, '');
     await options.post(event.serverId, { content, allowed_mentions: { parse: [] } });
   };
 }

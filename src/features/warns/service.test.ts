@@ -198,4 +198,39 @@ describe('warning service', () => {
     await expect(service.warn(input)).rejects.toThrow('db unavailable');
     expect((await service.warn(input)).count).toBe(1);
   });
+
+  it('does not risk skipping escalation and reporting with a second count read after saving', async () => {
+    const { service, store, execute, report } = harness({
+      thresholds: [{ at: 1, action: 'kick' }],
+    });
+    const count = vi
+      .spyOn(store, 'countActive')
+      .mockResolvedValueOnce(0)
+      .mockRejectedValue(new Error('read failed'));
+    expect(await service.warn(input)).toMatchObject({ reachedCount: 1, count: 0 });
+    expect(count).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledTimes(1);
+  });
+
+  it('consumes a finite cycle after a partially applied global action and reports the partial result', async () => {
+    const { service, execute, report } = harness({
+      thresholds: [{ at: 1, action: 'globalban', durationMinutes: 0 }],
+    });
+    execute.mockResolvedValue({ success: false, applied: ['eu_1'], failed: ['na_1'] });
+    const result = await service.warn(input);
+    expect(result.count).toBe(0);
+    expect(formatWarnResult(result)).toContain('partially applied');
+    expect(formatWarnResult(result)).not.toContain('warning remains recorded');
+    expect(report).toHaveBeenCalledTimes(1);
+  });
+
+  it('still reports applied escalation if resetting the finite cycle fails', async () => {
+    const { service, store, report } = harness({ thresholds: [{ at: 1, action: 'kick' }] });
+    vi.spyOn(store, 'reset').mockRejectedValue(new Error('database offline'));
+    const result = await service.warn(input);
+    expect(result).toMatchObject({ count: 1, resetFailed: true, actionResult: { success: true } });
+    expect(formatWarnResult(result)).toContain('warning cycle reset failed');
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ result }));
+  });
 });

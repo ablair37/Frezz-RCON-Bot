@@ -24,6 +24,7 @@ describe('warning audit reporter', () => {
         type: 'warn',
         idempotencyKey: 'warn-history:event-1',
         reason: event.reason,
+        suppressReport: true,
       }),
     );
     expect(post).toHaveBeenCalledTimes(1);
@@ -51,5 +52,34 @@ describe('warning audit reporter', () => {
     expect(recordPunishment).not.toHaveBeenCalled();
     expect(post).toHaveBeenCalledTimes(1);
     expect(post.mock.calls[0]?.[1].content).toContain('Previous warnings: 5');
+  });
+
+  it('does not count or post an unwarn that changed nothing', async () => {
+    const recordPunishment = vi.fn<WarnReporterOptions['punishments']['recordPunishment']>();
+    const recordAdjustment = vi.fn<NonNullable<WarnReporterOptions['recordAdjustment']>>();
+    const post = vi.fn<WarnReporterOptions['post']>();
+    await createWarnReporter({ punishments: { recordPunishment }, recordAdjustment, post })({
+      ...event,
+      result: { operation: 'unwarn', previousCount: 0, count: 0 },
+    });
+    expect(recordPunishment).not.toHaveBeenCalled();
+    expect(recordAdjustment).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('escapes masked links in player names, admin names, and reasons', async () => {
+    const post = vi.fn<WarnReporterOptions['post']>().mockResolvedValue();
+    const recordPunishment = vi
+      .fn<WarnReporterOptions['punishments']['recordPunishment']>()
+      .mockResolvedValue({} as never);
+    const text = '[trusted](https://example.test)';
+    await createWarnReporter({ punishments: { recordPunishment }, post })({
+      ...event,
+      playerName: text,
+      admin: { ...event.admin, name: text },
+      reason: text,
+    });
+    expect(post.mock.calls[0]?.[1].content).not.toMatch(/(?<!\\)\[trusted\]\(/);
+    expect(post.mock.calls[0]?.[1].content).toContain('\\[trusted]');
   });
 });
