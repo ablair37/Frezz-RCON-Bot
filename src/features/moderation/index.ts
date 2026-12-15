@@ -50,6 +50,7 @@ export type {
   DiscordReportAttachment,
   DiscordReportPayload,
   ExpectedEchoInput,
+  ExpectedEchoRegistration,
   HandleBroadcastOptions,
   HandleBroadcastResult,
   HistoryPage,

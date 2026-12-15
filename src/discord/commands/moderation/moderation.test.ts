@@ -2,7 +2,18 @@ import { EventEmitter } from 'node:events';
 import pino from 'pino';
 import { describe, expect, it, vi } from 'vitest';
 import type { AppConfig, ServerConfig } from '../../../config/index.js';
-import type { RecordPunishmentInput } from '../../../features/moderation/index.js';
+import {
+  PunishmentService,
+  type ModerationStore,
+  type PersistedPunishment,
+  type PersistPunishmentInput,
+  type RecordPunishmentInput,
+} from '../../../features/moderation/index.js';
+import {
+  RconDisconnectedError,
+  RconTimeoutError,
+  type PunishmentBroadcastEvent,
+} from '../../../rcon/index.js';
 import type { OnlinePlayer } from '../../../servers/index.js';
 import type { AutocompleteContext, CommandContext, SlashCommand } from '../types.js';
 import {
@@ -76,6 +87,7 @@ function harness(
     },
     registerExpectedEcho: (input) => {
       echoes.push(input);
+      return { cancel: () => true, consumed: false };
     },
   };
   return {
@@ -346,6 +358,138 @@ describe('/say', () => {
     const { replies } = await run(createSayCommand(h.deps), { message: 'hi' });
     expect(h.audits).toEqual([]);
     expect(lastText(replies)).toMatch(/refused/);
+  });
+});
+
+/** Minimal in-memory `ModerationStore`, so the real `PunishmentService` runs without a database. */
+class MemoryModerationStore implements ModerationStore {
+  punishments: PersistedPunishment[] = [];
+  private readonly reportable = new Set<string>();
+
+  persistPunishment(input: PersistPunishmentInput) {
+    const existing = this.punishments.find((p) => p.idempotencyKey === input.idempotencyKey);
+    if (existing) return Promise.resolve({ inserted: false, punishment: existing });
+    const stored: PersistedPunishment = { ...input, id: `id-${this.punishments.length + 1}` };
+    this.punishments.push(stored);
+    return Promise.resolve({ inserted: true, punishment: stored });
+  }
+
+  recordAdminAction(idempotencyKey: string): Promise<void> {
+    this.reportable.add(idempotencyKey);
+    return Promise.resolve();
+  }
+
+  claimReport(idempotencyKey: string): Promise<boolean> {
+    return Promise.resolve(this.reportable.delete(idempotencyKey));
+  }
+
+  queryPunishments() {
+    return Promise.resolve({ items: [...this.punishments], total: this.punishments.length });
+  }
+}
+
+const ADMIN_PLAYFAB = 'A1B2C3D4E5F60718';
+
+function realService(): { service: PunishmentService; store: MemoryModerationStore } {
+  const store = new MemoryModerationStore();
+  const service = new PunishmentService({
+    store,
+    identityResolver: {
+      resolveAdmin: (query) =>
+        query.discordId === ADMIN_ID || query.playFabId === ADMIN_PLAYFAB
+          ? { discordId: ADMIN_ID, playFabId: ADMIN_PLAYFAB, name: 'Mod Joe' }
+          : null,
+    },
+    webhooks: { sender: { send: () => Promise.resolve() } },
+  });
+  return { service, store };
+}
+
+/** A console ban of BOB by the same (linked) admin, as Mordhau broadcasts it. */
+function consoleBan(): PunishmentBroadcastEvent {
+  return {
+    type: 'punishment',
+    action: 'ban',
+    adminName: 'Mod Joe',
+    adminId: ADMIN_PLAYFAB,
+    targetId: BOB,
+    targetName: 'Bob',
+    durationMinutes: 5,
+    reason: '',
+    raw: `Punishment: Admin Mod Joe (${ADMIN_PLAYFAB}) banned player ${BOB} (Duration: 5)`,
+  };
+}
+
+function managerFor(send: ModerationManagerLike['send']): ModerationManagerLike {
+  return { getOnlinePlayers: () => [online(BOB, 'Bob')], send };
+}
+
+describe('expected echo with the real PunishmentService', () => {
+  it('cancels the echo when the server is not connected, so a later real ban is recorded', async () => {
+    const { service, store } = realService();
+    const manager = managerFor(() => Promise.reject(new RconDisconnectedError()));
+    const { replies } = await run(createBanCommand({ manager, punishments: service }), {
+      player: BOB,
+      duration: 5,
+    });
+    expect(lastText(replies)).toMatch(/not connected/);
+    expect(store.punishments).toHaveLength(0);
+
+    const result = await service.handlePunishmentBroadcast('eu1', consoleBan());
+    expect(result.suppressed).toBe(false);
+    expect(store.punishments).toHaveLength(1);
+  });
+
+  it('cancels the echo when the server refuses the command', async () => {
+    const { service, store } = realService();
+    const manager = managerFor(() => Promise.resolve('Player not found'));
+    await run(createBanCommand({ manager, punishments: service }), { player: BOB, duration: 5 });
+    const result = await service.handlePunishmentBroadcast('eu1', consoleBan());
+    expect(result.suppressed).toBe(false);
+    expect(store.punishments).toHaveLength(1);
+  });
+
+  it('on a timeout records nothing itself, but a late broadcast is still recorded once', async () => {
+    const { service, store } = realService();
+    const manager = managerFor(() => Promise.reject(new RconTimeoutError('timed out')));
+    const { replies } = await run(createBanCommand({ manager, punishments: service }), {
+      player: BOB,
+      duration: 5,
+    });
+    expect(lastText(replies)).toMatch(/did not answer in time/);
+    expect(store.punishments).toHaveLength(0);
+    const result = await service.handlePunishmentBroadcast('eu1', consoleBan());
+    expect(result.suppressed).toBe(false);
+    expect(store.punishments).toHaveLength(1);
+  });
+
+  it('on a timeout after the broadcast already arrived, records the ban once as Discord', async () => {
+    const { service, store } = realService();
+    let broadcast: Promise<unknown> = Promise.resolve();
+    const manager = managerFor(async () => {
+      // The server acts and broadcasts, but the RCON reply is lost.
+      broadcast = service.handlePunishmentBroadcast('eu1', consoleBan());
+      await broadcast;
+      throw new RconTimeoutError('timed out');
+    });
+    const { replies } = await run(createBanCommand({ manager, punishments: service }), {
+      player: BOB,
+      duration: 5,
+    });
+    expect(await broadcast).toEqual({ suppressed: true });
+    expect(lastText(replies)).toMatch(/^Done/);
+    expect(store.punishments).toHaveLength(1);
+    expect(store.punishments[0]?.admin.source).toBe('discord');
+  });
+
+  it('suppresses the echo of a successful ban and records it once', async () => {
+    const { service, store } = realService();
+    const manager = managerFor(() => Promise.resolve(''));
+    await run(createBanCommand({ manager, punishments: service }), { player: BOB, duration: 5 });
+    expect(store.punishments).toHaveLength(1);
+    const result = await service.handlePunishmentBroadcast('eu1', consoleBan());
+    expect(result.suppressed).toBe(true);
+    expect(store.punishments).toHaveLength(1);
   });
 });
 

@@ -11,6 +11,7 @@ import type {
   AdminResolutionQuery,
   DiscordReportPayload,
   ExpectedEchoInput,
+  ExpectedEchoRegistration,
   HandleBroadcastOptions,
   HandleBroadcastResult,
   HistoryPage,
@@ -69,6 +70,8 @@ interface ExpectedEcho {
   adminQuery: AdminResolutionQuery;
   expiresAt: number;
   pendingLookup?: Promise<boolean>;
+  /** Set when a matching broadcast consumed (and suppressed) this echo. */
+  consumed?: boolean;
 }
 
 const systemClock: ModerationClock = { now: () => Date.now() };
@@ -254,8 +257,9 @@ export class PunishmentService {
    * Registers an expected RCON `Punishment:` broadcast echo for a punishment the bot itself
    * issued. Correlation uses server + action + target + admin inside a short bounded window;
    * matching is one-shot so a real independent action by the same admin/target is still logged.
+   * Cancel the returned registration when the command definitely did not run.
    */
-  registerExpectedEcho(input: ExpectedEchoInput): void {
+  registerExpectedEcho(input: ExpectedEchoInput): ExpectedEchoRegistration {
     const serverId = normalizeRequiredText(input.serverId, 'serverId');
     const type = normalizePunishmentType(input.type);
     const action = toBroadcastAction(type);
@@ -271,14 +275,22 @@ export class PunishmentService {
     }
     const now = this.clock.now();
     this.pruneExpiredEchoes(now);
-    this.expectedEchoes.push({
+    const entry: ExpectedEcho = {
       serverId,
       action,
       targetId,
       ...correlation,
       adminQuery: adminQueryFromParsed(parsed),
       expiresAt: now + ttlMs,
-    });
+    };
+    this.expectedEchoes.push(entry);
+    // Removal is by object identity, so cancelling never removes another command's echo.
+    return {
+      cancel: () => this.removeExpectedEcho(entry),
+      get consumed() {
+        return entry.consumed === true;
+      },
+    };
   }
 
   /**
@@ -708,7 +720,7 @@ export class PunishmentService {
         }
       }
       if (directMatched) {
-        if (this.removeExpectedEcho(entry)) return true;
+        if (this.claimExpectedEcho(entry)) return true;
         continue;
       }
 
@@ -719,7 +731,7 @@ export class PunishmentService {
         const matched = await pending.finally(() => {
           if (entry.pendingLookup === pending) entry.pendingLookup = undefined;
         });
-        if (matched && this.removeExpectedEcho(entry)) return true;
+        if (matched && this.claimExpectedEcho(entry)) return true;
         continue;
       }
 
@@ -730,7 +742,7 @@ export class PunishmentService {
           break;
         }
       }
-      if (nameMatched && this.removeExpectedEcho(entry)) return true;
+      if (nameMatched && this.claimExpectedEcho(entry)) return true;
     }
     return false;
   }
@@ -739,6 +751,13 @@ export class PunishmentService {
     const index = this.expectedEchoes.indexOf(entry);
     if (index === -1) return false;
     this.expectedEchoes.splice(index, 1);
+    return true;
+  }
+
+  /** Removes a matched echo and marks it consumed, so its registration can report it. */
+  private claimExpectedEcho(entry: ExpectedEcho): boolean {
+    if (!this.removeExpectedEcho(entry)) return false;
+    entry.consumed = true;
     return true;
   }
 
