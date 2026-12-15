@@ -38,6 +38,51 @@ describe('matcher', () => {
     expect(findBannedWords('shitake', compileWordList(['shit']))).toEqual([]);
   });
 
+  it('does not drop repeated letters of a wildcard stem (ass* vs ask)', () => {
+    const wild = compileWordList(['ass*', 'piss*', 'boob*']);
+    expect(findBannedWords('can I ask you something aside', wild)).toEqual([]);
+    expect(findBannedWords('an asinine idea', wild)).toEqual([]);
+    expect(findBannedWords('pistol and piston', wild)).toEqual([]);
+    expect(findBannedWords('a bobcat', wild)).toEqual([]);
+    expect(findBannedWords('asshole', wild)).toEqual(['ass*']);
+    expect(findBannedWords('aaassssshole', wild)).toEqual(['ass*']);
+    expect(findBannedWords('pisssed off', wild)).toEqual(['piss*']);
+    expect(findBannedWords('boooobies', wild)).toEqual(['boob*']);
+    expect(findBannedWords('as', compileWordList(['ass']))).toEqual([]);
+  });
+
+  it('matches multi-word entries in normally spaced text', () => {
+    const phrases = compileWordList(['Bad Word', 'kill your*']);
+    expect(findBannedWords('such a bad word', phrases)).toEqual(['Bad Word']);
+    expect(findBannedWords('BAD   w0rd!', phrases)).toEqual(['Bad Word']);
+    expect(findBannedWords('a badword here', phrases)).toEqual(['Bad Word']);
+    expect(findBannedWords('go kill yourself', phrases)).toEqual(['kill your*']);
+    expect(findBannedWords('bad words', phrases)).toEqual([]);
+    expect(findBannedWords('word bad', phrases)).toEqual([]);
+  });
+
+  it('treats ! as punctuation at word edges and between words', () => {
+    const words = compileWordList(['shit', 'ass']);
+    expect(findBannedWords('you shit!', words)).toEqual(['shit']);
+    expect(findBannedWords('ass!', words)).toEqual(['ass']);
+    expect(findBannedWords('!!ass!!', words)).toEqual(['ass']);
+    expect(findBannedWords('sh!t', words)).toEqual(['shit']);
+    expect(findBannedWords('$hit and @ss', words)).toEqual(['shit', 'ass']);
+    expect(foldText('hello!world')).toBe('hello world');
+    expect(findBannedWords('hello!world', compileWordList(['helloiworld']))).toEqual([
+      'helloiworld',
+    ]);
+    expect(findBannedWords('call 455 now', words)).toEqual([]);
+  });
+
+  it('finds spaced-out words next to single-letter words like I and a', () => {
+    const words = compileWordList(['shit', 'ass']);
+    expect(findBannedWords('I s h i t you not', words)).toEqual(['shit']);
+    expect(findBannedWords('s h i t a', words)).toEqual(['shit']);
+    expect(findBannedWords('i a a s s', words)).toEqual(['ass']);
+    expect(findBannedWords('c l a s s', words)).toEqual([]);
+  });
+
   it('returns each entry once and nothing for an empty list', () => {
     expect(findBannedWords('shit shit 5hit', list)).toEqual(['shit']);
     expect(findBannedWords('shit', [])).toEqual([]);
