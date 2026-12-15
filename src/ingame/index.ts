@@ -1,2 +1,6 @@
-// Placeholder for ingame; see docs/PLAN.md and the feature issues.
-export {};
+export {
+  handleInGameLinkCommand,
+  type InGameLinkCommandInput,
+  type InGameLinkCommandOptions,
+  type InGameLinkCommandResult,
+} from './link-command.js';
