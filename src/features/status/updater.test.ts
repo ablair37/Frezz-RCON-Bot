@@ -33,6 +33,7 @@ function makeServer(overrides: ServerOverrides = {}): ServerConfig {
     saveAdminActivity: true,
     teleportSystem: false,
     automod: false,
+    whitelist: { enabled: false, kickOnlineOnEnable: true },
     punishments: { save: true },
     killstreaks: { enabled: false, countBotKills: false },
     status: {

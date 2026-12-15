@@ -6,6 +6,7 @@ import {
   serverCommand,
 } from './info/index.js';
 import { linkCommand } from './link.js';
+import { rconCommand } from './owner/index.js';
 import type { SlashCommand } from './types.js';
 
 export {
@@ -22,7 +23,14 @@ export {
   SERVER_OPTION,
 } from './registry.js';
 export * from './info/index.js';
-export type { AutocompleteContext, CommandContext, SlashCommand } from './types.js';
+export * from './owner/index.js';
+export type {
+  AutocompleteContext,
+  CommandContext,
+  CommandRejectionContext,
+  CommandRejectionReason,
+  SlashCommand,
+} from './types.js';
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
 export const commands: readonly SlashCommand[] = [
@@ -32,4 +40,5 @@ export const commands: readonly SlashCommand[] = [
   chatlogCommand,
   infoCommand,
   pingCommand,
+  rconCommand,
 ];
