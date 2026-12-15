@@ -38,7 +38,7 @@ import {
 import { InGameCommandRouter } from './ingame/router.js';
 import {
   registerDefaultInGameCommands,
-  registerInGameModerationCommands,
+  type DefaultInGameCommandOptions,
 } from './ingame/commands/index.js';
 import { createPlayFabService } from './services/index.js';
 import {
@@ -169,9 +169,8 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     postAudit: createPolicyWebhookPoster((channelId) => resolveWebhook(channelId)),
   });
-  registerInGameModerationCommands(router, {
+  const moderation: DefaultInGameCommandOptions['moderation'] = {
     config,
-    manager,
     logger,
     punishments: {
       recordPunishment: punishments.recordPunishment.bind(punishments),
@@ -191,10 +190,11 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       return { source: 'console', ...actor };
     },
     checkLimits: createPunishmentPolicyCheck(policy),
-  });
+  };
   registerDefaultInGameCommands(router, {
     manager,
     killstreaks,
+    moderation,
     requestAdmin: {
       config,
       logger,
