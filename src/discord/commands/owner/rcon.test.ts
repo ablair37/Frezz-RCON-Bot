@@ -68,6 +68,7 @@ const EU_SERVER: ServerConfig = {
   saveAdminActivity: true,
   teleportSystem: false,
   automod: false,
+  whitelist: { enabled: false, kickOnlineOnEnable: true },
   punishments: { save: true },
   killstreaks: { enabled: false, countBotKills: false },
   status: { updateIntervalSeconds: 60, showPlayerList: true, hideIpPort: false },
