@@ -78,7 +78,11 @@ export interface RecordPunishmentInput {
   reason?: string | null;
   admin: AdminInput;
   date?: Date;
-  /** Optional explicit idempotency key; a stable content hash is used when omitted. */
+  /**
+   * Optional explicit idempotency key. When omitted, a stable hash of the caller-supplied
+   * content (including `date` only when supplied) is used; identical content maps to the same
+   * key, so callers issuing distinct identical actions should provide a unique key or date.
+   */
   idempotencyKey?: string;
 }
 
@@ -134,6 +138,8 @@ export interface HistoryStoreResult {
  */
 export interface ModerationStore {
   persistPunishment(input: PersistPunishmentInput): Promise<PersistPunishmentResult>;
+  /** Used to roll back a newly inserted punishment when the AdminAction write fails. */
+  deletePunishment(idempotencyKey: string): Promise<void>;
   incrementAdminAction(input: AdminActionIncrement): Promise<void>;
   queryPunishments(query: HistoryStoreQuery): Promise<HistoryStoreResult>;
 }

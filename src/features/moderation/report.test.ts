@@ -93,10 +93,37 @@ describe('buildPunishmentReport', () => {
     expect(admin).toContain(DISCORD_ADMIN);
     expect(admin).toContain(PLAYFAB_ADMIN);
     expect(embed?.fields.find((f) => f.name === 'Source')?.value).toBe('discord');
-    expect(embed?.fields.find((f) => f.name === 'Server')?.value).toBe('EU #1 (eu_1)');
+    expect(embed?.fields.find((f) => f.name === 'Server')?.value).toBe('EU #1 (eu\\_1)');
     expect(embed?.fields.find((f) => f.name === 'Timestamp')?.value).toBe(
       '2026-12-14T12:00:00.000Z',
     );
+  });
+
+  it('escapes server IDs consistently in embeds and attached history files', () => {
+    const payload = buildPunishmentReport({
+      punishment: makePunishment({
+        serverId: 'eu_*1* @everyone',
+        serverName: '**EU**',
+        durationMinutes: 0,
+      }),
+      history: [
+        makePunishment({
+          serverId: 'old_<@456>',
+          serverName: 'Old',
+          reason: `${'y'.repeat(1200)}`,
+        }),
+      ],
+    });
+    const serverValue =
+      payload.embeds[0]?.fields.find((field) => field.name === 'Server')?.value ?? '';
+    expect(serverValue).toContain('\\*\\*EU\\*\\*');
+    expect(serverValue).toContain('eu');
+    expect(serverValue).toContain('@\u200beveryone');
+    expect(serverValue).not.toContain('@everyone');
+    expect(payload.files).toHaveLength(1);
+    const fileText = payload.files?.[0]?.data.toString('utf8') ?? '';
+    expect(fileText).toContain('<@\u200b456>');
+    expect(fileText).not.toContain('<@456>');
   });
 
   it('keeps short history inline and title permanent bans', () => {

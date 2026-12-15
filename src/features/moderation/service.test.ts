@@ -46,6 +46,7 @@ class MemoryStore implements ModerationStore {
   adminActions = new Map<string, AdminActionIncrement>();
   queries: HistoryStoreQuery[] = [];
   persistCalls: number[] = [];
+  failNextIncrement = false;
   private nextId = 1;
 
   persistPunishment(
@@ -65,7 +66,16 @@ class MemoryStore implements ModerationStore {
     return Promise.resolve({ inserted: true, punishment: stored });
   }
 
+  deletePunishment(idempotencyKey: string): Promise<void> {
+    this.punishments = this.punishments.filter((p) => p.idempotencyKey !== idempotencyKey);
+    return Promise.resolve();
+  }
+
   incrementAdminAction(input: AdminActionIncrement): Promise<void> {
+    if (this.failNextIncrement) {
+      this.failNextIncrement = false;
+      return Promise.reject(new Error('admin action write failed'));
+    }
     const key = `${input.serverId}:${input.adminKey}:${input.command}:${input.date}`;
     const existing = this.adminActions.get(key);
     if (existing) {
@@ -448,6 +458,87 @@ describe('PunishmentService echo deduplication', () => {
         discordId: DISCORD_ADMIN,
       });
     }
+    expect(store.punishments).toHaveLength(1);
+    await service.flush();
+  });
+
+  it('suppresses only one of two concurrent matching broadcasts for a single expected echo', async () => {
+    const gate = createDeferred<{ playFabId: string } | null>();
+    let discordQueries = 0;
+    const resolver: AdminIdentityResolver = {
+      resolveAdmin: vi.fn((query: AdminResolutionQuery) => {
+        if (query.discordId === DISCORD_ADMIN) {
+          discordQueries += 1;
+          return gate.promise;
+        }
+        return Promise.resolve(null);
+      }),
+    };
+    const { service, store } = createHarness({ identityResolver: resolver });
+    service.registerExpectedEcho({
+      serverId: 'eu_1',
+      type: 'ban',
+      targetId: PLAYER_ID_B,
+      admin: { source: 'discord', discordId: DISCORD_ADMIN },
+    });
+    const first = service.handlePunishmentBroadcast('eu_1', broadcastEvent());
+    const second = service.handlePunishmentBroadcast('eu_1', broadcastEvent());
+    for (let attempt = 0; attempt < 20 && discordQueries === 0; attempt += 1) {
+      await Promise.resolve();
+    }
+    expect(discordQueries).toBe(1);
+    gate.resolve({ playFabId: PLAYFAB_ADMIN });
+    const results = await Promise.all([first, second]);
+    expect(results.filter((result) => result.suppressed)).toHaveLength(1);
+    expect(results.filter((result) => !result.suppressed)).toHaveLength(1);
+    expect(store.punishments).toHaveLength(1);
+    await service.flush();
+  });
+
+  it('does not leave a stale expected echo after concurrent broadcasts consume two echoes', async () => {
+    const gate = createDeferred<{ playFabId: string }>();
+    let discordQueries = 0;
+    const resolver: AdminIdentityResolver = {
+      resolveAdmin: vi.fn((query: AdminResolutionQuery) => {
+        if (query.discordId === DISCORD_ADMIN) {
+          discordQueries += 1;
+          return gate.promise;
+        }
+        return Promise.resolve(null);
+      }),
+    };
+    const { service, store } = createHarness({ identityResolver: resolver });
+    service.registerExpectedEcho({
+      serverId: 'eu_1',
+      type: 'ban',
+      targetId: PLAYER_ID_B,
+      admin: `Alice (${PLAYFAB_ADMIN})`,
+    });
+    service.registerExpectedEcho({
+      serverId: 'eu_1',
+      type: 'ban',
+      targetId: PLAYER_ID_B,
+      admin: { source: 'discord', discordId: DISCORD_ADMIN },
+    });
+    const first = service.handlePunishmentBroadcast(
+      'eu_1',
+      broadcastEvent({ adminId: PLAYFAB_ADMIN_B, adminName: 'Alice' }),
+    );
+    const second = service.handlePunishmentBroadcast('eu_1', broadcastEvent());
+    for (let attempt = 0; attempt < 20 && discordQueries === 0; attempt += 1) {
+      await Promise.resolve();
+    }
+    expect(discordQueries).toBe(1);
+    gate.resolve({ playFabId: PLAYFAB_ADMIN_B });
+    const results = await Promise.all([first, second]);
+    expect(results.every((result) => result.suppressed)).toBe(true);
+    expect(store.punishments).toHaveLength(0);
+
+    const independent = await service.handlePunishmentBroadcast(
+      'eu_1',
+      broadcastEvent({ adminId: PLAYFAB_ADMIN_B, adminName: 'Alice', reason: 'independent' }),
+    );
+    expect(independent.suppressed).toBe(false);
     expect(store.punishments).toHaveLength(1);
     await service.flush();
   });
@@ -839,9 +930,11 @@ describe('PunishmentService history and idempotency', () => {
     expect(third.duplicate).toBe(true);
   });
 
-  it('derives a stable default idempotency key from fixed-clock content and distinguishes different punishments', async () => {
-    const { service, store } = createHarness();
+  it('derives a stable default idempotency key from caller content across clock changes', async () => {
+    let now = BASE_TIME;
+    const { service, store } = createHarness({ clock: { now: () => now } });
     const first = await service.recordPunishment(baseInput());
+    now += 60_000;
     const duplicate = await service.recordPunishment(baseInput());
     const different = await service.recordPunishment(baseInput({ reason: 'Different reason' }));
     expect(first.duplicate).toBe(false);
@@ -849,6 +942,25 @@ describe('PunishmentService history and idempotency', () => {
     expect(different.duplicate).toBe(false);
     expect(store.punishments).toHaveLength(2);
     await service.flush();
+  });
+
+  it('rolls back an inserted punishment when AdminAction fails so a retry repairs both writes and report', async () => {
+    const { service, store, webhookCalls } = createHarness();
+    store.failNextIncrement = true;
+    await expect(
+      service.recordPunishment(baseInput({ idempotencyKey: 'retry-key' })),
+    ).rejects.toThrow('admin action write failed');
+    expect(store.punishments).toHaveLength(0);
+    expect(store.adminActions.size).toBe(0);
+
+    const retry = await service.recordPunishment(baseInput({ idempotencyKey: 'retry-key' }));
+    expect(retry.duplicate).toBe(false);
+    expect(retry.adminActionRecorded).toBe(true);
+    await service.flush();
+    expect(store.punishments).toHaveLength(1);
+    expect(store.adminActions.size).toBe(1);
+    expect([...store.adminActions.values()][0]?.count).toBe(1);
+    expect(webhookCalls).toHaveLength(1);
   });
 
   it('scopes report history query to the target and preserves stored source data', async () => {

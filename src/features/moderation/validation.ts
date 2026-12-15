@@ -212,11 +212,6 @@ export function parseAdminIdentifiers(input: AdminInput): ParsedAdminInput {
           playFabId: normalizePlayFabId(rawId),
         };
       }
-      if (DISCORD_ID_REGEX.test(rawId)) {
-        throw new PunishmentValidationError(
-          'Legacy admin Discord ID must be a 17-20 digit Discord snowflake',
-        );
-      }
       throw new PunishmentValidationError(
         'Legacy admin identifier must be a valid PlayFab ID or Discord ID',
       );

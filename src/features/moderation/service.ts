@@ -144,17 +144,19 @@ function mergePlatformIds(
   return merged;
 }
 
-function defaultIdempotencyKey(record: Punishment): string {
-  const payload = JSON.stringify({
-    playFabId: record.playFabId,
-    type: record.type,
-    serverId: record.serverId,
-    durationMinutes: record.durationMinutes ?? null,
-    reason: record.reason ?? null,
-    admin: record.admin,
-    date: record.date.toISOString(),
-  });
-  return createHash('sha256').update(payload).digest('hex');
+function defaultIdempotencyKey(content: {
+  playFabId: string;
+  playerName: string | null;
+  platformIds: readonly PlatformId[];
+  serverId: string;
+  serverName: string | null;
+  type: string;
+  durationMinutes: number | null;
+  reason: string | null;
+  admin: ParsedAdminInput;
+  date?: string;
+}): string {
+  return createHash('sha256').update(JSON.stringify(content)).digest('hex');
 }
 
 export class PunishmentService {
@@ -169,6 +171,7 @@ export class PunishmentService {
   private readonly webhookSender: WebhookSender;
   private readonly expectedEchoes: ExpectedEcho[] = [];
   private readonly pendingWebhooks = new Set<Promise<void>>();
+  private echoConsumeLock: Promise<void> = Promise.resolve();
 
   constructor(options: PunishmentServiceOptions) {
     this.store = options.store;
@@ -224,7 +227,20 @@ export class PunishmentService {
       date,
     };
 
-    const idempotencyKey = input.idempotencyKey?.trim() || defaultIdempotencyKey(record);
+    const idempotencyKey =
+      input.idempotencyKey?.trim() ||
+      defaultIdempotencyKey({
+        playFabId,
+        playerName: normalizeOptionalText(input.playerName) ?? null,
+        platformIds: inputPlatforms,
+        serverId,
+        serverName: serverName ?? null,
+        type,
+        durationMinutes: durationMinutes ?? null,
+        reason: reason ?? null,
+        admin: parseAdminIdentifiers(input.admin),
+        ...(input.date !== undefined ? { date: date.toISOString() } : {}),
+      });
     const persisted = await this.store.persistPunishment({ ...record, idempotencyKey });
     if (!persisted.inserted) {
       return {
@@ -244,7 +260,19 @@ export class PunishmentService {
       date: utcDateKey(date),
       count: 1,
     };
-    await this.store.incrementAdminAction(adminAction);
+    try {
+      await this.store.incrementAdminAction(adminAction);
+    } catch (error) {
+      try {
+        await this.store.deletePunishment(idempotencyKey);
+      } catch (rollbackError) {
+        this.logger.error(
+          { event: 'punishment_rollback_failed', errorName: errorName(rollbackError) },
+          'Failed to roll back punishment after AdminAction write failure',
+        );
+      }
+      throw error;
+    }
     this.scheduleReport(persisted.punishment);
     return {
       duplicate: false,
@@ -683,35 +711,55 @@ export class PunishmentService {
     broadcastAdminIdKeys: Set<string>,
     broadcastAdminNameKeys: Set<string>,
   ): Promise<boolean> {
-    const now = this.clock.now();
-    this.pruneExpiredEchoes(now);
-    for (let index = 0; index < this.expectedEchoes.length; index += 1) {
-      const entry = this.expectedEchoes[index];
-      if (!entry || entry.expiresAt <= now) continue;
-      if (entry.serverId !== serverId) continue;
-      if (entry.action !== action) continue;
-      if (entry.targetId !== targetId) continue;
-      for (const key of entry.adminIdKeys) {
-        if (broadcastAdminIdKeys.has(key)) {
-          this.expectedEchoes.splice(index, 1);
-          return true;
+    const previous = this.echoConsumeLock;
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.echoConsumeLock = current;
+    await previous;
+    try {
+      const now = this.clock.now();
+      this.pruneExpiredEchoes(now);
+      const snapshot = [...this.expectedEchoes];
+      entriesLoop: for (const entry of snapshot) {
+        if (entry.expiresAt <= now) continue;
+        if (entry.serverId !== serverId) continue;
+        if (entry.action !== action) continue;
+        if (entry.targetId !== targetId) continue;
+        for (const key of entry.adminIdKeys) {
+          if (broadcastAdminIdKeys.has(key)) {
+            if (this.removeExpectedEcho(entry)) return true;
+            continue entriesLoop;
+          }
+        }
+        if (entry.adminIdKeys.size > 0 && broadcastAdminIdKeys.size > 0) {
+          if (
+            (await this.adminLinkMatches(entry.adminQuery, broadcastAdminIdKeys)) &&
+            this.removeExpectedEcho(entry)
+          ) {
+            return true;
+          }
+          continue;
+        }
+        for (const key of entry.adminNameKeys) {
+          if (broadcastAdminNameKeys.has(key)) {
+            if (this.removeExpectedEcho(entry)) return true;
+            continue entriesLoop;
+          }
         }
       }
-      if (entry.adminIdKeys.size > 0 && broadcastAdminIdKeys.size > 0) {
-        if (await this.adminLinkMatches(entry.adminQuery, broadcastAdminIdKeys)) {
-          this.expectedEchoes.splice(index, 1);
-          return true;
-        }
-        continue;
-      }
-      for (const key of entry.adminNameKeys) {
-        if (broadcastAdminNameKeys.has(key)) {
-          this.expectedEchoes.splice(index, 1);
-          return true;
-        }
-      }
+      return false;
+    } finally {
+      release();
     }
-    return false;
+  }
+
+  private removeExpectedEcho(entry: ExpectedEcho): boolean {
+    const index = this.expectedEchoes.indexOf(entry);
+    if (index === -1) return false;
+    this.expectedEchoes.splice(index, 1);
+    return true;
   }
 
   private async adminLinkMatches(

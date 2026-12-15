@@ -67,6 +67,10 @@ export class MongoModerationStore implements ModerationStore {
     };
   }
 
+  async deletePunishment(idempotencyKey: string): Promise<void> {
+    await PunishmentModel.deleteOne({ idempotencyKey });
+  }
+
   async incrementAdminAction(input: AdminActionIncrement): Promise<void> {
     const set: Record<string, unknown> = { adminName: input.adminName };
     if (input.playFabId !== undefined) set.playFabId = input.playFabId;

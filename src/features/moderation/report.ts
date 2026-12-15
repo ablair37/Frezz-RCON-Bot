@@ -89,7 +89,7 @@ function formatHistoryFile(
     );
     lines.push(`- Duration: ${formatDuration(entry.type, entry.durationMinutes)}`);
     lines.push(
-      `- Server: ${escapeDiscordText(entry.serverName ?? entry.serverId)} (${entry.serverId})`,
+      `- Server: ${escapeDiscordText(entry.serverName ?? entry.serverId)} (${escapeDiscordText(entry.serverId)})`,
     );
     lines.push(`- Admin: ${escapeDiscordText(entry.admin.name)} (${entry.admin.source})`);
     if (entry.admin.discordId) lines.push(`  - Discord ID: ${entry.admin.discordId}`);
@@ -150,6 +150,7 @@ export function buildPunishmentReport(input: BuildReportInput): DiscordReportPay
     : punishment.playFabId;
   const reason = punishment.reason ? escapeDiscordText(punishment.reason) : 'No reason provided';
   const serverName = escapeDiscordText(punishment.serverName ?? punishment.serverId);
+  const serverId = escapeDiscordText(punishment.serverId);
 
   const fields: DiscordEmbedField[] = [
     { name: 'Target', value: truncate(targetName, MAX_EMBED_FIELD_VALUE) },
@@ -168,7 +169,7 @@ export function buildPunishmentReport(input: BuildReportInput): DiscordReportPay
     {
       name: 'Server',
       value: truncate(
-        punishment.serverName ? `${serverName} (${punishment.serverId})` : serverName,
+        punishment.serverName ? `${serverName} (${serverId})` : serverName,
         MAX_EMBED_FIELD_VALUE,
       ),
     },

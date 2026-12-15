@@ -56,6 +56,13 @@ describe('MongoModerationStore', () => {
     expect(options).toEqual({ upsert: true });
   });
 
+  it('deletes a punishment by idempotency key for partial-write rollback', async () => {
+    const deleteSpy = vi.spyOn(PunishmentModel, 'deleteOne').mockResolvedValue({} as never);
+    const store = new MongoModerationStore();
+    await store.deletePunishment('event-1');
+    expect(deleteSpy).toHaveBeenCalledWith({ idempotencyKey: 'event-1' });
+  });
+
   it('returns the existing row when the idempotency key already exists or races', async () => {
     vi.spyOn(PunishmentModel, 'updateOne').mockResolvedValue({ upsertedCount: 0 } as never);
     vi.spyOn(PunishmentModel, 'findOne').mockReturnValue({
