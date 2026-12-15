@@ -1,4 +1,5 @@
 import {
+  copyAdminActionMetadata,
   normalizeCommand,
   toUtcDateKey,
   type AdminActionRecord,
@@ -83,7 +84,7 @@ function clonePunishment(record: PunishmentRecord): PunishmentRecord {
 }
 
 function cloneAdminAction(record: AdminActionRecord): AdminActionRecord {
-  return { ...record };
+  return { ...record, ...copyAdminActionMetadata(record) };
 }
 
 export function createInMemoryAdminAuditStore(initial?: {
@@ -138,6 +139,7 @@ export function createInMemoryAdminAuditStore(initial?: {
       for (const entry of input.entries) {
         adminActions.push({
           ...entry,
+          ...copyAdminActionMetadata(entry),
           id: `action-${nextActionId}`,
         });
         nextActionId += 1;

@@ -7,6 +7,7 @@ import {
   type Punishment,
 } from '../../db/index.js';
 import {
+  copyAdminActionMetadata,
   normalizeCommand,
   toUtcDateKey,
   type AdminActionRecord,
@@ -136,6 +137,7 @@ function toAdminActionRecord(doc: LeanWithId<AdminAction>): AdminActionRecord {
     command: doc.command,
     date: doc.date,
     count: doc.count,
+    ...copyAdminActionMetadata(doc),
   };
 }
 
@@ -184,6 +186,7 @@ export function createMongooseAdminAuditStore(): AdminAuditStore {
             command: entry.command,
             date: entry.date,
             count: entry.count,
+            ...copyAdminActionMetadata(entry),
           })),
         );
       }
