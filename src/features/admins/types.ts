@@ -1,0 +1,106 @@
+import type { AdminIdentity } from '../../db/index.js';
+import type { ServerConfig } from '../../config/index.js';
+
+export type AdminMutationAction = 'add' | 'remove';
+
+/** Durable per-server admin roster row. Discord IDs never occupy `playFabId`. */
+export interface AdminRosterRecord {
+  playFabId: string;
+  serverId: string;
+  adminName?: string;
+  discordId?: string;
+  discordUsername?: string;
+  addedBy?: AdminIdentity;
+  addedAt: Date;
+  updatedAt: Date;
+}
+
+export interface AdminRosterStore {
+  upsert(entry: AdminRosterRecord): Promise<AdminRosterRecord>;
+  remove(serverId: string, playFabId: string): Promise<boolean>;
+  findByServer(serverId: string): Promise<AdminRosterRecord[]>;
+  findAll(): Promise<AdminRosterRecord[]>;
+}
+
+/**
+ * One UTC-day activity row. An open session has no `endedAt`; its `date` is the UTC day of
+ * `startedAt` and `durationSeconds` is the finalized duration (0 while open). Closing a
+ * midnight-crossing session writes one closed row per UTC day it spans.
+ */
+export interface AdminActivityRecord {
+  playFabId: string;
+  adminName: string;
+  serverId: string;
+  date: string;
+  startedAt: Date;
+  endedAt?: Date;
+  durationSeconds: number;
+}
+
+export interface AdminActivityStore {
+  /** Persists an open row without overwriting an existing row with the same unique key. */
+  createOpenActivity(record: AdminActivityRecord): Promise<void>;
+  /** Upserts a closed or newly opened UTC-day segment keyed by playFabId/serverId/date/startedAt. */
+  saveActivitySegment(record: AdminActivityRecord): Promise<void>;
+  findOpenActivity(): Promise<AdminActivityRecord[]>;
+  findActivityInRange(
+    fromDate: string,
+    toDate: string,
+    serverId?: string,
+  ): Promise<AdminActivityRecord[]>;
+}
+
+/** Structural subset of `ServerConnection` used by the admin service (keeps it unit-testable). */
+export interface AdminServerConnectionLike {
+  readonly id: string;
+  readonly name: string;
+  readonly isConnected: boolean;
+  readonly config: Pick<ServerConfig, 'saveAdminActivity' | 'ignoreGlobalPunishments'>;
+  getOnlinePlayer?(playFabId: string): { name: string } | undefined;
+}
+
+/** Structural subset of `ServerManager` required for admin management. */
+export interface AdminManagerPort {
+  send(serverId: string, command: string): Promise<string>;
+  getServer(serverId: string): AdminServerConnectionLike | undefined;
+  getAllServers(): readonly AdminServerConnectionLike[];
+  setLiveAdmin(serverId: string, playFabId: string, isAdmin: boolean): boolean;
+  /** `null` means the server is unknown, disconnected, or its admin list is not yet known. */
+  isLiveAdmin(serverId: string, playFabId: string): boolean | null;
+}
+
+export interface AdminMutationInput {
+  /** 14-16 hex PlayFab ID. Discord snowflakes are rejected here and belong in `discordId`. */
+  playFabId: string;
+  adminName?: string;
+  discordId?: string;
+  discordUsername?: string;
+  actor?: AdminIdentity;
+  now?: Date;
+}
+
+export interface ServerAdminResult {
+  serverId: string;
+  serverName: string;
+  action: AdminMutationAction;
+  playFabId: string;
+  ok: boolean;
+  error?: string;
+  response?: string;
+  /** Set when a post-RCON roster write failed and the inverse RCON command was attempted. */
+  rolledBack?: boolean;
+}
+
+export interface GlobalAdminInput extends AdminMutationInput {
+  /** Optional subset of servers; defaults to every managed server. */
+  serverIds?: readonly string[];
+}
+
+export interface GlobalAdminResult {
+  action: AdminMutationAction;
+  playFabId: string;
+  ok: boolean;
+  results: ServerAdminResult[];
+  succeeded: ServerAdminResult[];
+  failed: ServerAdminResult[];
+}

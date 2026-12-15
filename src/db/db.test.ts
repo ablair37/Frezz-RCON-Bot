@@ -4,6 +4,7 @@ import {
   ADMIN_SOURCES,
   AdminActionModel,
   AdminActivityModel,
+  AdminRosterModel,
   InfractionModel,
   LinkCodeModel,
   PlayerCacheModel,
@@ -642,6 +643,35 @@ describe('AdminActivityModel, AdminActionModel & PlayerCacheModel', () => {
     ).toBe(true);
     expect(hasIndex(AdminActivityModel, { playFabId: 1, serverId: 1, date: -1 })).toBe(true);
     expect(hasIndex(AdminActivityModel, { serverId: 1, date: -1 })).toBe(true);
+  });
+
+  it('keeps roster PlayFab and Discord IDs separate with a unique per-server index', async () => {
+    const entry = new AdminRosterModel({
+      playFabId: PLAYFAB_ADMIN.toLowerCase(),
+      serverId: 'eu_1',
+      adminName: 'Mod',
+      discordId: DISCORD_SNOWFLAKE,
+      discordUsername: 'mod_guy',
+    });
+    await expect(entry.validate()).resolves.toBeUndefined();
+    expect(entry.playFabId).toBe(PLAYFAB_ADMIN);
+
+    const snowflakeAsPlayFab = new AdminRosterModel({
+      playFabId: DISCORD_SNOWFLAKE,
+      serverId: 'eu_1',
+    });
+    expect((await validationErrors(snowflakeAsPlayFab))['playFabId']).toBeDefined();
+
+    const playFabAsDiscord = new AdminRosterModel({
+      playFabId: PLAYFAB_ADMIN,
+      serverId: 'eu_1',
+      discordId: PLAYFAB_ADMIN,
+    });
+    expect((await validationErrors(playFabAsDiscord))['discordId']).toBeDefined();
+
+    expect(hasIndex(AdminRosterModel, { playFabId: 1, serverId: 1 }, { unique: true })).toBe(true);
+    expect(hasIndex(AdminRosterModel, { serverId: 1 })).toBe(true);
+    expect(hasIndex(AdminRosterModel, { discordId: 1 }, { sparse: true })).toBe(true);
   });
 
   it('validates admin action daily counter, PlayFab/Discord IDs, and compound unique index', async () => {
