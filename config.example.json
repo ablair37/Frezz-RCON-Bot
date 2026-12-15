@@ -113,6 +113,7 @@
       "saveAdminActivity": true,
       "teleportSystem": true,
       "automod": true,
+      "whitelist": { "enabled": false, "kickOnlineOnEnable": true },
       "killstreaks": { "enabled": true, "countBotKills": false },
       "status": { "channel": "100000000000000010", "updateIntervalSeconds": 60 },
       "mapVote": {
