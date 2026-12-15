@@ -923,6 +923,7 @@ describe('helpers', () => {
 
   it('formats a per-server report', () => {
     const text = formatGlobalResult({
+      kind: 'global',
       type: 'globalban',
       playFabId: ID,
       succeeded: 1,
@@ -940,5 +941,47 @@ describe('helpers', () => {
     expect(text).toContain('- B: failed: Unknown command');
     expect(text).toContain('ignores global punishments');
     vi.restoreAllMocks();
+  });
+
+  it('does not warn about the punishment log for a successful sync', async () => {
+    const t = setup();
+    const result = await t.service.syncFromServer({
+      sourceServerId: 'eu1',
+      action: 'ban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      durationMinutes: 30,
+      admin: ADMIN,
+    });
+    expect(result).toMatchObject({ kind: 'sync', succeeded: 2 });
+    const text = formatGlobalResult(result!);
+    expect(text).not.toMatch(/could not be written/);
+    expect(text).toContain('Sync of ban');
+  });
+
+  it('escapes server names and RCON details and stays under the Discord limit', () => {
+    const results = Array.from({ length: 60 }, (_, i) => ({
+      serverId: `s${i}`,
+      serverName: `**EU ${i}** @everyone <@123456789012345678>`,
+      outcome: 'failed' as const,
+      detail: `ban ${ID} 5 [click](https://evil.example) @here `.padEnd(300, 'x'),
+    }));
+    const text = formatGlobalResult({
+      kind: 'global',
+      type: 'globalban',
+      playFabId: ID,
+      succeeded: 0,
+      failed: 60,
+      uncertain: 0,
+      skipped: 0,
+      recorded: false,
+      results,
+    });
+    expect(text.length).toBeLessThanOrEqual(2000);
+    expect(text).not.toMatch(/(^|[^\u200b])@(everyone|here)/);
+    expect(text).not.toContain('<@123456789012345678>');
+    expect(text).not.toContain('](https://');
+    expect(text).not.toContain('**EU');
+    expect(text).toMatch(/more server/);
   });
 });

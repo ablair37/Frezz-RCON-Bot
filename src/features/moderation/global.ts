@@ -9,6 +9,7 @@ import type {
   RecordPunishmentResult,
 } from './types.js';
 import { isPunishmentFailureResponse } from './rcon-response.js';
+import { escapeDiscordText } from './report.js';
 import {
   PunishmentValidationError,
   normalizePlayFabId,
@@ -93,6 +94,8 @@ export interface ServerResult {
 }
 
 export interface GlobalResult {
+  /** `global` from `apply` (writes the GLOBAL row); `sync` from `syncFromServer` (records nothing). */
+  kind: 'global' | 'sync';
   type: GlobalPunishmentType;
   playFabId: string;
   results: ServerResult[];
@@ -345,7 +348,7 @@ export class GlobalPunishmentService {
       reason,
       exclude: null,
     });
-    const summary = summarize(input.type, playFabId, results);
+    const summary = summarize('global', input.type, playFabId, results);
 
     // An uncertain send counts: its echo is registered, so its broadcast would not be logged.
     if (summary.succeeded > 0 || summary.uncertain > 0) {
@@ -398,7 +401,7 @@ export class GlobalPunishmentService {
       reason: sanitizeRconText(input.reason, MAX_REASON_LENGTH),
       exclude: input.sourceServerId,
     });
-    return summarize(GLOBAL_TYPE[input.action], playFabId, results);
+    return summarize('sync', GLOBAL_TYPE[input.action], playFabId, results);
   }
 
   private validateDuration(action: ServerAction, value: number | undefined): number | undefined {
@@ -554,11 +557,13 @@ function requireIdempotencyKey(value: unknown): string {
 }
 
 function summarize(
+  kind: GlobalResult['kind'],
   type: GlobalPunishmentType,
   playFabId: string,
   results: ServerResult[],
 ): GlobalResult {
   return {
+    kind,
     type,
     playFabId,
     results,
@@ -578,8 +583,24 @@ function nameOf(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
 }
 
-/** Plain-text per-server report, e.g. for a Discord reply. */
-export function formatGlobalResult(result: GlobalResult): string {
+/** Discord's message content limit. */
+const DISCORD_MESSAGE_LIMIT = 2000;
+const MAX_REPORT_DETAIL_LENGTH = 150;
+
+function truncateText(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max - 1)}…`;
+}
+
+/**
+ * Per-server report for a Discord reply. Server names and RCON/error details are untrusted
+ * (a detail can echo the command, including the user-supplied reason), so they are escaped with
+ * `escapeDiscordText` (no markdown, masked links or mentions) and the whole text is bounded to
+ * `maxLength` (default: Discord's 2000-character limit), summarizing any servers that don't fit.
+ */
+export function formatGlobalResult(
+  result: GlobalResult,
+  maxLength: number = DISCORD_MESSAGE_LIMIT,
+): string {
   const verb: Record<GlobalPunishmentType, string> = {
     globalban: 'Global ban',
     globalmute: 'Global mute',
@@ -593,10 +614,25 @@ export function formatGlobalResult(result: GlobalResult): string {
     unknown_existing: 'skipped (one of unknown length is already active)',
     source_server: 'skipped (source server)',
   };
-  const lines = [
-    `${verb[result.type]} of ${result.playFabId}: ${result.succeeded} applied, ${result.failed} failed, ${result.skipped} skipped.`,
-  ];
-  for (const r of result.results) {
+  const title =
+    result.kind === 'sync' ? `Sync of ${SERVER_ACTION[result.type]}` : verb[result.type];
+  const header = `${title} of ${escapeDiscordText(result.playFabId)}: ${result.succeeded} applied, ${result.failed} failed, ${result.skipped} skipped.`;
+  const footer: string[] = [];
+  if (result.uncertain > 0) {
+    footer.push(
+      `Note: ${result.uncertain} server(s) got the command but did not answer in time; it may have applied there.`,
+    );
+  }
+  // A sync records nothing itself: the source punishment was already logged.
+  if (
+    result.kind === 'global' &&
+    (result.succeeded > 0 || result.uncertain > 0) &&
+    !result.recorded
+  ) {
+    footer.push('Warning: applied, but the punishment log could not be written.');
+  }
+
+  const lines = result.results.map((r) => {
     const status =
       r.outcome === 'ok'
         ? 'applied'
@@ -606,15 +642,28 @@ export function formatGlobalResult(result: GlobalResult): string {
             ? r.uncertain
               ? 'timed out after sending (may have applied)'
               : 'timed out'
-            : `failed${r.detail ? `: ${r.detail}` : ''}`;
-    lines.push(`- ${r.serverName}: ${status}`);
-  }
-  if (result.succeeded > 0 && !result.recorded) {
-    lines.push('Warning: applied, but the punishment log could not be written.');
-  }
-  return lines.join('\n');
-}
+            : `failed${r.detail ? `: ${escapeDiscordText(truncateText(r.detail, MAX_REPORT_DETAIL_LENGTH))}` : ''}`;
+    return `- ${escapeDiscordText(truncateText(r.serverName, 100))}: ${status}`;
+  });
 
+  const fixed = [header, ...footer].join('\n').length;
+  const kept: string[] = [];
+  let used = fixed;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const remaining = lines.length - i - 1;
+    // Reserve room for the "...and N more" line whenever servers would be left out.
+    const reserve = remaining > 0 ? `\n…and ${lines.length} more servers`.length : 0;
+    if (used + 1 + line.length + reserve > maxLength) {
+      kept.push(`…and ${lines.length - i} more server${lines.length - i === 1 ? '' : 's'}`);
+      break;
+    }
+    kept.push(line);
+    used += 1 + line.length;
+  }
+  const text = [header, ...kept, ...footer].join('\n');
+  return truncateText(text, maxLength);
+}
 type ActiveRow = { type: PunishmentType; date: Date; durationMinutes?: number | null };
 
 /**
