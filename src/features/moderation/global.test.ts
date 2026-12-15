@@ -19,7 +19,15 @@ import {
 import { RconTimeoutError, type SendOptions } from '../../rcon/index.js';
 import { ModerationPolicy } from './policy.js';
 import type { ModerationPolicyStore, PolicyAuditEvent } from './policy-types.js';
-import type { RecordPunishmentInput } from './types.js';
+import { PUNISHMENT_FIXTURES, PLAYFAB_ID_B } from '../../rcon/fixtures/mordhau-lines.js';
+import { parsePunishmentBroadcast } from '../../rcon/index.js';
+import { PunishmentService } from './service.js';
+import type {
+  ModerationStore,
+  PersistPunishmentInput,
+  PersistedPunishment,
+  RecordPunishmentInput,
+} from './types.js';
 
 const PLAYER = 'aabbccddeeff0011';
 const ID = PLAYER.toUpperCase();
@@ -534,7 +542,7 @@ describe('GlobalPunishmentService.apply', () => {
 
 type Row = Record<string, unknown> & { date: Date };
 
-/** Minimal evaluator for the filters MongoActivePunishmentLookup sends (, $or, $exists, array contains). */
+/** Minimal evaluator for the filters MongoActivePunishmentLookup sends ($in, $or, $exists, array contains). */
 function matches(row: Row, filter: Record<string, unknown>): boolean {
   return Object.entries(filter).every(([key, cond]) => {
     if (key === '$or') return (cond as Record<string, unknown>[]).some((sub) => matches(row, sub));
@@ -705,6 +713,119 @@ describe('per-server applied outcomes and the default active-punishment lookup',
     await expect(
       new MongoActivePunishmentLookup(() => NOW).activeUntil(ID, 'eu1', 'ban'),
     ).resolves.toBe('permanent');
+  });
+});
+
+/** In-memory ModerationStore with the same idempotency semantics as the Mongo store. */
+class MemoryModerationStore implements ModerationStore {
+  rows: PersistedPunishment[] = [];
+  private pending = new Set<string>();
+  persistPunishment(input: PersistPunishmentInput) {
+    const existing = this.rows.find((r) => r.idempotencyKey === input.idempotencyKey);
+    if (existing) return Promise.resolve({ inserted: false, punishment: existing });
+    const row = { ...input, id: `id-${this.rows.length + 1}` };
+    this.rows.push(row);
+    this.pending.add(input.idempotencyKey);
+    return Promise.resolve({ inserted: true, punishment: row });
+  }
+  recordAdminAction(key: string) {
+    this.pending.delete(key);
+    return Promise.resolve();
+  }
+  claimReport() {
+    return Promise.resolve(false);
+  }
+  queryPunishments() {
+    return Promise.resolve({ items: [], total: 0 });
+  }
+}
+
+describe('echo suppression against real RCON broadcasts', () => {
+  /** A real broadcast for an RCON-issued ban, in the fixture's "Admin RCON (RCON)" form. */
+  function rconBroadcast(action: 'banned' | 'unbanned') {
+    const line = PUNISHMENT_FIXTURES.rconAdmin
+      .replace(PLAYFAB_ID_B, ID)
+      .replace('kicked player', `${action} player`);
+    const event = parsePunishmentBroadcast(
+      action === 'banned'
+        ? line.replace('(Reason: AutoMod)', '(Duration: 5, Reason: cheating)')
+        : line.replace(' (Reason: AutoMod)', ''),
+    );
+    expect(event).toMatchObject({ adminId: 'RCON', adminName: 'RCON', targetId: ID });
+    return event!;
+  }
+
+  it('suppresses each server echo of a global ban, logging it once as GLOBAL', async () => {
+    const store = new MemoryModerationStore();
+    const recorder = new PunishmentService({ store, clock: { now: () => NOW } });
+    const sent: string[] = [];
+    const service = new GlobalPunishmentService({
+      config,
+      manager: {
+        send: (serverId) => {
+          sent.push(serverId);
+          return Promise.resolve(OK);
+        },
+      },
+      recorder,
+      activeLookup: { activeUntil: () => Promise.resolve(null) },
+      now: () => NOW,
+    });
+    const input = {
+      type: 'globalban' as const,
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      durationMinutes: 5,
+      reason: 'cheating',
+      admin: ADMIN,
+    };
+    await service.apply(input);
+    await service.apply(input); // retry of the same operation: still one row
+    expect(store.rows).toHaveLength(1);
+    expect(store.rows[0]).toMatchObject({
+      serverId: 'GLOBAL',
+      type: 'globalban',
+      idempotencyKey: KEY,
+      appliedServerIds: ['eu1', 'eu2', 'na2'],
+    });
+
+    for (const serverId of ['eu1', 'eu2', 'na2']) {
+      await expect(
+        recorder.handlePunishmentBroadcast(serverId, rconBroadcast('banned')),
+      ).resolves.toEqual({ suppressed: true });
+    }
+    // Second apply registered a second echo per server; consume those too.
+    for (const serverId of ['eu1', 'eu2', 'na2']) {
+      await recorder.handlePunishmentBroadcast(serverId, rconBroadcast('banned'));
+    }
+    expect(store.rows).toHaveLength(1);
+
+    // An unrelated later RCON ban is not swallowed (echoes are one-shot).
+    const independent = await recorder.handlePunishmentBroadcast('eu1', rconBroadcast('banned'));
+    expect(independent.suppressed).toBe(false);
+    expect(store.rows).toHaveLength(2);
+  });
+
+  it('suppresses the RCON echo of a synced unban on the other servers', async () => {
+    const store = new MemoryModerationStore();
+    const recorder = new PunishmentService({ store, clock: { now: () => NOW } });
+    const service = new GlobalPunishmentService({
+      config,
+      manager: { send: () => Promise.resolve(OK) },
+      recorder,
+      now: () => NOW,
+    });
+    await service.syncFromServer({
+      sourceServerId: 'eu1',
+      action: 'unban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      admin: ADMIN,
+    });
+    await expect(
+      recorder.handlePunishmentBroadcast('eu2', rconBroadcast('unbanned')),
+    ).resolves.toEqual({ suppressed: true });
+    expect(store.rows).toHaveLength(0);
   });
 });
 

@@ -265,6 +265,9 @@ function detailOf(text: string): string {
   return text.replace(/\0+$/g, '').replace(/\s+/g, ' ').trim().slice(0, MAX_DETAIL_LENGTH);
 }
 
+/** How the game server attributes a punishment issued over RCON in its `Punishment:` broadcast. */
+const RCON_ECHO_ADMIN: AdminInput = { source: 'system', name: 'RCON' };
+
 const noopLogger: ModerationLogger = { warn: () => undefined, error: () => undefined };
 
 /**
@@ -340,7 +343,6 @@ export class GlobalPunishmentService {
       playFabId,
       durationMinutes: duration,
       reason,
-      admin: input.admin,
       exclude: null,
     });
     const summary = summarize(input.type, playFabId, results);
@@ -394,7 +396,6 @@ export class GlobalPunishmentService {
       playFabId,
       durationMinutes: duration,
       reason: sanitizeRconText(input.reason, MAX_REASON_LENGTH),
-      admin: input.admin,
       exclude: input.sourceServerId,
     });
     return summarize(GLOBAL_TYPE[input.action], playFabId, results);
@@ -417,7 +418,6 @@ export class GlobalPunishmentService {
     playFabId: string;
     durationMinutes: number | undefined;
     reason: string;
-    admin: AdminInput;
     exclude: string | null;
   }): Promise<ServerResult[]> {
     const command = buildServerCommand(job.action, job.playFabId, job.durationMinutes, job.reason);
@@ -473,7 +473,6 @@ export class GlobalPunishmentService {
       action: ServerAction;
       echoType: GlobalPunishmentType;
       playFabId: string;
-      admin: AdminInput;
     },
     command: string,
     newEnd: ActiveUntil,
@@ -494,7 +493,9 @@ export class GlobalPunishmentService {
         serverId: server.id,
         type: job.echoType,
         targetId: job.playFabId,
-        admin: job.admin,
+        // RCON commands carry no admin identity: Mordhau broadcasts them as `Admin RCON (RCON)`
+        // (src/rcon/fixtures/mordhau-lines.ts), so the echo must match that, not the issuer.
+        admin: RCON_ECHO_ADMIN,
       });
     } catch (error) {
       this.logger.warn(
