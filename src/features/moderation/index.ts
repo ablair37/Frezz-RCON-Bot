@@ -25,6 +25,7 @@ export {
   isValidSteamId64,
   normalizeDate,
   normalizeDiscordId,
+  normalizeBroadcastDuration,
   normalizeDuration,
   normalizePlatformIds,
   normalizePlayFabId,

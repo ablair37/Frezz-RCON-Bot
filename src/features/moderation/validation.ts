@@ -134,13 +134,27 @@ export function normalizePlatformIds(input: readonly PlatformId[] | undefined): 
   return result;
 }
 
-/** Permanent ban/mute is duration 0; for ban emitted with null/omitted duration, treat permanent. */
+/**
+ * Lenient duration for RCON `Punishment:` broadcasts: the server is the source of truth, so a
+ * real punishment is never dropped over an odd duration. Fractions round up to whole minutes
+ * (so 0.5 stays temporary instead of becoming 0 = permanent); negative, non-finite or missing
+ * values are stored as unknown (omitted).
+ */
+export function normalizeBroadcastDuration(value: number | null | undefined): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.ceil(value);
+}
+
+/**
+ * Permanent ban: an explicit duration of 0 only (the parser maps "Permanent" to 0). A missing or
+ * unparseable duration is unknown, not permanent, so it never goes to the permanent-ban webhook.
+ */
 export function isPermanentBan(record: {
   type: PunishmentType;
   durationMinutes?: number | null;
 }): boolean {
   if (record.type !== 'ban' && record.type !== 'globalban') return false;
-  return record.durationMinutes === 0 || record.durationMinutes == null;
+  return record.durationMinutes === 0;
 }
 
 const BROADCAST_ACTIONS: Partial<Record<PunishmentType, PunishmentAction>> = {

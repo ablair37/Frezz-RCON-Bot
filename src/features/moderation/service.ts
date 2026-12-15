@@ -40,6 +40,7 @@ import {
   isValidSteamId64,
   normalizeDate,
   normalizeDiscordId,
+  normalizeBroadcastDuration,
   normalizeDuration,
   normalizeOptionalText,
   normalizePlatformIds,
@@ -221,40 +222,29 @@ export class PunishmentService {
 
     const idempotencyKey = input.idempotencyKey?.trim() || randomUUID();
     const persisted = await this.store.persistPunishment({ ...record, idempotencyKey });
-    if (!persisted.inserted) {
-      return {
-        duplicate: true,
-        punishment: persisted.punishment,
-        adminActionRecorded: false,
-      };
-    }
-
+    const duplicate = !persisted.inserted;
+    // A retry may resolve different identities or cross midnight. The saved occurrence is
+    // authoritative for both the count bucket and the report.
+    const saved = persisted.punishment;
     const adminAction: AdminActionIncrement = {
-      serverId,
-      adminKey: adminKeyFor(admin),
-      adminName: admin.name,
-      ...(admin.playFabId ? { playFabId: admin.playFabId } : {}),
-      ...(admin.discordId ? { discordId: admin.discordId } : {}),
-      command: type,
-      date: utcDateKey(date),
+      serverId: saved.serverId,
+      adminKey: adminKeyFor(saved.admin),
+      adminName: saved.admin.name,
+      ...(saved.admin.playFabId ? { playFabId: saved.admin.playFabId } : {}),
+      ...(saved.admin.discordId ? { discordId: saved.admin.discordId } : {}),
+      command: saved.type,
+      date: utcDateKey(saved.date),
       count: 1,
     };
-    try {
-      await this.store.incrementAdminAction(adminAction);
-    } catch (error) {
-      try {
-        await this.store.deletePunishment(idempotencyKey);
-      } catch (rollbackError) {
-        this.logger.error(
-          { event: 'punishment_rollback_failed', errorName: errorName(rollbackError) },
-          'Failed to roll back punishment after AdminAction write failure',
-        );
-      }
-      throw error;
+    // The count and its completion marker commit together. No compensating release write
+    // is needed on failure, and a lost commit acknowledgement cannot cause a second count.
+    await this.store.recordAdminAction(idempotencyKey, adminAction);
+    if (!(await this.store.claimReport(idempotencyKey))) {
+      return { duplicate, punishment: saved, adminActionRecorded: false };
     }
     if (!input.suppressReport) this.scheduleReport(persisted.punishment);
     return {
-      duplicate: false,
+      duplicate,
       punishment: persisted.punishment,
       adminActionRecorded: true,
     };
@@ -264,6 +254,7 @@ export class PunishmentService {
    * Registers an expected RCON `Punishment:` broadcast echo for a punishment the bot itself
    * issued. Correlation uses server + action + target + admin inside a short bounded window;
    * matching is one-shot so a real independent action by the same admin/target is still logged.
+   * Returns an idempotent cancellation function for failed/abandoned RCON operations.
    */
   registerExpectedEcho(input: ExpectedEchoInput): () => void {
     const serverId = normalizeRequiredText(input.serverId, 'serverId');
@@ -281,7 +272,7 @@ export class PunishmentService {
     }
     const now = this.clock.now();
     this.pruneExpiredEchoes(now);
-    const expected: ExpectedEcho = {
+    const entry: ExpectedEcho = {
       serverId,
       action,
       targetId,
@@ -289,10 +280,9 @@ export class PunishmentService {
       adminQuery: adminQueryFromParsed(parsed),
       expiresAt: now + ttlMs,
     };
-    this.expectedEchoes.push(expected);
+    this.expectedEchoes.push(entry);
     return () => {
-      const index = this.expectedEchoes.indexOf(expected);
-      if (index >= 0) this.expectedEchoes.splice(index, 1);
+      this.removeExpectedEcho(entry);
     };
   }
 
@@ -337,7 +327,7 @@ export class PunishmentService {
       serverId: normalizedServerId,
       serverName: options.serverName,
       type: event.action,
-      durationMinutes: event.durationMinutes,
+      durationMinutes: normalizeBroadcastDuration(event.durationMinutes),
       reason: event.reason,
       admin,
       idempotencyKey: options.idempotencyKey ?? randomUUID(),
@@ -587,8 +577,13 @@ export class PunishmentService {
       let historyTotal = 0;
       try {
         const loaded = await this.loadHistoryForReport(punishment.playFabId);
-        history = loaded.entries;
-        historyTotal = loaded.total;
+        // History is prior offences: leave out the punishment this report is about.
+        const isSelf = (entry: PersistedPunishment): boolean =>
+          (punishment.id !== undefined && entry.id === punishment.id) ||
+          (punishment.idempotencyKey !== undefined &&
+            entry.idempotencyKey === punishment.idempotencyKey);
+        history = loaded.entries.filter((entry) => !isSelf(entry));
+        historyTotal = Math.max(0, loaded.total - (loaded.entries.length - history.length));
       } catch (error) {
         this.logger.warn(
           { event: 'history_query_failed', errorName: errorName(error) },

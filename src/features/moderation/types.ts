@@ -75,7 +75,10 @@ export interface RecordPunishmentInput {
   serverId: string;
   serverName?: string | null;
   type: string;
-  /** Minutes; 0 = permanent; omitted/null for untimed actions. Negative/fractional rejected. */
+  /**
+   * Minutes; 0 = permanent; omitted/null for untimed or unknown. Negative/fractional rejected
+   * (RCON broadcasts are normalized leniently first, see `normalizeBroadcastDuration`).
+   */
   durationMinutes?: number | null;
   reason?: string | null;
   admin: AdminInput;
@@ -139,10 +142,16 @@ export interface HistoryStoreResult {
  * `queryPunishments` must return newest-first deterministic rows before applying limit/offset.
  */
 export interface ModerationStore {
+  /** Inserts with `adminActionPending: true`; never returns that internal flag. */
   persistPunishment(input: PersistPunishmentInput): Promise<PersistPunishmentResult>;
-  /** Used to roll back a newly inserted punishment when the AdminAction write fails. */
-  deletePunishment(idempotencyKey: string): Promise<void>;
-  incrementAdminAction(input: AdminActionIncrement): Promise<void>;
+  /**
+   * Atomically records the count and changes `adminActionPending` from true to false.
+   * Repeated calls for the same key must not increment again, including after an ambiguous
+   * commit failure. False retains eligibility for a report; absent means already handled.
+   */
+  recordAdminAction(idempotencyKey: string, input: AdminActionIncrement): Promise<void>;
+  /** Atomically consumes report eligibility after the count commits. Webhooks are best effort. */
+  claimReport(idempotencyKey: string): Promise<boolean>;
   queryPunishments(query: HistoryStoreQuery): Promise<HistoryStoreResult>;
 }
 

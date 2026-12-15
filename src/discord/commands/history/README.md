@@ -1,6 +1,8 @@
 # Punishment history commands
 
-`createHistoryCommands({ manager, players })` returns `/history`, `/banned`, `/deletehistory` and `/deletepunishment` for the existing CommandRegistry. Pass the shared ServerManager as `manager` and a synchronous `players(serverId)` view of its current player cache. Default persistence uses PunishmentModel; admin resolution uses the existing unified identity service. Register the factories during application composition; this issue does not edit the shared startup registry.
+`historyCommands` registers `/history`, `/banned`, `/deletehistory` and `/deletepunishment` in the default Discord command list. Set the shared live manager with the existing `setDefaultInfoServerManager(manager)` composition hook. The commands read it at invocation time, so initialization after import and manager replacement work. Without an available RCON sender, `/banned` reports status unknown; exact-ID history queries remain available through the database.
+
+For custom composition or tests, `createHistoryCommands({ manager, players })` still accepts an injected manager and a synchronous `players(serverId)` view of its current player cache. Default persistence uses PunishmentModel; admin resolution uses the existing unified identity service. Importing the defaults performs no database or RCON requests. Application startup still owns connecting the database, setting the shared manager and starting Discord.
 
 These commands are bot-wide, restricted and ephemeral. The existing router requires a configured command role without a server scope. Both delete commands additionally require the configured owner and an invoker-only confirmation. Add command names to the appropriate role allow-list when enabling them.
 

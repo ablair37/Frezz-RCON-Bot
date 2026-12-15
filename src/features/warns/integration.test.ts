@@ -35,16 +35,24 @@ function echo(kind: PunishmentBroadcastEvent['action']): PunishmentBroadcastEven
 }
 function harness() {
   const rows: PersistedPunishment[] = [];
+  const pending = new Set<string>();
+  const reports = new Set<string>();
   const store = {
     persistPunishment: vi.fn<ModerationStore['persistPunishment']>((input) => {
       const existing = rows.find((row) => row.idempotencyKey === input.idempotencyKey);
       if (existing) return Promise.resolve({ inserted: false, punishment: existing });
       const punishment: PersistedPunishment = { ...input, id: String(rows.length + 1) };
       rows.push(punishment);
+      pending.add(input.idempotencyKey);
       return Promise.resolve({ inserted: true, punishment });
     }),
-    deletePunishment: vi.fn<ModerationStore['deletePunishment']>().mockResolvedValue(),
-    incrementAdminAction: vi.fn<ModerationStore['incrementAdminAction']>().mockResolvedValue(),
+    recordAdminAction: vi.fn<ModerationStore['recordAdminAction']>((key) => {
+      if (pending.delete(key)) reports.add(key);
+      return Promise.resolve();
+    }),
+    claimReport: vi.fn<ModerationStore['claimReport']>((key) =>
+      Promise.resolve(reports.delete(key)),
+    ),
     queryPunishments: vi
       .fn<ModerationStore['queryPunishments']>()
       .mockResolvedValue({ items: [], total: 0 }),
@@ -104,7 +112,7 @@ describe('warning integration with the real punishment service', () => {
         serverId: global ? 'GLOBAL' : 'eu_1',
         admin: action.admin,
       });
-      expect(store.incrementAdminAction).toHaveBeenCalledTimes(1);
+      expect(store.recordAdminAction).toHaveBeenCalledTimes(1);
       await punishments.flush();
     },
   );
@@ -185,7 +193,7 @@ describe('warning integration with the real punishment service', () => {
     await punishments.flush();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ type: 'warn', serverId: 'eu_1' });
-    expect(store.incrementAdminAction).toHaveBeenCalledTimes(1);
+    expect(store.recordAdminAction).toHaveBeenCalledTimes(1);
     expect(post).toHaveBeenCalledTimes(1);
     expect(webhook).not.toHaveBeenCalled();
     await punishments.recordPunishment({

@@ -1,3 +1,4 @@
+export { historyCommands } from './defaults.js';
 export {
   createHistoryCommands,
   formatHistoryRecord,
