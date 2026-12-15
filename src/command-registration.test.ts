@@ -11,6 +11,15 @@ import type { InGameCommandDefinition } from './ingame/router.js';
 // This maps exported factories to their public commands, not a second command registry.
 // Discovery below makes a newly added factory fail until it is wired and represented here.
 const discordFactories: Record<string, string[]> = {
+  createAdminActionsCommand: ['adminactions'],
+  createBanCommand: ['ban'],
+  createKickCommand: ['kick'],
+  createKillCommand: ['kill'],
+  createMuteCommand: ['mute'],
+  createRenameCommand: ['rename'],
+  createSayCommand: ['say'],
+  createUnbanCommand: ['unban'],
+  createUnmuteCommand: ['unmute'],
   createWarnCommands: ['warn', 'unwarn', 'resetwarnings'],
   createAddAdminCommand: ['addadmin'],
   createAdminsCommand: ['admins'],
@@ -57,6 +66,8 @@ const ingameFactories: Record<string, string[]> = {
 };
 
 const internalRegistrars = {
+  targetedBuilder:
+    'Builds slash-command options for the registered moderation factories; not a command handler.',
   registerGuildCommands:
     'Discord REST publisher consumes an existing registry; it does not define commands.',
 };

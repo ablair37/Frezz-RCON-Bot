@@ -15,6 +15,10 @@ import * as whitelistHooks from './features/whitelist/index.js';
 import * as adminStores from './features/admins/stores.js';
 import { createInMemoryAdminActivityStore } from './features/admins/fixtures/in-memory-stores.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
+import { MongoWordListStore, MongoInfractionStore } from './features/automod/index.js';
+import { MongoWarnStore } from './features/warns/index.js';
+import { PunishmentService } from './features/moderation/index.js';
+import type { CommandContext } from './discord/commands/types.js';
 import { InGameCommandRouter } from './ingame/router.js';
 import {
   CommandRegistry,
@@ -32,6 +36,7 @@ afterEach(async () => {
 });
 
 function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) => void) {
+  vi.spyOn(MongoWordListStore.prototype, 'list').mockResolvedValue([]);
   const config = parseConfig(
     {
       discord: { guildId: '100000000000000001' },
@@ -106,6 +111,7 @@ function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) =
       vi.spyOn(runtime.guard, 'start');
       vi.spyOn(runtime.whitelist, 'start');
       vi.spyOn(runtime.relay, 'start');
+      vi.spyOn(runtime.automod, 'start');
       configure?.(runtime);
       return runtime;
     }),
@@ -116,6 +122,134 @@ function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) =
 }
 
 describe('production composition with external I/O stubbed', () => {
+  it('drains an in-flight warning before closing MongoDB', async () => {
+    vi.spyOn(PunishmentService.prototype, 'recordPunishment').mockResolvedValue({} as never);
+    vi.spyOn(MongoWarnStore.prototype, 'countActive').mockResolvedValue(0);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(MongoWarnStore.prototype, 'add').mockReturnValue(pending);
+    const { app, config, deps } = setup();
+    config.warns.thresholds = [];
+    await app.start();
+    const warning = app.services!.warns.warn({
+      serverId: 'eu_1',
+      playerId: 'AABBCCDDEEFF0011',
+      playerName: 'Player',
+      admin: { source: 'discord', name: 'Admin', discordId: '100000000000000003' },
+    });
+    const stopping = app.stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(deps.disconnect).not.toHaveBeenCalled();
+    const reply = vi.fn().mockResolvedValue(undefined);
+    await app
+      .services!.discord.registry.get('warn')!
+      .execute({ reply } as unknown as CommandContext);
+    expect(reply).toHaveBeenCalledWith('The bot is stopping; try again after it restarts.');
+    expect(MongoWarnStore.prototype.add).toHaveBeenCalledOnce();
+    release();
+    await Promise.all([warning, stopping]);
+    expect(deps.disconnect).toHaveBeenCalledOnce();
+  });
+  it('dispatches registered warnings and AutoMod through the shared punishment service', async () => {
+    const record = vi
+      .spyOn(PunishmentService.prototype, 'recordPunishment')
+      .mockResolvedValue({} as never);
+    vi.spyOn(MongoWarnStore.prototype, 'countActive').mockResolvedValue(0);
+    vi.spyOn(MongoWarnStore.prototype, 'add').mockResolvedValue();
+    vi.spyOn(MongoInfractionStore.prototype, 'countActive').mockResolvedValue(0);
+    vi.spyOn(MongoInfractionStore.prototype, 'record').mockResolvedValue();
+    const { app, config } = setup();
+    config.warns.thresholds = [];
+    config.servers[0]!.automod = true;
+    config.servers[0]!.rcon.punishmentActor = { name: 'Verified RCON' };
+    config.automod.thresholds = [{ at: 1, action: 'kick' }];
+    config.automod.adminsBypass = false;
+    vi.mocked(MongoWordListStore.prototype.list).mockResolvedValue(['badword']);
+    await app.start();
+    const runtime = app.services!;
+    const id = 'AABBCCDDEEFF0011';
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const ctx = {
+      server: config.servers[0],
+      config,
+      logger,
+      reply,
+      interaction: {
+        user: { id: '100000000000000003', username: 'Admin' },
+        options: { getString: (name: string) => (name === 'player' ? id : null) },
+      },
+    } as unknown as CommandContext;
+    await runtime.discord.registry.get('warn')!.execute(ctx);
+    expect(record).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'warn', suppressReport: true }),
+    );
+    vi.spyOn(runtime.manager, 'isLiveAdmin').mockReturnValue(false);
+    const send = vi.spyOn(runtime.manager, 'send').mockResolvedValue('OK');
+    const echo = vi.spyOn(runtime.punishments, 'registerExpectedEcho');
+    runtime.manager.emit('chat', {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      event: {
+        type: 'chat',
+        playFabId: id,
+        name: 'Player',
+        channel: 'ALL',
+        message: 'badword',
+        raw: 'test',
+      },
+    });
+    await runtime.automod.flush();
+    expect(send).toHaveBeenCalledWith('eu_1', expect.stringContaining(`kick ${id}`), undefined);
+    expect(echo).toHaveBeenCalledWith(
+      expect.objectContaining({ admin: { source: 'console', name: 'Verified RCON' } }),
+    );
+    expect(record).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'kick', admin: { source: 'automod', name: 'AutoMod' } }),
+    );
+    expect(runtime.discord.registry.get('adminactions')).toBeDefined();
+    await app.stop();
+    const count = record.mock.calls.length;
+    await runtime.discord.registry.get('warn')!.execute(ctx);
+    expect(reply).toHaveBeenLastCalledWith('The bot is stopping; try again after it restarts.');
+    expect(record).toHaveBeenCalledTimes(count);
+  });
+
+  it('connects the registered Discord ban command to the shared policy before sending', async () => {
+    const { app, config } = setup();
+    await app.start();
+    const runtime = app.services!;
+    const policy = vi
+      .spyOn(runtime.policy, 'authorize')
+      .mockResolvedValue({ allowed: false, message: 'Limit reached', barriers: [] });
+    const send = vi.spyOn(runtime.manager, 'send');
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const ctx = {
+      server: config.servers[0],
+      config,
+      logger,
+      reply,
+      interaction: {
+        user: { id: '100000000000000003', username: 'Admin' },
+        options: {
+          getString: (name: string) => (name === 'player' ? 'AABBCCDDEEFF0011' : null),
+          getInteger: () => 60,
+        },
+      },
+    } as unknown as CommandContext;
+    await runtime.discord.registry.get('ban')!.execute(ctx);
+    expect(policy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'ban',
+        durationMinutes: 60,
+        serverIds: ['eu_1'],
+        idempotencyKey: expect.any(String) as unknown,
+      }),
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(reply).toHaveBeenLastCalledWith({ content: 'Limit reached', components: [] });
+  });
   it('waits for initial RCON state before recovering a persisted online admin session', async () => {
     const id = '1122334455667788';
     const startedAt = new Date();
@@ -291,13 +425,21 @@ describe('production composition with external I/O stubbed', () => {
       'topkillstreak',
       'unban',
       'unmute',
+      'unwarn',
+      'warn',
     ]);
-    for (const service of [runtime.guard, runtime.whitelist, runtime.status, runtime.relay]) {
+    for (const service of [
+      runtime.guard,
+      runtime.whitelist,
+      runtime.status,
+      runtime.relay,
+      runtime.automod,
+    ]) {
       expect(service.start).toHaveBeenCalledOnce();
     }
     expect(runtime.manager.listenerCount('chat')).toBeGreaterThanOrEqual(3);
     expect(runtime.manager.listenerCount('killfeed')).toBe(1);
-    expect(runtime.manager.listenerCount('login')).toBe(2);
+    expect(runtime.manager.listenerCount('login')).toBe(3);
     expect(runtime.manager.listenerCount('adminListDiff')).toBe(2);
     const event = {
       type: 'punishment' as const,

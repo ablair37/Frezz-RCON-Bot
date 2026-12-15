@@ -1,4 +1,5 @@
 import { escapeMarkdown, SlashCommandBuilder } from 'discord.js';
+import { randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
 import type { ServerConfig } from '../../../config/index.js';
 import { isValidPlayFabId, type PunishmentType } from '../../../db/models/index.js';
@@ -42,6 +43,10 @@ export interface ModerationAuditEntry {
 export type ModerationAuditSink = (entry: ModerationAuditEntry) => void | Promise<void>;
 
 export interface ModerationDeps {
+  checkLimits?: (
+    input: RecordPunishmentInput,
+  ) => Promise<{ allowed: true } | { allowed: false; message: string }>;
+  getEchoAdmin?: (serverId: string) => ExpectedEchoInput['admin'];
   manager?: ModerationManagerLike;
   punishments?: PunishmentRecorderLike;
   auditSink?: ModerationAuditSink;
@@ -448,6 +453,32 @@ export async function runTargetedAction(
     return;
   }
   const admin = readAdmin(ctx);
+  const reason = spec.reason?.(ctx) ?? '';
+  const durationMinutes = spec.durationMinutes?.(ctx);
+  const record: RecordPunishmentInput = {
+    playerId: player.id,
+    playerName: player.name || null,
+    serverId: server.id,
+    serverName: server.name,
+    type: spec.type,
+    ...(durationMinutes !== undefined ? { durationMinutes } : {}),
+    ...(reason ? { reason } : {}),
+    admin: { source: 'discord', discordId: admin.discordId, name: admin.name },
+    idempotencyKey: randomUUID(),
+    ...(deps.now ? { date: deps.now() } : {}),
+  };
+  if (deps.checkLimits) {
+    try {
+      const decision = await deps.checkLimits(record);
+      if (!decision.allowed) {
+        await ctx.reply({ content: decision.message, components: [] });
+        return;
+      }
+    } catch {
+      await ctx.reply('Could not validate moderation limits; no action was sent.');
+      return;
+    }
+  }
 
   // Registered before sending: the broadcast can arrive before the RCON reply does.
   let cancelEcho: (() => void) | undefined;
@@ -457,10 +488,16 @@ export async function runTargetedAction(
         serverId: server.id,
         type: spec.type,
         targetId: player.id,
-        admin: { source: 'discord', discordId: admin.discordId, name: admin.name },
+        admin: deps.getEchoAdmin?.(server.id) ?? {
+          source: 'discord',
+          discordId: admin.discordId,
+          name: admin.name,
+        },
       });
     } catch (error) {
       ctx.logger.warn({ err: error, serverId: server.id }, 'Could not register punishment echo');
+      await ctx.reply('Could not prepare punishment attribution; no action was sent.');
+      return;
     }
   }
 
@@ -475,21 +512,9 @@ export async function runTargetedAction(
     return;
   }
 
-  const reason = spec.reason?.(ctx) ?? '';
-  const durationMinutes = spec.durationMinutes?.(ctx);
   let recorded = true;
   try {
-    await punishments.recordPunishment({
-      playerId: player.id,
-      playerName: player.name || null,
-      serverId: server.id,
-      serverName: server.name,
-      type: spec.type,
-      ...(durationMinutes !== undefined ? { durationMinutes } : {}),
-      ...(reason ? { reason } : {}),
-      admin: { source: 'discord', discordId: admin.discordId, name: admin.name },
-      ...(deps.now ? { date: deps.now() } : {}),
-    });
+    await punishments.recordPunishment(record);
   } catch (error) {
     recorded = false;
     ctx.logger.error(

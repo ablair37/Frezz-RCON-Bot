@@ -108,6 +108,11 @@ export class WarnService {
     return this.run('resetwarnings', input);
   }
 
+  /** Drain command mutations and their audit/report work before closing shared dependencies. */
+  async flush(): Promise<void> {
+    while (this.pending.size) await Promise.allSettled([...this.pending.values()]);
+  }
+
   private run(operation: WarnOperation, raw: WarnInput): Promise<WarnResult> {
     const input = normalizeInput(raw);
     const previous = this.pending.get(input.playerId) ?? Promise.resolve();

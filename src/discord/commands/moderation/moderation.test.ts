@@ -186,6 +186,45 @@ async function run(
 }
 
 describe('/ban', () => {
+  it.each(['denied', 'throws'] as const)(
+    'does not dispatch when the shared policy %s',
+    async (failure) => {
+      const h = harness();
+      h.deps.checkLimits =
+        failure === 'denied'
+          ? () => Promise.resolve({ allowed: false, message: 'Limit reached' })
+          : () => Promise.reject(new Error('policy unavailable'));
+      await run(createBanCommand(h.deps), { player: BOB, duration: 60 });
+      expect(h.sent).toEqual([]);
+      expect(h.echoes).toEqual([]);
+      expect(h.records).toEqual([]);
+    },
+  );
+
+  it('shares one admission key with the saved record and uses the configured server actor', async () => {
+    const h = harness();
+    const check = vi
+      .fn<NonNullable<ModerationDeps['checkLimits']>>()
+      .mockResolvedValue({ allowed: true });
+    h.deps.checkLimits = check;
+    h.deps.getEchoAdmin = () => ({ source: 'console', name: 'Verified RCON' });
+    await run(createBanCommand(h.deps), { player: BOB, duration: 60 });
+    expect(check).toHaveBeenCalledOnce();
+    expect(check.mock.calls[0]![0].idempotencyKey).toBeTruthy();
+    expect(h.records[0]?.idempotencyKey).toBe(check.mock.calls[0]![0].idempotencyKey);
+    expect(h.echoes[0]).toMatchObject({ admin: { source: 'console', name: 'Verified RCON' } });
+    expect(h.records[0]?.admin).toMatchObject({ source: 'discord', discordId: ADMIN_ID });
+  });
+
+  it('refuses to dispatch when configured echo attribution is unavailable', async () => {
+    const h = harness();
+    h.deps.getEchoAdmin = () => {
+      throw new Error('missing actor');
+    };
+    await run(createBanCommand(h.deps), { player: BOB, duration: 60 });
+    expect(h.sent).toEqual([]);
+    expect(h.records).toEqual([]);
+  });
   it('bans an exact match, checks the reply, records it and registers the echo', async () => {
     const h = harness({ reply: 'Banned player' });
     const { replies } = await run(createBanCommand(h.deps), {

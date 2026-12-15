@@ -6,11 +6,20 @@ and starts status updates. PlayFab profile lookup is lazy and uses the configure
 Chat webhooks are resolved once per configured channel; lookup failures are not cached.
 
 The runtime constructs the merged chat relay, status updater, killstreak tracker, admin guard,
-whitelist, admin management/activity, punishment service and moderation policy. Features use
-their existing per-server flags and channel settings. Features still in open PRs are not
-constructed by this change.
+whitelist, admin management/activity, punishment service, moderation policy, warnings and AutoMod.
+Discord moderation and admin stats are included in the default registry. Features use their
+existing per-server flags and channel settings. Warnings share one service across Discord and
+in-game commands; AutoMod loads its database word list and listens to enabled servers' chat/login events.
 
-## In-game moderation identity
+Warning reports use `logChannels.warns`, AutoMod alerts use `logChannels.automod`, and both use
+the shared punishment audit service. Stats use the canonical identity/audit service. Enable the
+new commands through the normal Discord role and in-game allow-lists.
+
+Global punishment reconciliation remains in #84/#47. Until that service lands, AutoMod retains
+its reviewed local fallback for global ladder steps. Warning global steps use the warning
+executor's existing fan-out; they do not gain durable retry or existing-ban reconciliation here.
+
+## Punishment attribution
 
 Set `servers[].rcon.punishmentActor` to the verified actor from that server's **bot-issued**
 punishment broadcast. It has a required `name` and optional `playFabId` / `discordId`.
@@ -22,7 +31,9 @@ This startup does not provide a private RCON transport. Authorized admin-managed
 remains available; self-service linking needs a verified private-delivery integration before
 in-game code issuance can be enabled.
 
-The shared moderation policy checks durations and admin limits before dispatch. Admin roster
+The shared moderation policy checks Discord and in-game human ban/mute requests before dispatch.
+Discord admission and punishment history use the same generated idempotency key. Warning and
+AutoMod thresholds remain server-owner policy, separate from human moderator limits. Admin roster
 changes are authorized with AdminGuard before dispatch; rejected or failed sends cancel that
 reservation. Successful changes update only their approved delta in the trusted baseline.
 
@@ -39,7 +50,7 @@ audit notifications receive a bounded startup sweep and another sweep five secon
 completion, so queued deliveries retry even without new moderation activity.
 
 SIGINT/SIGTERM stop status updates and RCON, detach listeners, stop feature services, drain
-pending punishment reports, stop policy audit retries and drain a final bounded batch, clear
+pending warning mutations and punishment reports, stop policy audit retries and drain a final bounded batch, clear
 shared command hooks, close Discord, and finally disconnect
 MongoDB. Partial startup follows the same cleanup path. A failed cleanup is logged and does
 not prevent later services from closing; the process handler still enforces its overall timeout.

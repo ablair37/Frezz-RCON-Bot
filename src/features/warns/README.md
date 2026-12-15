@@ -16,12 +16,13 @@ const options = {
   players: (serverId: string) => [...(manager.getServerState(serverId)?.players.values() ?? [])]
     .map((player) => ({ id: player.playFabId, name: player.name })),
 };
-// Include these in the existing CommandRegistry before syncing Discord commands.
-const discordCommands = createWarnCommands(options);
-registerInGameWarnCommands(ingameRouter, options);
+// Default registries already include the warning commands; do not register them twice.
+setDefaultWarnCommandOptions(options);
+// During shutdown, stop accepting commands, drain service.flush(), then clear the hook.
+setDefaultWarnCommandOptions(undefined);
 ```
 
-`postToWarnsWebhook(serverId, payload)` sends the supplied mention-disabled payload once to that server's configured `logChannels.warns` webhook. Supply the existing webhook transport; do not store credentials in this module. The reporter saves immutable warning history through PunishmentService with `suppressReport: true`, leaving only the warns report, and logs unwarn/reset operations in admin_actions. A no-op unwarn does not count or post an adjustment. Warning counters may expire or reset without erasing that separate history.
+`postToWarnsWebhook(serverId, payload)` sends the supplied mention-disabled payload once to that server's configured `logChannels.warns` destination. Production bootstrap uses the authenticated Discord client to post to that channel and passes its shared punishment adapter, which correlates echoes with the configured `rcon.punishmentActor`. Do not substitute the invoking human for that RCON actor. The reporter saves immutable warning history through PunishmentService with `suppressReport: true`, leaving only the warns report, and logs unwarn/reset operations in admin_actions. A no-op unwarn does not count or post an adjustment. Warning counters may expire or reset without erasing that separate history.
 
 Discord commands use the existing guild/role/server checks and ephemeral replies. Reset additionally verifies the configured owner and requires a confirmation owned by the invoking user. In-game `warn` and `unwarn` require live admin permission; names must match exactly or the caller must supply an exact PlayFab ID. Use `warn "Player Name" --reason "Reason text"` for multiword arguments. Add command names to the normal role and in-game allow-lists when enabling them.
 
