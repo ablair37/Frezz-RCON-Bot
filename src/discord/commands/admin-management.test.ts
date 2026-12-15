@@ -206,10 +206,15 @@ describe('admin management slash command registration', () => {
     expect(commands.map((command) => command.data.name).sort()).toEqual([
       'addadmin',
       'admins',
+      'chatlog',
       'globaladdadmin',
       'globalremoveadmin',
+      'info',
       'link',
+      'ping',
+      'players',
       'removeadmin',
+      'server',
     ]);
     expect(registry.get('addadmin')?.serverOption).toBe(true);
     expect(registry.get('removeadmin')?.serverOption).toBe(true);

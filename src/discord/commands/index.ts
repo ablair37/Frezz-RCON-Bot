@@ -2,6 +2,13 @@ import { addAdminCommand } from './addadmin.js';
 import { adminsCommand } from './admins.js';
 import { globalAddAdminCommand } from './globaladdadmin.js';
 import { globalRemoveAdminCommand } from './globalremoveadmin.js';
+import {
+  chatlogCommand,
+  infoCommand,
+  pingCommand,
+  playersCommand,
+  serverCommand,
+} from './info/index.js';
 import { linkCommand } from './link.js';
 import { removeAdminCommand } from './removeadmin.js';
 import type { SlashCommand } from './types.js';
@@ -30,6 +37,7 @@ export {
 } from './admins.js';
 export { createGlobalAddAdminCommand, globalAddAdminCommand } from './globaladdadmin.js';
 export { createGlobalRemoveAdminCommand, globalRemoveAdminCommand } from './globalremoveadmin.js';
+export * from './info/index.js';
 export {
   canManageAdminLinks,
   createLinkCommand,
@@ -54,4 +62,9 @@ export const commands: readonly SlashCommand[] = [
   globalAddAdminCommand,
   globalRemoveAdminCommand,
   linkCommand,
+  playersCommand,
+  serverCommand,
+  chatlogCommand,
+  infoCommand,
+  pingCommand,
 ];

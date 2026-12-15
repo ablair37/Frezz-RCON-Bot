@@ -103,6 +103,14 @@ export class ServerManager extends EventEmitter<ServerManagerEvents> {
     return this.servers.get(serverId)?.getOnlinePlayers() ?? [];
   }
 
+  /**
+   * Refreshes live state (`info`, `playerlist`, `adminlist`) for one server.
+   * Resolves without doing anything for an unknown or disconnected server.
+   */
+  async refreshServer(serverId: string): Promise<void> {
+    await this.servers.get(serverId)?.refreshState();
+  }
+
   /** Finds a player by PlayFab ID across all managed servers. Returns the first match or `null`. */
   findOnlinePlayer(playFabId: string): FoundOnlinePlayer | null {
     for (const server of this.servers.values()) {

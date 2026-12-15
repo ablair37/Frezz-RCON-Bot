@@ -24,6 +24,7 @@ export {
   type PlayerLink,
 } from './player-link.js';
 export { PunishmentModel, type Punishment } from './punishment.js';
+export { StatusMessageModel, type StatusMessage } from './status-message.js';
 export {
   ADMIN_SOURCES,
   DISCORD_ID_ERROR,
