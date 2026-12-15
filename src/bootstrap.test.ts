@@ -10,6 +10,9 @@ import {
 } from './bootstrap.js';
 import { parseConfig } from './config/index.js';
 import { createDiscordBot } from './discord/client.js';
+import * as commandHooks from './discord/commands/index.js';
+import * as whitelistHooks from './features/whitelist/index.js';
+import { InGameCommandRouter } from './ingame/router.js';
 import {
   CommandRegistry,
   getDefaultAdminService,
@@ -109,6 +112,9 @@ function setup() {
 describe('production composition with external I/O stubbed', () => {
   it('starts the real service graph, wires shared hooks and events, and shuts down once', async () => {
     const { app, order, deps } = setup();
+    const register = vi.spyOn(InGameCommandRouter.prototype, 'register');
+    const killstreakHook = vi.spyOn(commandHooks, 'setDefaultKillstreaksSource');
+    const whitelistHook = vi.spyOn(whitelistHooks, 'setDefaultWhitelistService');
     await Promise.all([app.start(), app.start()]);
     const runtime = app.services!;
     expect(deps.connect).toHaveBeenCalledOnce();
@@ -116,6 +122,21 @@ describe('production composition with external I/O stubbed', () => {
     expect(getDefaultInfoServerManager()).toBe(runtime.manager);
     expect(getDefaultRconServerManager()).toBe(runtime.manager);
     expect(getDefaultAdminService()).toBe(runtime.admins);
+    expect(killstreakHook).toHaveBeenLastCalledWith(runtime.killstreaks);
+    expect(whitelistHook).toHaveBeenLastCalledWith(runtime.whitelist);
+    expect(register.mock.calls.map(([command]) => command.name).sort()).toEqual([
+      'ban',
+      'kick',
+      'kill',
+      'killstreak',
+      'link',
+      'mute',
+      'requestadmin',
+      'timeleft',
+      'topkillstreak',
+      'unban',
+      'unmute',
+    ]);
     for (const service of [runtime.guard, runtime.whitelist, runtime.status, runtime.relay]) {
       expect(service.start).toHaveBeenCalledOnce();
     }
@@ -150,6 +171,8 @@ describe('production composition with external I/O stubbed', () => {
     expect(getDefaultInfoServerManager()).toBeUndefined();
     expect(getDefaultRconServerManager()).toBeUndefined();
     expect(getDefaultAdminService()).toBeUndefined();
+    expect(killstreakHook).toHaveBeenLastCalledWith(undefined);
+    expect(whitelistHook).toHaveBeenLastCalledWith(undefined);
     for (const name of [
       'chat',
       'login',

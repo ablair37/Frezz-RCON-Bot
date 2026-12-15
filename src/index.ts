@@ -167,6 +167,11 @@ export function reportConfigFailure(
 export interface MainOptions {
   /** Directory holding .env and config.json. Default: the current directory. */
   cwd?: string;
+  /** External-I/O boundary for entry-point process tests. */
+  createApp?: (
+    config: AppConfig,
+    logger: Logger,
+  ) => Pick<ReturnType<typeof createApplication>, 'start' | 'stop'>;
 }
 
 export async function main(options: MainOptions = {}): Promise<void> {
@@ -185,7 +190,7 @@ export async function main(options: MainOptions = {}): Promise<void> {
       void handlers.shutdown('loggerFailure', 1);
     },
   });
-  const app = createApplication(config, logging.logger);
+  const app = (options.createApp ?? createApplication)(config, logging.logger);
   const handlers = installProcessHandlers({
     logger: logging.logger,
     closeLogger: logging.close,

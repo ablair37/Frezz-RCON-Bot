@@ -8,6 +8,8 @@ import {
   setDefaultAdminService,
   setDefaultInfoServerManager,
   setDefaultRconServerManager,
+  setDefaultRconAuditSink,
+  setDefaultKillstreaksSource,
 } from './discord/commands/index.js';
 import { AdminGuard, formatAdminGuardAlert } from './features/adminguard/index.js';
 import { AdminService } from './features/admins/index.js';
@@ -28,11 +30,14 @@ import {
   MongoStatusMessageStore,
   StatusUpdater,
 } from './features/status/index.js';
-import { MongoWhitelistStore, WhitelistService } from './features/whitelist/index.js';
+import {
+  MongoWhitelistStore,
+  WhitelistService,
+  setDefaultWhitelistService,
+} from './features/whitelist/index.js';
 import { InGameCommandRouter } from './ingame/router.js';
 import {
-  registerKillstreakCommands,
-  registerUtilityCommands,
+  registerDefaultInGameCommands,
   registerInGameModerationCommands,
 } from './ingame/commands/index.js';
 import { createPlayFabService } from './services/index.js';
@@ -187,12 +192,15 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     checkLimits: createPunishmentPolicyCheck(policy),
   });
-  registerUtilityCommands(router, manager, {
-    config,
-    logger,
-    resolveWebhookUrl: (server) => resolveWebhook(server.logChannels?.adminCalls),
+  registerDefaultInGameCommands(router, {
+    manager,
+    killstreaks,
+    requestAdmin: {
+      config,
+      logger,
+      resolveWebhookUrl: (server) => resolveWebhook(server.logChannels?.adminCalls),
+    },
   });
-  registerKillstreakCommands(router, killstreaks);
 
   const pending = new Set<Promise<unknown>>();
   function track(operation: Promise<unknown>, label: string): void {
@@ -246,8 +254,13 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       setDefaultInfoServerManager(manager);
       setDefaultRconServerManager(manager);
       setDefaultAdminService(admins);
+      setDefaultKillstreaksSource(killstreaks);
+      setDefaultWhitelistService(whitelist);
       return () => {
+        setDefaultWhitelistService(undefined);
+        setDefaultKillstreaksSource(undefined);
         setDefaultAdminService(undefined);
+        setDefaultRconAuditSink(undefined);
         setDefaultRconServerManager(undefined);
         setDefaultInfoServerManager(undefined);
       };
