@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { isAliveFailureResponse, isListenFailureResponse, parseAdminList } from './parsers.js';
+import {
+  isAliveFailureResponse,
+  isListenFailureResponse,
+  normalizePlayerId,
+  parseAdminList,
+} from './parsers.js';
 
 describe('parseAdminList', () => {
   it('parses newline-delimited PlayFab and Steam64 IDs', () => {
@@ -18,6 +23,32 @@ describe('parseAdminList', () => {
       '76561198012345678',
       '76561198087654321',
     ]);
+  });
+
+  it('normalizes lowercase and mixed-case PlayFab IDs to uppercase', () => {
+    const raw = ['aabbccddeeff0011', '909275eCe8fEdDb, MixedAdmin', '11223344556677'].join('\n');
+    const admins = parseAdminList(raw);
+    expect(admins).toEqual(new Set(['AABBCCDDEEFF0011', '909275ECE8FEDDB', '11223344556677']));
+    expect(admins.has('AABBCCDDEEFF0011')).toBe(true);
+    expect(normalizePlayerId('  aabbccddeeff0011 ')).toBe('AABBCCDDEEFF0011');
+  });
+
+  it('rejects 17–20 digit Discord snowflakes, out-of-range SteamID64s, and invalid hex lengths', () => {
+    const invalidLines = [
+      '100000000000000001', // 18-digit Discord snowflake
+      '10000000000000000001', // 20-digit Discord snowflake
+      '10000000000000001', // 17-digit non-SteamID64 numeric string
+      '76560000000000000', // 17-digit below SteamID64 public individual min
+      '76569999999999999', // 17-digit above SteamID64 public individual max
+      'AABBCCDDEEFF00112', // 17-char hex (too long for PlayFab)
+      'AABBCCDDEEFF00112233', // 20-char hex (too long for PlayFab)
+      'AABBCCDDEEFF0', // 13-char hex (too short for PlayFab)
+      '100000000000000001, FakeAdmin', // snowflake with trailing name
+    ].join('\n');
+
+    expect(parseAdminList(invalidLines)).toEqual(new Set());
+    expect(parseAdminList('100000000000000001')).toEqual(new Set());
+    expect(parseAdminList('10000000000000000001')).toEqual(new Set());
   });
 
   it('ignores informational responses and blank/NUL lines', () => {

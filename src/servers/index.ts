@@ -1,6 +1,11 @@
 export { DEFAULT_REFRESH_INTERVAL_MS, ServerConnection } from './connection.js';
 export { ServerManager } from './manager.js';
-export { isAliveFailureResponse, isListenFailureResponse, parseAdminList } from './parsers.js';
+export {
+  isAliveFailureResponse,
+  isListenFailureResponse,
+  normalizePlayerId,
+  parseAdminList,
+} from './parsers.js';
 export {
   LISTEN_CHANNELS,
   type FoundOnlinePlayer,

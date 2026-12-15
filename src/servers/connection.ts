@@ -12,7 +12,12 @@ import {
   type RconClientState,
   type SendOptions,
 } from '../rcon/index.js';
-import { isAliveFailureResponse, isListenFailureResponse, parseAdminList } from './parsers.js';
+import {
+  isAliveFailureResponse,
+  isListenFailureResponse,
+  normalizePlayerId,
+  parseAdminList,
+} from './parsers.js';
 import {
   LISTEN_CHANNELS,
   type ListenChannel,
@@ -174,9 +179,9 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     return [...this.players.values()];
   }
 
-  /** Returns an online player by PlayFab ID if present on this server. */
+  /** Returns an online player by PlayFab/Steam ID (case-insensitive) if present on this server. */
   getOnlinePlayer(playFabId: string): OnlinePlayer | undefined {
-    return this.players.get(playFabId);
+    return this.players.get(normalizePlayerId(playFabId));
   }
 
   /** Returns a copy of the live cached admin PlayFab/Steam IDs. */
@@ -184,9 +189,9 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     return new Set(this.admins);
   }
 
-  /** Checks whether a PlayFab/Steam ID is present in the live admin list. */
+  /** Checks whether a PlayFab/Steam ID (case-insensitive) is present in the live admin list. */
   isLiveAdmin(playFabId: string): boolean {
-    return this.admins.has(playFabId);
+    return this.admins.has(normalizePlayerId(playFabId));
   }
 
   /** Sends an RCON command directly to this server's client. */
@@ -464,9 +469,10 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
       const nextPlayers = new Map<string, OnlinePlayer>();
       const now = new Date(this.timers.now());
       for (const entry of parsed) {
-        const existing = this.players.get(entry.playFabId);
-        nextPlayers.set(entry.playFabId, {
-          playFabId: entry.playFabId,
+        const normalizedId = normalizePlayerId(entry.playFabId);
+        const existing = this.players.get(normalizedId);
+        nextPlayers.set(normalizedId, {
+          playFabId: normalizedId,
           name: entry.name || existing?.name || '',
           ping: entry.ping,
           team: entry.team,
@@ -586,16 +592,17 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
         break;
 
       case 'login': {
+        const normalizedId = normalizePlayerId(parsed.playFabId);
         if (parsed.action === 'in') {
-          const existing = this.players.get(parsed.playFabId);
+          const existing = this.players.get(normalizedId);
           const player: OnlinePlayer = {
-            playFabId: parsed.playFabId,
+            playFabId: normalizedId,
             name: parsed.name || existing?.name || '',
             ping: existing?.ping ?? null,
             team: existing?.team ?? null,
             joinedAt: existing?.joinedAt ?? new Date(this.timers.now()),
           };
-          this.players.set(parsed.playFabId, player);
+          this.players.set(normalizedId, player);
           this.emitSafe('login', {
             serverId: this.config.id,
             serverName: this.config.name,
@@ -603,8 +610,8 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
             player,
           });
         } else {
-          const existing = this.players.get(parsed.playFabId) ?? null;
-          this.players.delete(parsed.playFabId);
+          const existing = this.players.get(normalizedId) ?? null;
+          this.players.delete(normalizedId);
           this.emitSafe('logout', {
             serverId: this.config.id,
             serverName: this.config.name,

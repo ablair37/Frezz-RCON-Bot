@@ -774,6 +774,57 @@ describe('ServerManager', () => {
     await manager.stop();
   });
 
+  it('normalizes mixed-case PlayFab IDs across adminlist, playerlist, login/logout, and lookups', async () => {
+    const clients = new Map<string, FakeRconClient>();
+    const logouts: ServerLogoutEvent[] = [];
+
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1' })],
+      refreshIntervalMs: 0,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'info') return 'Map: Contraband';
+          if (cmd === 'playerlist') return `${PLAYFAB_A.toLowerCase()}, Alice, 30 ms, Team 1`;
+          if (cmd === 'adminlist') return `${PLAYFAB_ADMIN_1.toLowerCase()}, ModOne\n`;
+          return 'OK';
+        });
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+
+    manager.on('logout', (evt) => logouts.push(evt));
+
+    await manager.start();
+    await flushMicrotasks();
+
+    // Admin lookup works regardless of case when adminlist returned lowercase.
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBe(true);
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1.toLowerCase())).toBe(true);
+    expect(manager.getServer('eu_1')!.getAdmins().has(PLAYFAB_ADMIN_1)).toBe(true);
+
+    // Player lookup works regardless of case when playerlist returned lowercase.
+    expect(manager.findOnlinePlayer(PLAYFAB_A)?.player.playFabId).toBe(PLAYFAB_A);
+    expect(manager.findOnlinePlayer(PLAYFAB_A.toLowerCase())?.player.name).toBe('Alice');
+    expect(manager.findOnlinePlayerAll(PLAYFAB_A.toLowerCase())).toHaveLength(1);
+
+    // Login in lowercase + lookup in uppercase + logout in mixed case removes the same player entry.
+    const fake = clients.get('eu_1')!;
+    fake.simulateBroadcast(
+      `Login: 2026.12.14-12.01.00: Bob (${PLAYFAB_B.toLowerCase()}) logged in`,
+    );
+    expect(manager.findOnlinePlayer(PLAYFAB_B)?.player.playFabId).toBe(PLAYFAB_B);
+    expect(manager.getServer('eu_1')!.getOnlinePlayer('aAbBcCdDeEfF0011')?.name).toBe('Bob');
+
+    fake.simulateBroadcast('Login: 2026.12.14-12.02.00: Bob (aAbBcCdDeEfF0011) logged out');
+    expect(logouts).toHaveLength(1);
+    expect(logouts[0]?.player?.playFabId).toBe(PLAYFAB_B);
+    expect(manager.findOnlinePlayer(PLAYFAB_B)).toBeNull();
+
+    await manager.stop();
+  });
+
   it('re-exports Mordhau parser helpers from src/rcon/index.ts', () => {
     expect(typeof parseBroadcast).toBe('function');
     expect(typeof parsePlayerList).toBe('function');
