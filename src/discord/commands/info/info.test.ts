@@ -73,6 +73,8 @@ function makeState(
     rawMatchState: null,
     players: new Map(),
     admins: new Set(),
+    adminsKnown: true,
+    adminsRefreshedAt: new Date('2026-12-14T10:00:00.000Z'),
     lastConnectedAt: new Date('2026-12-14T10:00:00.000Z'),
     lastDisconnectedAt: null,
     downSince: null,
