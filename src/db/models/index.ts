@@ -10,10 +10,16 @@ export { PlayerCacheModel, type PlayerCache } from './player-cache.js';
 export { PunishmentModel, type Punishment } from './punishment.js';
 export {
   ADMIN_SOURCES,
+  DISCORD_ID_ERROR,
+  DISCORD_ID_REGEX,
   PLATFORM_TYPES,
+  PLAYFAB_ID_ERROR,
+  PLAYFAB_ID_REGEX,
   PUNISHMENT_TYPES,
   UTC_DATE_KEY_REGEX,
   adminIdentitySchema,
+  isValidDiscordId,
+  isValidPlayFabId,
   platformIdSchema,
   type AdminIdentity,
   type AdminSource,

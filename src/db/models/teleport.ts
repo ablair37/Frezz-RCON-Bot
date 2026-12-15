@@ -1,4 +1,4 @@
-import mongoose, { Schema, type Model } from 'mongoose';
+import mongoose, { Schema, type Model, type Query } from 'mongoose';
 
 export interface Coordinates {
   x: number;
@@ -55,18 +55,83 @@ const teleportSchema = new Schema<TeleportLocation>(
   },
 );
 
+function normalizeKey(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function normalizeAliases(raw: readonly unknown[]): { aliases: string[]; aliasKeys: string[] } {
+  const aliases = raw
+    .filter((a): a is string => typeof a === 'string')
+    .map((a) => a.trim())
+    .filter((a) => a.length > 0);
+  const aliasKeys = [...new Set(aliases.map((a) => a.toLowerCase()))];
+  return { aliases, aliasKeys };
+}
+
+function normalizeUpdateTarget(target: Record<string, unknown>): void {
+  if (typeof target.map === 'string') {
+    target.mapKey = normalizeKey(target.map);
+  }
+  if (typeof target.name === 'string') {
+    target.nameKey = normalizeKey(target.name);
+  }
+  if (Array.isArray(target.aliases)) {
+    const { aliases, aliasKeys } = normalizeAliases(target.aliases);
+    target.aliases = aliases;
+    target.aliasKeys = aliasKeys;
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 teleportSchema.pre('validate', function normalizeKeys() {
   if (typeof this.map === 'string' && this.map.trim().length > 0) {
-    this.mapKey = this.map.trim().toLowerCase();
+    this.mapKey = normalizeKey(this.map);
   }
   if (typeof this.name === 'string' && this.name.trim().length > 0) {
-    this.nameKey = this.name.trim().toLowerCase();
+    this.nameKey = normalizeKey(this.name);
   }
   if (Array.isArray(this.aliases)) {
-    this.aliases = this.aliases.map((a) => a.trim()).filter((a) => a.length > 0);
-    this.aliasKeys = [...new Set(this.aliases.map((a) => a.toLowerCase()))];
+    const { aliases, aliasKeys } = normalizeAliases(this.aliases);
+    this.aliases = aliases;
+    this.aliasKeys = aliasKeys;
   }
 });
+
+function normalizeQueryUpdate(this: Query<unknown, TeleportLocation>): void {
+  const update = this.getUpdate();
+  if (!isPlainRecord(update)) {
+    return;
+  }
+
+  const setObj = isPlainRecord(update.$set) ? update.$set : undefined;
+
+  // Normalize top-level fields only when not overridden by $set to avoid conflicting paths.
+  if (typeof update.map === 'string' && !(setObj && 'map' in setObj)) {
+    update.mapKey = normalizeKey(update.map);
+  }
+  if (typeof update.name === 'string' && !(setObj && 'name' in setObj)) {
+    update.nameKey = normalizeKey(update.name);
+  }
+  if (Array.isArray(update.aliases) && !(setObj && 'aliases' in setObj)) {
+    const { aliases, aliasKeys } = normalizeAliases(update.aliases);
+    update.aliases = aliases;
+    update.aliasKeys = aliasKeys;
+  }
+
+  if (setObj) {
+    normalizeUpdateTarget(setObj);
+  }
+
+  const setOnInsert = isPlainRecord(update.$setOnInsert) ? update.$setOnInsert : undefined;
+  if (setOnInsert) {
+    normalizeUpdateTarget(setOnInsert);
+  }
+}
+
+teleportSchema.pre(['updateOne', 'findOneAndUpdate', 'updateMany'], normalizeQueryUpdate);
 
 teleportSchema.index({ mapKey: 1, nameKey: 1 }, { unique: true });
 teleportSchema.index({ mapKey: 1, aliasKeys: 1 });

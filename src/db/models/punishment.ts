@@ -1,5 +1,7 @@
 import mongoose, { Schema, type Model } from 'mongoose';
 import {
+  PLAYFAB_ID_ERROR,
+  PLAYFAB_ID_REGEX,
   PUNISHMENT_TYPES,
   adminIdentitySchema,
   platformIdSchema,
@@ -11,7 +13,8 @@ import {
 export interface Punishment {
   /** Target player's PlayFab ID (canonical player key). */
   playFabId: string;
-  playerName: string;
+  /** Optional for legacy M7 imported rows that omitted `player`. */
+  playerName?: string;
   platformIds: PlatformId[];
   /** Stable server id from config, or "GLOBAL" for global punishments. */
   serverId: string;
@@ -28,12 +31,17 @@ export interface Punishment {
 
 const punishmentSchema = new Schema<Punishment>(
   {
-    playFabId: { type: String, required: true, trim: true, minlength: 1 },
-    playerName: { type: String, required: true, trim: true, minlength: 1 },
+    playFabId: {
+      type: String,
+      required: true,
+      trim: true,
+      match: [PLAYFAB_ID_REGEX, PLAYFAB_ID_ERROR],
+    },
+    playerName: { type: String, trim: true },
     platformIds: { type: [platformIdSchema], default: [] },
     serverId: { type: String, required: true, trim: true, minlength: 1 },
     serverName: { type: String, trim: true },
-    type: { type: String, enum: PUNISHMENT_TYPES, required: true },
+    type: { type: String, enum: PUNISHMENT_TYPES, required: true, trim: true, lowercase: true },
     durationMinutes: {
       type: Number,
       min: [0, 'durationMinutes cannot be negative (0 = permanent)'],

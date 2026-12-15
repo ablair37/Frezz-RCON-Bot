@@ -1,9 +1,15 @@
 import mongoose, { Schema, type Model } from 'mongoose';
+import {
+  PLAYFAB_ID_ERROR,
+  PLAYFAB_ID_REGEX,
+  adminIdentitySchema,
+  type AdminIdentity,
+} from './shared.js';
 
 export interface WhitelistEntry {
   playFabId: string;
   addedAt: Date;
-  addedBy?: string;
+  addedBy?: AdminIdentity;
 }
 
 export interface Whitelist {
@@ -16,9 +22,14 @@ export interface Whitelist {
 
 const whitelistEntrySchema = new Schema<WhitelistEntry>(
   {
-    playFabId: { type: String, required: true, trim: true, minlength: 1 },
+    playFabId: {
+      type: String,
+      required: true,
+      trim: true,
+      match: [PLAYFAB_ID_REGEX, PLAYFAB_ID_ERROR],
+    },
     addedAt: { type: Date, required: true, default: () => new Date() },
-    addedBy: { type: String, trim: true },
+    addedBy: { type: adminIdentitySchema },
   },
   { _id: false },
 );

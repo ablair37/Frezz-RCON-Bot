@@ -1,5 +1,5 @@
 import mongoose, { Schema, type Model } from 'mongoose';
-import { platformIdSchema, type PlatformId } from './shared.js';
+import { PLAYFAB_ID_ERROR, PLAYFAB_ID_REGEX, platformIdSchema, type PlatformId } from './shared.js';
 
 export interface PlayerCache {
   /** Canonical PlayFab ID; required non-empty so failed lookups can never poison the cache. */
@@ -17,7 +17,12 @@ export interface PlayerCache {
 
 const playerCacheSchema = new Schema<PlayerCache>(
   {
-    playFabId: { type: String, required: true, trim: true, minlength: 1 },
+    playFabId: {
+      type: String,
+      required: true,
+      trim: true,
+      match: [PLAYFAB_ID_REGEX, PLAYFAB_ID_ERROR],
+    },
     steamId: { type: String, trim: true, minlength: 1 },
     name: { type: String, required: true, trim: true, minlength: 1 },
     avatarUrl: {

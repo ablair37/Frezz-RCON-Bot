@@ -1,5 +1,5 @@
 import mongoose, { Schema, type Model } from 'mongoose';
-import { UTC_DATE_KEY_REGEX } from './shared.js';
+import { PLAYFAB_ID_ERROR, PLAYFAB_ID_REGEX, UTC_DATE_KEY_REGEX } from './shared.js';
 
 export interface AdminActivity {
   playFabId: string;
@@ -14,7 +14,12 @@ export interface AdminActivity {
 
 const adminActivitySchema = new Schema<AdminActivity>(
   {
-    playFabId: { type: String, required: true, trim: true, minlength: 1 },
+    playFabId: {
+      type: String,
+      required: true,
+      trim: true,
+      match: [PLAYFAB_ID_REGEX, PLAYFAB_ID_ERROR],
+    },
     adminName: { type: String, required: true, trim: true, minlength: 1 },
     serverId: { type: String, required: true, trim: true, minlength: 1 },
     date: {
@@ -37,6 +42,8 @@ const adminActivitySchema = new Schema<AdminActivity>(
   },
 );
 
+// Prevents double-counting sessions on write retries or M7 re-imports.
+adminActivitySchema.index({ playFabId: 1, serverId: 1, date: 1, startedAt: 1 }, { unique: true });
 adminActivitySchema.index({ playFabId: 1, serverId: 1, date: -1 });
 adminActivitySchema.index({ serverId: 1, date: -1 });
 adminActivitySchema.index({ date: -1 });
