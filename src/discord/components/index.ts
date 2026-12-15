@@ -1,2 +1,12 @@
-// Placeholder for discord/components; see docs/PLAN.md and the feature issues.
-export {};
+export {
+  choose,
+  confirm,
+  DEFAULT_TIMEOUT_MS,
+  isExpiredPrompt,
+  isPromptComponent,
+  type ChoiceOption,
+  type ChooseResult,
+  type ConfirmOptions,
+  type ConfirmResult,
+  type PromptOwner,
+} from './prompt.js';
