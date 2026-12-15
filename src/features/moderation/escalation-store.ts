@@ -1,0 +1,121 @@
+import mongoose, { Schema } from 'mongoose';
+import { PunishmentModel } from '../../db/models/index.js';
+import type { PersistedPunishment } from './types.js';
+
+export type EscalationStatus =
+  'pending' | 'processing' | 'approved' | 'denied' | 'failed' | 'unknown' | 'expired';
+export interface MessageLocation {
+  channelId: string;
+  messageId: string;
+}
+export interface EscalationRequest {
+  id: string;
+  banId: string;
+  serverId: string;
+  playerId: string;
+  playerName: string;
+  originalMinutes: number;
+  requestedMinutes: number;
+  requesterId: string;
+  requesterName: string;
+  reason: string;
+  date: Date;
+  expiresAt: Date;
+  status: EscalationStatus;
+  active: boolean;
+  source: MessageLocation;
+  notification?: MessageLocation;
+  reviewerId?: string;
+  reviewerName?: string;
+  outcome?: string;
+}
+export interface EscalationStore {
+  get(id: string): Promise<EscalationRequest | null>;
+  create(request: EscalationRequest): Promise<void>;
+  transition(
+    id: string,
+    from: EscalationStatus,
+    patch: Partial<EscalationRequest>,
+  ): Promise<EscalationRequest | null>;
+  expire(banId: string, now: Date): Promise<void>;
+  loadBan(id: string): Promise<PersistedPunishment | null>;
+  latestAction(serverId: string, playerId: string): Promise<string | null>;
+}
+const location = new Schema<MessageLocation>(
+  { channelId: String, messageId: String },
+  { _id: false },
+);
+const schema = new Schema<EscalationRequest>(
+  {
+    id: { type: String, required: true, unique: true },
+    banId: { type: String, required: true },
+    serverId: String,
+    playerId: String,
+    playerName: String,
+    originalMinutes: Number,
+    requestedMinutes: Number,
+    requesterId: String,
+    requesterName: String,
+    reason: String,
+    date: Date,
+    expiresAt: Date,
+    status: {
+      type: String,
+      enum: ['pending', 'processing', 'approved', 'denied', 'failed', 'unknown', 'expired'],
+      required: true,
+    },
+    active: { type: Boolean, required: true },
+    source: location,
+    notification: location,
+    reviewerId: String,
+    reviewerName: String,
+    outcome: String,
+  },
+  { collection: 'ban_escalations', versionKey: false },
+);
+schema.index({ banId: 1 }, { unique: true, partialFilterExpression: { active: true } });
+schema.index({ status: 1, expiresAt: 1 });
+export const EscalationModel =
+  (mongoose.models.BanEscalation as mongoose.Model<EscalationRequest> | undefined) ??
+  mongoose.model<EscalationRequest>('BanEscalation', schema);
+
+export class MongoEscalationStore implements EscalationStore {
+  async get(id: string): Promise<EscalationRequest | null> {
+    return EscalationModel.findOne({ id }).lean();
+  }
+  async create(request: EscalationRequest): Promise<void> {
+    await EscalationModel.create(request);
+  }
+  async transition(
+    id: string,
+    from: EscalationStatus,
+    patch: Partial<EscalationRequest>,
+  ): Promise<EscalationRequest | null> {
+    return EscalationModel.findOneAndUpdate(
+      { id, status: from },
+      { $set: patch },
+      { new: true },
+    ).lean();
+  }
+  async expire(banId: string, now: Date): Promise<void> {
+    await EscalationModel.updateMany(
+      { banId, status: 'pending', expiresAt: { $lte: now } },
+      { $set: { status: 'expired', active: false, outcome: 'Request expired; no action sent.' } },
+    );
+  }
+  async loadBan(id: string): Promise<PersistedPunishment | null> {
+    if (!/^[a-f0-9]{24}$/i.test(id)) return null;
+    const row = await PunishmentModel.findById(id).lean();
+    return row ? { ...row, id: row._id.toString() } : null;
+  }
+  async latestAction(serverId: string, playerId: string): Promise<string | null> {
+    const row = await PunishmentModel.findOne({
+      playFabId: playerId,
+      serverId: { $in: [serverId, 'GLOBAL'] },
+      type: { $in: ['ban', 'unban', 'globalban', 'globalunban'] },
+    })
+      .sort({ date: -1, _id: -1 })
+      .lean();
+    return row?._id.toString() ?? null;
+  }
+}

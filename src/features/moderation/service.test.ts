@@ -199,6 +199,28 @@ function linkedResolver(
   return { resolveAdmin };
 }
 
+describe('PunishmentService bot report delivery', () => {
+  it('uses a bot report sink once without duplicating the normal webhook', async () => {
+    const reportSink = vi
+      .fn<NonNullable<PunishmentServiceOptions['reportSink']>>()
+      .mockResolvedValue(true);
+    const { service, webhookCalls } = createHarness({ reportSink });
+    await service.recordPunishment(baseInput());
+    await service.flush();
+    expect(reportSink).toHaveBeenCalledTimes(1);
+    expect(webhookCalls).toEqual([]);
+  });
+  it('retains webhook fallback when the bot report sink fails', async () => {
+    const reportSink = vi
+      .fn<NonNullable<PunishmentServiceOptions['reportSink']>>()
+      .mockRejectedValue(new Error('Discord down'));
+    const { service, webhookCalls } = createHarness({ reportSink });
+    await service.recordPunishment(baseInput());
+    await service.flush();
+    expect(webhookCalls).toHaveLength(1);
+  });
+});
+
 describe('PunishmentService attribution', () => {
   it('enriches Discord-only admin with linked PlayFab ID and preserves source discord', async () => {
     const resolver = linkedResolver({

@@ -31,6 +31,7 @@ export const MESSAGES = {
 } as const;
 
 export interface RouterDeps {
+  componentHandler?: (interaction: Interaction) => Promise<boolean>;
   registry: CommandRegistry;
   config: AppConfig;
   logger: Logger;
@@ -41,6 +42,12 @@ export function createInteractionHandler(
 ): (interaction: Interaction) => Promise<void> {
   return async (interaction) => {
     try {
+      if (
+        deps.componentHandler &&
+        (interaction.isMessageComponent() || interaction.isModalSubmit()) &&
+        (await deps.componentHandler(interaction))
+      )
+        return;
       if (interaction.isChatInputCommand()) await handleCommand(interaction, deps);
       else if (interaction.isAutocomplete()) await handleAutocomplete(interaction, deps);
       else if (interaction.isMessageComponent()) await handleComponent(interaction);

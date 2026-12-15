@@ -258,6 +258,8 @@ export type HandleBroadcastResult =
   { suppressed: true } | { suppressed: false; record: RecordPunishmentResult };
 
 export interface PunishmentServiceOptions {
+  /** Optional bot-message report transport. True means the normal report was delivered. */
+  reportSink?: (punishment: PersistedPunishment, payload: DiscordReportPayload) => Promise<boolean>;
   store: ModerationStore;
   identityResolver?: AdminIdentityResolver;
   playerLookup?: PlayerLookup;

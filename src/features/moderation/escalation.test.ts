@@ -1,0 +1,436 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { configSchema, type AppConfig } from '../../config/index.js';
+import type { ServerLiveState } from '../../servers/index.js';
+import { EscalationService, type EscalationOptions } from './escalation.js';
+import {
+  MongoEscalationStore,
+  EscalationModel,
+  type EscalationStore,
+  type EscalationRequest,
+  type EscalationStatus,
+} from './escalation-store.js';
+import { createEscalationExecutor } from './escalation-executor.js';
+import { ModerationPolicy } from './policy.js';
+import type { PolicyAuditEvent, ModerationPolicyStore } from './policy-types.js';
+import { PunishmentService } from './service.js';
+import type { ModerationStore, PersistedPunishment } from './types.js';
+
+const BAN = '123456789012345678901234';
+const PLAYER = 'AABBCCDDEEFF0011';
+const MOD = { id: '100000000000000001', name: 'Moderator' };
+const HEAD = { id: '100000000000000002', name: 'Head Admin' };
+const ROLE = '100000000000000003';
+const HEAD_ROLE = '100000000000000004';
+const SOURCE = { channelId: '100000000000000005', messageId: '100000000000000006' };
+const NOTICE = { channelId: '100000000000000007', messageId: '100000000000000008' };
+const NOW = Date.parse('2026-12-15T00:00:00Z');
+function config(): AppConfig {
+  return configSchema.parse({
+    discord: {
+      guildId: '100000000000000009',
+      roles: [
+        { name: 'Mods', ids: [ROLE], commands: ['ban'] },
+        { name: 'Heads', ids: [HEAD_ROLE], commands: ['ban'] },
+      ],
+    },
+    servers: [
+      {
+        id: 'eu',
+        name: 'EU',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        logChannels: { punishments: SOURCE.channelId, escalation: NOTICE.channelId },
+      },
+    ],
+    banLimits: {
+      enabled: true,
+      maxBanDurationMinutes: 60,
+      allowPermanent: false,
+      overrides: [{ role: 'Heads', durationCap: true, permanent: true }],
+    },
+  }) as AppConfig;
+}
+class MemoryStore implements EscalationStore {
+  rows = new Map<string, EscalationRequest>();
+  ban: PersistedPunishment = {
+    id: BAN,
+    playFabId: PLAYER,
+    playerName: 'Player',
+    serverId: 'eu',
+    platformIds: [],
+    type: 'ban',
+    durationMinutes: 60,
+    date: new Date(NOW),
+    admin: { source: 'discord', name: MOD.name, discordId: MOD.id },
+  };
+  latestAction = vi.fn<EscalationStore['latestAction']>().mockResolvedValue(BAN);
+  loadBan(id: string) {
+    return Promise.resolve(id === BAN ? structuredClone(this.ban) : null);
+  }
+  get(id: string) {
+    return Promise.resolve(structuredClone(this.rows.get(id) ?? null));
+  }
+  create(row: EscalationRequest) {
+    if ([...this.rows.values()].some((r) => r.banId === row.banId && r.active))
+      return Promise.reject(new Error('Duplicate'));
+    this.rows.set(row.id, structuredClone(row));
+    return Promise.resolve();
+  }
+  transition(id: string, from: EscalationStatus, patch: Partial<EscalationRequest>) {
+    const row = this.rows.get(id);
+    if (!row || row.status !== from) return Promise.resolve(null);
+    Object.assign(row, structuredClone(patch));
+    return Promise.resolve(structuredClone(row));
+  }
+  expire(banId: string, now: Date) {
+    for (const row of this.rows.values())
+      if (row.banId === banId && row.status === 'pending' && row.expiresAt <= now)
+        Object.assign(row, { status: 'expired', active: false });
+    return Promise.resolve();
+  }
+}
+function harness() {
+  const store = new MemoryStore();
+  let now = NOW;
+  const cfg = config();
+  const apply = vi
+    .fn<EscalationOptions['apply']>()
+    .mockResolvedValue({ status: 'approved', detail: 'Applied and audited.' });
+  const post = vi.fn<EscalationOptions['post']>().mockResolvedValue(NOTICE);
+  const update = vi.fn<EscalationOptions['update']>().mockResolvedValue(undefined);
+  const getRoleIds = vi
+    .fn<EscalationOptions['getRoleIds']>()
+    .mockImplementation((id) => Promise.resolve(id === HEAD.id ? [HEAD_ROLE] : [ROLE]));
+  const identities = {
+    resolveIdentity: vi
+      .fn<EscalationOptions['identities']['resolveIdentity']>()
+      .mockResolvedValue(null),
+  };
+  const service = new EscalationService({
+    config: cfg,
+    store,
+    identities,
+    getRoleIds,
+    apply,
+    post,
+    update,
+    now: () => now,
+  });
+  const submit = (minutes = '120', reason = 'Repeated offense') =>
+    service.submit(BAN, MOD, SOURCE, minutes, reason);
+  return {
+    service,
+    store,
+    cfg,
+    apply,
+    post,
+    update,
+    getRoleIds,
+    identities,
+    submit,
+    advance: (ms: number) => {
+      now += ms;
+    },
+  };
+}
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe('ban escalation decisions', () => {
+  it('persists requests with original attribution and configured Head Admin pings', async () => {
+    const h = harness();
+    const row = await h.submit('0');
+    expect(row).toMatchObject({
+      banId: BAN,
+      requestedMinutes: 0,
+      requesterId: MOD.id,
+      status: 'pending',
+      notification: NOTICE,
+    });
+    expect(h.post.mock.calls[0]?.slice(1)).toEqual([NOTICE.channelId, [HEAD_ROLE]]);
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+  it.each(['-1', '1.5', '60', '5', '2147483648', 'abc'])(
+    'rejects invalid/lower duration %s',
+    async (minutes) => {
+      const h = harness();
+      await expect(h.submit(minutes)).rejects.toThrow('longer whole-minute');
+      expect(h.store.rows.size).toBe(0);
+    },
+  );
+  it('rejects empty reasons, wrong channels and missing scoped permissions', async () => {
+    const h = harness();
+    await expect(h.submit('120', ' ')).rejects.toThrow('reason');
+    await expect(h.service.prepare(BAN, MOD, NOTICE)).rejects.toThrow('channel');
+    h.cfg.discord.roles[0]!.servers = ['na'];
+    await expect(h.submit()).rejects.toThrow('permission');
+  });
+  it('rejects stale, expired, permanent and global report targets', async () => {
+    const h = harness();
+    h.store.latestAction.mockResolvedValueOnce('other');
+    await expect(h.submit()).rejects.toThrow('superseded');
+    h.advance(3600001);
+    await expect(h.submit()).rejects.toThrow('expired');
+    h.store.ban.durationMinutes = 0;
+    await expect(h.submit()).rejects.toThrow('permanent');
+    h.store.ban.type = 'globalban';
+    await expect(h.submit()).rejects.toThrow('unavailable');
+  });
+  it('deduplicates concurrent submissions for one ban', async () => {
+    const h = harness();
+    const results = await Promise.allSettled([h.submit(), h.submit()]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(h.post).toHaveBeenCalledTimes(1);
+  });
+  it('records failed notification without dispatching a punishment', async () => {
+    const h = harness();
+    h.post.mockRejectedValue(new Error('offline'));
+    await expect(h.submit()).rejects.toThrow('publish');
+    expect([...h.store.rows.values()][0]).toMatchObject({ status: 'failed', active: false });
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+  it('checks fresh granular grants and message binding before approving', async () => {
+    const h = harness();
+    const row = await h.submit('0');
+    await expect(h.service.review(row.id, HEAD, SOURCE, true)).rejects.toThrow('message');
+    await expect(h.service.review(row.id, MOD, NOTICE, true)).rejects.toThrow('override');
+    h.cfg.banLimits.overrides[0]!.permanent = false;
+    await expect(h.service.review(row.id, HEAD, NOTICE, true)).rejects.toThrow('override');
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+  it('approves at most once and retains the approving identity', async () => {
+    const h = harness();
+    const row = await h.submit();
+    await Promise.all([
+      h.service.review(row.id, HEAD, NOTICE, true),
+      h.service.review(row.id, HEAD, NOTICE, true),
+    ]);
+    expect(h.apply).toHaveBeenCalledTimes(1);
+    expect(h.apply.mock.calls[0]?.[1]).toEqual(HEAD);
+    expect(await h.store.get(row.id)).toMatchObject({
+      status: 'approved',
+      reviewerId: HEAD.id,
+      active: false,
+    });
+    expect(h.update).toHaveBeenCalledTimes(1);
+  });
+  it('denies without RCON and preserves the decision if Discord editing fails', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.update.mockRejectedValue(new Error('deleted message'));
+    expect(await h.service.review(row.id, HEAD, NOTICE, false)).toContain('saved decision');
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'denied', reviewerId: HEAD.id });
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+  it('allows a duration-only reviewer to deny a permanent request', async () => {
+    const h = harness();
+    const row = await h.submit('0');
+    h.cfg.banLimits.overrides[0]!.permanent = false;
+    await h.service.review(row.id, HEAD, NOTICE, false);
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'denied', active: false });
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+  it('stops approval if the canonical ban changed after submission', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.store.latestAction.mockResolvedValue('newer-unban');
+    await h.service.review(row.id, HEAD, NOTICE, true);
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'failed', active: false });
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+  it('never replays uncertain dispatches, even after expiry', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.apply.mockRejectedValue(new Error('ambiguous timeout'));
+    await h.service.review(row.id, HEAD, NOTICE, true);
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'unknown', active: true });
+    h.advance(86400000);
+    await h.store.expire(BAN, new Date(NOW + 86400000));
+    await h.service.review(row.id, HEAD, NOTICE, true);
+    expect(h.apply).toHaveBeenCalledTimes(1);
+    expect((await h.store.get(row.id))?.active).toBe(true);
+  });
+  it('expires unreviewed requests without applying anything', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.advance(3600001);
+    expect(await h.service.review(row.id, HEAD, NOTICE, true)).toContain('expired');
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+  it('uses conditional Mongo transitions and a unique active-ban index', async () => {
+    const lean = vi.fn().mockResolvedValue(null);
+    const update = vi.spyOn(EscalationModel, 'findOneAndUpdate').mockReturnValue({ lean } as never);
+    await new MongoEscalationStore().transition('request', 'pending', { status: 'processing' });
+    expect(update).toHaveBeenCalledWith(
+      { id: 'request', status: 'pending' },
+      { $set: { status: 'processing' } },
+      { new: true },
+    );
+    expect(EscalationModel.schema.indexes()).toContainEqual([
+      { banId: 1 },
+      { unique: true, partialFilterExpression: { active: true } },
+    ]);
+  });
+});
+
+describe('escalation moderation pipeline', () => {
+  async function executorHarness() {
+    const h = harness();
+    const row = await h.submit();
+    const events: PolicyAuditEvent[] = [];
+    const policyStore: ModerationPolicyStore = {
+      transact: (work) =>
+        work({
+          countPunishments: () => Promise.resolve(0),
+          countAdminActions: () => Promise.resolve(0),
+          append: (event) => {
+            events.push(event);
+            return Promise.resolve();
+          },
+        }),
+      pendingNotifications: () => Promise.resolve([]),
+      recordDelivery: async () => {},
+    };
+    const policy = new ModerationPolicy({
+      limits: h.cfg.banLimits,
+      servers: h.cfg.servers,
+      roles: h.cfg.discord.roles,
+      identities: h.identities,
+      getRoleIds: h.getRoleIds,
+      store: policyStore,
+      postAudit: async () => {},
+      now: () => NOW,
+    });
+    const persisted: PersistedPunishment[] = [];
+    const moderationStore: ModerationStore = {
+      persistPunishment: (record) => {
+        persisted.push(record);
+        return Promise.resolve({ inserted: true, punishment: record });
+      },
+      incrementAdminAction: async () => {},
+      deletePunishment: async () => {},
+      queryPunishments: () => Promise.resolve({ items: [], total: 0 }),
+    };
+    const punishments = new PunishmentService({
+      store: moderationStore,
+      clock: { now: () => NOW },
+    });
+    const send = vi
+      .fn<Parameters<typeof createEscalationExecutor>[0]['manager']['send']>()
+      .mockResolvedValueOnce(`${PLAYER}, 30`)
+      .mockResolvedValueOnce('OK')
+      .mockResolvedValue(`${PLAYER}, 120`);
+    const state = { connected: true, serverName: 'EU' } as ServerLiveState;
+    const apply = createEscalationExecutor({
+      manager: { send, getServerState: () => state },
+      policy,
+      punishments,
+      store: h.store,
+    });
+    return { ...h, row, events, persisted, moderationStore, punishments, send, state, apply };
+  }
+  it('uses real policy overrides and punishment attribution, with no unban command', async () => {
+    const h = await executorHarness();
+    expect((await h.apply(h.row, HEAD)).status).toBe('approved');
+    expect(h.events[0]).toMatchObject({
+      admitted: true,
+      overrideRequested: true,
+      admin: { discordId: HEAD.id },
+    });
+    expect(h.persisted[0]).toMatchObject({
+      type: 'ban',
+      durationMinutes: 120,
+      admin: { discordId: HEAD.id },
+      idempotencyKey: h.row.id,
+    });
+    expect(h.send.mock.calls.map((c) => c[1])).toEqual([
+      'banlist',
+      `ban ${PLAYER} 120 Repeated offense`,
+      'banlist',
+    ]);
+  });
+  it('does not dispatch when the server is offline or the ban ended', async () => {
+    const h = await executorHarness();
+    const offline = createEscalationExecutor({
+      manager: { send: h.send, getServerState: () => undefined },
+      policy: { authorize: vi.fn() },
+      punishments: h.punishments,
+      store: h.store,
+    });
+    expect((await offline(h.row, HEAD)).status).toBe('failed');
+    expect(h.send).not.toHaveBeenCalled();
+    h.send.mockReset().mockResolvedValue('');
+    expect((await h.apply(h.row, HEAD)).status).toBe('failed');
+    expect(h.send).toHaveBeenCalledTimes(1);
+  });
+  it('verifies permanent extensions and records the permanent override', async () => {
+    const h = await executorHarness();
+    h.send
+      .mockReset()
+      .mockResolvedValueOnce(`${PLAYER}, 30`)
+      .mockResolvedValueOnce('OK')
+      .mockResolvedValue(`${PLAYER}, 0`);
+    expect((await h.apply({ ...h.row, requestedMinutes: 0 }, HEAD)).status).toBe('approved');
+    expect(h.persisted[0]).toMatchObject({ durationMinutes: 0, admin: { discordId: HEAD.id } });
+    expect(h.events[0]).toMatchObject({ admitted: true, overrideRequested: true });
+  });
+  it('rechecks revoked policy grants before sending the ban', async () => {
+    const h = await executorHarness();
+    h.getRoleIds.mockResolvedValue([ROLE]);
+    expect((await h.apply(h.row, HEAD)).status).toBe('failed');
+    expect(h.send.mock.calls.map((c) => c[1])).toEqual(['banlist']);
+    expect(h.persisted).toEqual([]);
+  });
+  it('does not treat rejected or unverified updates as successful', async () => {
+    const h = await executorHarness();
+    h.send.mockReset().mockResolvedValueOnce(`${PLAYER}, 30`).mockResolvedValue('Already banned');
+    expect((await h.apply(h.row, HEAD)).status).toBe('failed');
+    expect(h.persisted).toEqual([]);
+    h.send
+      .mockReset()
+      .mockResolvedValueOnce(`${PLAYER}, 30`)
+      .mockResolvedValueOnce('OK')
+      .mockResolvedValue(`${PLAYER}, 30`);
+    expect(
+      (await h.apply({ ...h.row, id: '00000000-0000-4000-8000-000000000001' }, HEAD)).status,
+    ).toBe('unknown');
+    expect(h.persisted).toEqual([]);
+  });
+  it('distinguishes applied-but-unaudited bans from dispatch failure', async () => {
+    const h = await executorHarness();
+    vi.spyOn(h.moderationStore, 'persistPunishment').mockRejectedValue(new Error('DB down'));
+    const result = await h.apply(h.row, HEAD);
+    expect(result.status).toBe('unknown');
+    expect(result.detail).toContain('Ban applied');
+    expect(h.send).toHaveBeenCalledTimes(3);
+  });
+  it('cancels only its own expected echo after a rejected dispatch', async () => {
+    const h = await executorHarness();
+    const input = {
+      serverId: 'eu',
+      type: 'ban' as const,
+      targetId: PLAYER,
+      admin: { source: 'unknown' as const, name: 'RCON' },
+    };
+    const cancel = h.punishments.registerCancellableExpectedEcho(input);
+    h.punishments.registerExpectedEcho(input);
+    cancel();
+    cancel();
+    const event = {
+      type: 'punishment' as const,
+      action: 'ban' as const,
+      adminId: 'RCON',
+      adminName: 'RCON',
+      targetId: PLAYER,
+      targetName: 'Player',
+      durationMinutes: 60,
+      reason: null,
+      raw: 'test',
+    };
+    expect(await h.punishments.handlePunishmentBroadcast('eu', event)).toEqual({
+      suppressed: true,
+    });
+    expect((await h.punishments.handlePunishmentBroadcast('eu', event)).suppressed).toBe(false);
+  });
+});

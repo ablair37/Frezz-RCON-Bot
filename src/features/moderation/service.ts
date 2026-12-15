@@ -147,6 +147,7 @@ function mergePlatformIds(
 }
 
 export class PunishmentService {
+  private readonly reportSink: PunishmentServiceOptions['reportSink'];
   private readonly store: ModerationStore;
   private readonly identityResolver?: AdminIdentityResolver;
   private readonly playerLookup?: PlayerLookup;
@@ -161,6 +162,7 @@ export class PunishmentService {
   private readonly pendingWebhooks = new Set<Promise<void>>();
 
   constructor(options: PunishmentServiceOptions) {
+    this.reportSink = options.reportSink;
     this.store = options.store;
     this.identityResolver = options.identityResolver;
     this.playerLookup = options.playerLookup;
@@ -266,6 +268,11 @@ export class PunishmentService {
    * matching is one-shot so a real independent action by the same admin/target is still logged.
    */
   registerExpectedEcho(input: ExpectedEchoInput): void {
+    this.registerCancellableExpectedEcho(input);
+  }
+
+  /** Cancel only this expectation if its command is rejected before a broadcast arrives. */
+  registerCancellableExpectedEcho(input: ExpectedEchoInput): () => void {
     const serverId = normalizeRequiredText(input.serverId, 'serverId');
     const type = normalizePunishmentType(input.type);
     const action = toBroadcastAction(type);
@@ -281,14 +288,19 @@ export class PunishmentService {
     }
     const now = this.clock.now();
     this.pruneExpiredEchoes(now);
-    this.expectedEchoes.push({
+    const entry: ExpectedEcho = {
       serverId,
       action,
       targetId,
       ...correlation,
       adminQuery: adminQueryFromParsed(parsed),
       expiresAt: now + ttlMs,
-    });
+    };
+    this.expectedEchoes.push(entry);
+    return () => {
+      const index = this.expectedEchoes.indexOf(entry);
+      if (index !== -1) this.expectedEchoes.splice(index, 1);
+    };
   }
 
   /**
@@ -576,7 +588,7 @@ export class PunishmentService {
   }
 
   private scheduleReport(punishment: PersistedPunishment): void {
-    if (this.webhookTargetsFor(punishment).length === 0) return;
+    if (this.webhookTargetsFor(punishment).length === 0 && !this.reportSink) return;
     const task = (async () => {
       let history: PersistedPunishment[] = [];
       let historyTotal = 0;
@@ -591,10 +603,21 @@ export class PunishmentService {
         );
       }
       const payload = buildPunishmentReport({ punishment, history, historyTotal });
+      let delivered = false;
+      if (this.reportSink) {
+        try {
+          delivered = await this.reportSink(punishment, payload);
+        } catch (error) {
+          this.logger.warn(
+            { errorName: errorName(error) },
+            'Bot report transport failed; trying webhook',
+          );
+        }
+      }
       await Promise.all(
-        this.webhookTargetsFor(punishment).map((target) =>
-          this.sendWebhook(target.kind, target.url, payload),
-        ),
+        this.webhookTargetsFor(punishment)
+          .filter((target) => !delivered || target.kind !== 'report')
+          .map((target) => this.sendWebhook(target.kind, target.url, payload)),
       );
     })().catch((error: unknown) => {
       this.logger.error(
