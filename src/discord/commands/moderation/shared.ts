@@ -1,0 +1,402 @@
+import { escapeMarkdown, SlashCommandBuilder } from 'discord.js';
+import type { ServerConfig } from '../../../config/index.js';
+import type { PunishmentType } from '../../../db/models/index.js';
+import type {
+  ExpectedEchoInput,
+  RecordPunishmentInput,
+  RecordPunishmentResult,
+} from '../../../features/moderation/index.js';
+import type { SendOptions } from '../../../rcon/index.js';
+import type { OnlinePlayer } from '../../../servers/index.js';
+import { playerChoices, pickPlayer, type PlayerRef } from '../../players.js';
+import { addServerOption } from '../registry.js';
+import type { AutocompleteContext, CommandContext } from '../types.js';
+
+/** The `ServerManager` surface these commands use; `ServerManager` satisfies it. */
+export interface ModerationManagerLike {
+  getOnlinePlayers(serverId: string): OnlinePlayer[];
+  send(serverId: string, command: string, options?: SendOptions): Promise<string>;
+}
+
+/** The `PunishmentService` surface these commands use; `PunishmentService` satisfies it. */
+export interface PunishmentRecorderLike {
+  recordPunishment(input: RecordPunishmentInput): Promise<RecordPunishmentResult>;
+  registerExpectedEcho(input: ExpectedEchoInput): void;
+}
+
+/** Audit record for actions with no target player (`/say`). */
+export interface ModerationAuditEntry {
+  action: 'say';
+  serverId: string;
+  serverName: string;
+  /** `logChannels.audit` of the server, when set. */
+  channelId: string | null;
+  adminDiscordId: string;
+  adminName: string;
+  text: string;
+  date: Date;
+}
+
+export type ModerationAuditSink = (entry: ModerationAuditEntry) => void | Promise<void>;
+
+export interface ModerationDeps {
+  manager?: ModerationManagerLike;
+  punishments?: PunishmentRecorderLike;
+  auditSink?: ModerationAuditSink;
+  /** RCON timeout in ms; defaults to the server's `rcon.commandTimeoutMs`. */
+  timeoutMs?: number;
+  now?: () => Date;
+}
+
+let defaults: ModerationDeps = {};
+
+/** Composition-root hook: the live manager, punishment service and audit sink. */
+export function setDefaultModerationDeps(deps: ModerationDeps): void {
+  defaults = { ...deps };
+}
+
+export function resolveDeps(options: ModerationDeps): ModerationDeps {
+  return { ...defaults, ...options };
+}
+
+export const PLAYER_OPTION = 'player';
+export const REASON_OPTION = 'reason';
+export const DURATION_OPTION = 'duration';
+export const MAX_REASON_LENGTH = 200;
+export const MAX_NAME_LENGTH = 32;
+export const MAX_SAY_LENGTH = 200;
+/** Longest timed punishment accepted: one year, in minutes. 0 means permanent. */
+export const MAX_DURATION_MINUTES = 525_600;
+
+export const MESSAGES = {
+  notConfigured: 'Moderation is not set up on this bot yet (no server manager or punishment log).',
+  noServer: 'Pick a server.',
+  noPlayer: 'No player matches that. Pick one from the list, or paste a PlayFab id.',
+  notOnline: 'That player is not online on this server.',
+  cancelled: 'Cancelled: nothing was done.',
+  timeout: 'Timed out: nothing was done.',
+} as const;
+
+const FAILURE_RE =
+  /\b(unknown\s+command|invalid|failed|failure|error|not\s+connected|not\s+authenticated|permission\s+denied|access\s+denied|not\s+found|no\s+such|no\s+player|not\s+banned|not\s+muted|unauthorized)\b/i;
+
+/** True when a Mordhau RCON reply says the command did not happen. An empty reply is success. */
+export function isModerationFailureResponse(response: string): boolean {
+  const trimmed = response.replace(/\0+$/g, '').trim();
+  return trimmed.length > 0 && FAILURE_RE.test(trimmed);
+}
+
+/** One-line RCON-safe text: control characters and NULs become spaces, whitespace collapsed. */
+export function sanitizeRconText(value: string | null | undefined, maxLength: number): string {
+  let cleaned = '';
+  for (const char of value ?? '') {
+    const code = char.codePointAt(0) ?? 0;
+    cleaned += code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f) ? ' ' : char;
+  }
+  return cleaned.replace(/\s+/g, ' ').trim().slice(0, maxLength).trim();
+}
+
+/** Discord-safe one-line text. */
+export function safeText(value: string): string {
+  return escapeMarkdown(value.replace(/\s+/g, ' ').trim())
+    .replace(/@(everyone|here)\b/gi, '@​$1')
+    .replace(/<(@[!&]?\d+)>/g, '<​$1>');
+}
+
+export function formatMinutes(minutes: number): string {
+  if (minutes === 0) return 'permanently';
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const mins = minutes % 60;
+  const parts: string[] = [];
+  if (days) parts.push(`${days}d`);
+  if (hours) parts.push(`${hours}h`);
+  if (mins) parts.push(`${mins}m`);
+  return `for ${parts.join(' ')}`;
+}
+
+export function playerDisplay(player: PlayerRef): string {
+  return `${safeText(player.name || '(unknown name)')} (\`${player.id}\`)`;
+}
+
+function readString(ctx: CommandContext, name: string): string | null {
+  const value = ctx.interaction.options.getString(name);
+  return typeof value === 'string' ? value : null;
+}
+
+export function readReason(ctx: CommandContext): string {
+  return sanitizeRconText(readString(ctx, REASON_OPTION), MAX_REASON_LENGTH);
+}
+
+export function readRequiredText(ctx: CommandContext, name: string, max: number): string {
+  return sanitizeRconText(readString(ctx, name), max);
+}
+
+export function readDuration(ctx: CommandContext): number | null {
+  const value = ctx.interaction.options.getInteger(DURATION_OPTION);
+  if (typeof value !== 'number' || !Number.isInteger(value)) return null;
+  if (value < 0 || value > MAX_DURATION_MINUTES) return null;
+  return value;
+}
+
+export function addPlayerOption(builder: Pick<SlashCommandBuilder, 'addStringOption'>): void {
+  builder.addStringOption((option) =>
+    option
+      .setName(PLAYER_OPTION)
+      .setDescription('Player name or PlayFab id')
+      .setRequired(true)
+      .setAutocomplete(true)
+      .setMaxLength(100),
+  );
+}
+
+export function addReasonOption(builder: Pick<SlashCommandBuilder, 'addStringOption'>): void {
+  builder.addStringOption((option) =>
+    option
+      .setName(REASON_OPTION)
+      .setDescription('Reason (optional)')
+      .setRequired(false)
+      .setMaxLength(MAX_REASON_LENGTH),
+  );
+}
+
+export function addDurationOption(
+  builder: Pick<SlashCommandBuilder, 'addIntegerOption'>,
+  description: string,
+): void {
+  builder.addIntegerOption((option) =>
+    option
+      .setName(DURATION_OPTION)
+      .setDescription(description)
+      .setRequired(true)
+      .setMinValue(0)
+      .setMaxValue(MAX_DURATION_MINUTES),
+  );
+}
+
+export const DURATION_ERROR =
+  'Duration must be a whole number of minutes from 0 (permanent) to 525600.';
+
+/** A command builder with the required `server` and `player` options. */
+export function targetedBuilder(name: string, description: string): SlashCommandBuilder {
+  const builder = new SlashCommandBuilder().setName(name).setDescription(description);
+  addServerOption(builder);
+  addPlayerOption(builder);
+  return builder;
+}
+
+function toRefs(players: readonly OnlinePlayer[]): PlayerRef[] {
+  return players.map((p) => ({ id: p.playFabId.toUpperCase(), name: p.name }));
+}
+
+function onlinePlayers(manager: ModerationManagerLike, serverId: string): PlayerRef[] {
+  try {
+    return toRefs(manager.getOnlinePlayers(serverId));
+  } catch {
+    return [];
+  }
+}
+
+/** Online-player autocomplete across the servers the member may use (or the chosen one). */
+export function playerAutocomplete(deps: ModerationDeps) {
+  return (ctx: AutocompleteContext): { name: string; value: string }[] => {
+    const manager = resolveDeps(deps).manager;
+    if (!manager) return [];
+    const focused = ctx.interaction.options.getFocused(true);
+    if (focused.name !== PLAYER_OPTION) return [];
+    const seen = new Set<string>();
+    const players: PlayerRef[] = [];
+    for (const server of ctx.servers) {
+      for (const player of onlinePlayers(manager, server.id)) {
+        if (seen.has(player.id)) continue;
+        seen.add(player.id);
+        players.push(player);
+      }
+    }
+    return playerChoices(String(focused.value), players);
+  };
+}
+
+export type TargetResult =
+  { ok: true; player: PlayerRef; online: boolean } | { ok: false; message: string };
+
+/**
+ * Resolves the `player` option to one player on `server`, asking the user to confirm a fuzzy
+ * match or pick from several. A full PlayFab id of an offline player is allowed only when
+ * `allowOffline` (bans, unbans, mutes).
+ */
+export async function resolveTarget(
+  ctx: CommandContext,
+  manager: ModerationManagerLike,
+  server: ServerConfig,
+  allowOffline: boolean,
+): Promise<TargetResult> {
+  const input = readString(ctx, PLAYER_OPTION) ?? '';
+  const players = onlinePlayers(manager, server.id);
+  const picked = await pickPlayer(ctx.interaction, input, players);
+  switch (picked.kind) {
+    case 'player':
+      return { ok: true, player: picked.player, online: true };
+    case 'id':
+      if (!allowOffline) return { ok: false, message: MESSAGES.notOnline };
+      return { ok: true, player: { id: picked.id, name: '' }, online: false };
+    case 'notFound':
+      return { ok: false, message: MESSAGES.noPlayer };
+    case 'cancelled':
+      return { ok: false, message: MESSAGES.cancelled };
+    case 'timeout':
+      return { ok: false, message: MESSAGES.timeout };
+  }
+}
+
+export interface DiscordAdmin {
+  discordId: string;
+  name: string;
+}
+
+export function readAdmin(ctx: CommandContext): DiscordAdmin {
+  const user = ctx.interaction.user;
+  const name = user.globalName?.trim() || user.username.trim() || user.id;
+  return { discordId: user.id, name };
+}
+
+function timeoutFor(deps: ModerationDeps, server: ServerConfig): number {
+  const value = deps.timeoutMs ?? server.rcon.commandTimeoutMs;
+  return Number.isFinite(value) && value > 0 ? value : 5000;
+}
+
+export type SendResult = { ok: true; response: string } | { ok: false; message: string };
+
+/** Sends one RCON command and checks the reply. Never throws. */
+export async function sendChecked(
+  deps: ModerationDeps,
+  manager: ModerationManagerLike,
+  server: ServerConfig,
+  command: string,
+): Promise<SendResult> {
+  let response: string;
+  try {
+    response = await manager.send(server.id, command, { timeoutMs: timeoutFor(deps, server) });
+  } catch (error) {
+    const name = error instanceof Error ? error.name : '';
+    const text = error instanceof Error ? error.message : String(error);
+    if (name === 'RconTimeoutError' || /timed? ?out/i.test(text)) {
+      return {
+        ok: false,
+        message: `${safeText(server.name)} did not answer in time. Nothing was recorded; check before retrying.`,
+      };
+    }
+    return {
+      ok: false,
+      message: `${safeText(server.name)} is not connected, so nothing was done.`,
+    };
+  }
+  const body = typeof response === 'string' ? response.replace(/\0+$/g, '').trim() : '';
+  if (isModerationFailureResponse(body)) {
+    return {
+      ok: false,
+      message: `${safeText(server.name)} refused it: ${safeText(body.slice(0, 300))}`,
+    };
+  }
+  return { ok: true, response: body };
+}
+
+export interface TargetedActionSpec {
+  type: PunishmentType;
+  /** Whether a full PlayFab id of a player who is not online is accepted. */
+  allowOffline: boolean;
+  /** Whether Mordhau broadcasts a `Punishment:` line for it (register an echo first). */
+  echoes: boolean;
+  buildCommand: (player: PlayerRef, ctx: CommandContext) => string;
+  /** Text after "Done:", e.g. `Banned X on EU 1 permanently`. */
+  describe: (player: PlayerRef, server: ServerConfig, ctx: CommandContext) => string;
+  durationMinutes?: (ctx: CommandContext) => number | undefined;
+  reason?: (ctx: CommandContext) => string;
+  /** Validates options before any prompt; returns an error message or null. */
+  validate?: (ctx: CommandContext) => string | null;
+}
+
+/**
+ * Runs a targeted moderation action: resolve the player (with confirmation), send the RCON
+ * command, check the reply, then record it through the punishment service (DB, admin stats and
+ * report webhook). Every path replies.
+ */
+export async function runTargetedAction(
+  ctx: CommandContext,
+  options: ModerationDeps,
+  spec: TargetedActionSpec,
+): Promise<void> {
+  const deps = resolveDeps(options);
+  const { manager, punishments } = deps;
+  if (!manager || !punishments) {
+    await ctx.reply(MESSAGES.notConfigured);
+    return;
+  }
+  const server = ctx.server;
+  if (!server) {
+    await ctx.reply(MESSAGES.noServer);
+    return;
+  }
+  const invalid = spec.validate?.(ctx) ?? null;
+  if (invalid) {
+    await ctx.reply(invalid);
+    return;
+  }
+
+  const target = await resolveTarget(ctx, manager, server, spec.allowOffline);
+  if (!target.ok) {
+    await ctx.reply({ content: target.message, components: [] });
+    return;
+  }
+  const player = target.player;
+  const admin = readAdmin(ctx);
+
+  if (spec.echoes) {
+    try {
+      punishments.registerExpectedEcho({
+        serverId: server.id,
+        type: spec.type,
+        targetId: player.id,
+        admin: { source: 'discord', discordId: admin.discordId, name: admin.name },
+      });
+    } catch (error) {
+      ctx.logger.warn({ err: error, serverId: server.id }, 'Could not register punishment echo');
+    }
+  }
+
+  const sent = await sendChecked(deps, manager, server, spec.buildCommand(player, ctx));
+  if (!sent.ok) {
+    await ctx.reply({ content: sent.message, components: [] });
+    return;
+  }
+
+  const reason = spec.reason?.(ctx) ?? '';
+  const durationMinutes = spec.durationMinutes?.(ctx);
+  let recorded = true;
+  try {
+    await punishments.recordPunishment({
+      playerId: player.id,
+      playerName: player.name || null,
+      serverId: server.id,
+      serverName: server.name,
+      type: spec.type,
+      ...(durationMinutes !== undefined ? { durationMinutes } : {}),
+      ...(reason ? { reason } : {}),
+      admin: { source: 'discord', discordId: admin.discordId, name: admin.name },
+      ...(deps.now ? { date: deps.now() } : {}),
+    });
+  } catch (error) {
+    recorded = false;
+    ctx.logger.error(
+      { err: error, serverId: server.id, type: spec.type },
+      'Moderation action succeeded but could not be recorded',
+    );
+  }
+
+  const done = `Done: ${spec.describe(player, server, ctx)}.`;
+  const reasonLine = reason ? `\nReason: ${safeText(reason)}` : '';
+  const warning = recorded
+    ? ''
+    : '\nWarning: it worked on the server but could not be saved to the punishment log.';
+  await ctx.reply({ content: `${done}${reasonLine}${warning}`, components: [] });
+}
