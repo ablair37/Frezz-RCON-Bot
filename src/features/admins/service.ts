@@ -1,0 +1,408 @@
+import type { Logger } from 'pino';
+import { AdminActivityTracker, type RecoveryResult, type StopResult } from './activity.js';
+import type { PlaytimeReport, PlaytimeReportOptions } from './report.js';
+import { AdminPlaytimeReporter } from './reporter.js';
+import { createMongoAdminActivityStore, createMongoAdminRosterStore } from './stores.js';
+import type {
+  AdminActivityStore,
+  AdminManagerPort,
+  AdminMutationAction,
+  AdminMutationInput,
+  AdminRosterStore,
+  AdminServerConnectionLike,
+  GlobalAdminInput,
+  GlobalAdminResult,
+  ServerAdminResult,
+} from './types.js';
+import {
+  AdminFeatureError,
+  optionalDiscordId,
+  optionalTrimmed,
+  requirePlayFabId,
+  requireServerId,
+} from './validation.js';
+
+/** RCON responses that explicitly report failure/rejection. */
+const ADMIN_FAILURE_RE =
+  /\b(unknown\s+command|invalid|failed|failure|error|denied|not\s+permitted|permission|cannot|can't|could\s+not|not\s+found|no\s+such|not\s+an?\s+admin|unable|refused|rejected)\b/i;
+
+const ADD_SUCCESS_RE = /\b(add(?:ed)?|grant(?:ed)?|success(?:fully)?|ok|done)\b/i;
+const REMOVE_SUCCESS_RE =
+  /\b(remov(?:e|ed)|revok(?:e|ed)|delet(?:e|ed)|success(?:fully)?|ok|done)\b/i;
+
+/**
+ * Verifies an `addadmin`/`removeadmin` RCON response. Empty responses, explicit failures, and
+ * error words are rejected; success words or an echoed admin ID count as confirmation.
+ */
+export function isAdminCommandSuccessResponse(
+  action: AdminMutationAction,
+  response: string,
+  playFabId?: string,
+): boolean {
+  const trimmed = response.replace(/\0+$/g, '').trim();
+  if (!trimmed) return false;
+  if (ADMIN_FAILURE_RE.test(trimmed)) return false;
+  const successRe = action === 'add' ? ADD_SUCCESS_RE : REMOVE_SUCCESS_RE;
+  if (successRe.test(trimmed)) return true;
+  if (playFabId !== undefined && trimmed.toUpperCase().includes(playFabId.toUpperCase())) {
+    return true;
+  }
+  return false;
+}
+
+export interface AdminServiceOptions {
+  manager: AdminManagerPort;
+  rosterStore?: AdminRosterStore;
+  activityStore?: AdminActivityStore;
+  tracker?: AdminActivityTracker;
+  now?: () => Date;
+  logger?: Logger;
+  /** Concurrency for global admin fan-out. Default: 5. */
+  concurrency?: number;
+}
+
+interface NormalizedMutation {
+  playFabId: string;
+  adminName?: string;
+  discordId?: string;
+  discordUsername?: string;
+  actor?: AdminMutationInput['actor'];
+  now: Date;
+}
+
+function normalizeMutationInput(input: AdminMutationInput, defaultNow: Date): NormalizedMutation {
+  return {
+    playFabId: requirePlayFabId(input.playFabId),
+    adminName: optionalTrimmed(input.adminName),
+    discordId: optionalDiscordId(input.discordId),
+    discordUsername: optionalTrimmed(input.discordUsername),
+    actor: input.actor,
+    now: input.now ? new Date(input.now.getTime()) : defaultNow,
+  };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index] as T, index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+/**
+ * Admin management and playtime service.
+ *
+ * - Adds/removes admins per server or globally through ServerManager RCON.
+ * - Updates the live admin cache only after RCON success; a failed server never touches the
+ *   cache or affects another server's result.
+ * - Persists the durable roster only when RCON succeeded (attempting an inverse RCON command
+ *   if the roster write fails), and keeps Discord/PlayFab identity fields separate.
+ */
+export class AdminService {
+  readonly manager: AdminManagerPort;
+  readonly roster: AdminRosterStore;
+  readonly activity: AdminActivityTracker;
+  readonly reporter: AdminPlaytimeReporter;
+  private readonly nowFn: () => Date;
+  private readonly logger: Logger | undefined;
+  private readonly concurrency: number;
+
+  constructor(options: AdminServiceOptions) {
+    this.manager = options.manager;
+    this.roster = options.rosterStore ?? createMongoAdminRosterStore();
+    this.nowFn = options.now ?? (() => new Date());
+    this.logger = options.logger;
+    this.concurrency = options.concurrency ?? 5;
+    if (!Number.isInteger(this.concurrency) || this.concurrency < 1) {
+      throw new RangeError('AdminService concurrency must be a positive integer');
+    }
+    this.activity =
+      options.tracker ??
+      new AdminActivityTracker({
+        store: options.activityStore ?? createMongoAdminActivityStore(),
+        now: this.nowFn,
+        logger: options.logger,
+      });
+    this.reporter = new AdminPlaytimeReporter({
+      tracker: this.activity,
+      rosterStore: this.roster,
+      now: this.nowFn,
+      logger: options.logger,
+    });
+  }
+
+  async addAdmin(serverIdInput: string, input: AdminMutationInput): Promise<ServerAdminResult> {
+    const serverId = requireServerId(serverIdInput);
+    const normalized = normalizeMutationInput(input, this.nowFn());
+    return await this.mutateServer('add', serverId, normalized);
+  }
+
+  async removeAdmin(serverIdInput: string, input: AdminMutationInput): Promise<ServerAdminResult> {
+    const serverId = requireServerId(serverIdInput);
+    const normalized = normalizeMutationInput(input, this.nowFn());
+    return await this.mutateServer('remove', serverId, normalized);
+  }
+
+  async addGlobalAdmin(input: GlobalAdminInput): Promise<GlobalAdminResult> {
+    return await this.mutateGlobal('add', input);
+  }
+
+  async removeGlobalAdmin(input: GlobalAdminInput): Promise<GlobalAdminResult> {
+    return await this.mutateGlobal('remove', input);
+  }
+
+  /** Startup recovery for persisted open activity rows (continues live admins, closes stale). */
+  async recoverOpenSessions(nowInput?: Date): Promise<RecoveryResult> {
+    const now = nowInput ? new Date(nowInput.getTime()) : this.nowFn();
+    return await this.activity.recoverOpenSessions({
+      now,
+      isAdminOnline: (serverId, playFabId) => this.manager.isLiveAdmin(serverId, playFabId),
+    });
+  }
+
+  /** Graceful shutdown: closes active admin activity sessions. */
+  async stop(endedAt?: Date): Promise<StopResult> {
+    return await this.activity.stop(endedAt);
+  }
+
+  /** Aggregates persisted playtime for an inclusive UTC date range, after rolling over live sessions. */
+  async getPlaytimeReport(options: PlaytimeReportOptions): Promise<PlaytimeReport> {
+    return await this.reporter.getPlaytimeReport(options);
+  }
+
+  private async mutateGlobal(
+    action: AdminMutationAction,
+    input: GlobalAdminInput,
+  ): Promise<GlobalAdminResult> {
+    const normalized = normalizeMutationInput(input, this.nowFn());
+    let serverIds: string[];
+    if (input.serverIds !== undefined) {
+      const seen = new Set<string>();
+      serverIds = [];
+      for (const serverId of input.serverIds) {
+        const trimmed = serverId.trim();
+        if (trimmed.length === 0 || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        serverIds.push(trimmed);
+      }
+    } else {
+      serverIds = this.manager.getAllServers().map((server) => server.id);
+    }
+
+    const results = await mapWithConcurrency(
+      serverIds,
+      this.concurrency,
+      async (serverId): Promise<ServerAdminResult> => {
+        try {
+          return await this.mutateServer(action, serverId, normalized);
+        } catch (error) {
+          return this.failureResult(
+            action,
+            normalized.playFabId,
+            serverId,
+            this.manager.getServer(serverId)?.name ?? '',
+            errorMessage(error),
+          );
+        }
+      },
+    );
+    const succeeded = results.filter((result) => result.ok);
+    const failed = results.filter((result) => !result.ok);
+    return {
+      action,
+      playFabId: normalized.playFabId,
+      ok: failed.length === 0,
+      results,
+      succeeded,
+      failed,
+    };
+  }
+
+  private async mutateServer(
+    action: AdminMutationAction,
+    serverId: string,
+    normalized: NormalizedMutation,
+  ): Promise<ServerAdminResult> {
+    const server = this.manager.getServer(serverId);
+    if (!server) {
+      return this.failureResult(
+        action,
+        normalized.playFabId,
+        serverId,
+        '',
+        `Unknown server "${serverId}"`,
+      );
+    }
+    if (!server.isConnected) {
+      return this.failureResult(
+        action,
+        normalized.playFabId,
+        serverId,
+        server.name,
+        `Server "${serverId}" is disconnected`,
+      );
+    }
+
+    const command = `${action === 'add' ? 'addadmin' : 'removeadmin'} ${normalized.playFabId}`;
+    const inverseAction: AdminMutationAction = action === 'add' ? 'remove' : 'add';
+    const inverseCommand = `${inverseAction === 'add' ? 'addadmin' : 'removeadmin'} ${normalized.playFabId}`;
+
+    let response: string;
+    try {
+      response = await this.manager.send(serverId, command);
+    } catch (error) {
+      return this.failureResult(
+        action,
+        normalized.playFabId,
+        serverId,
+        server.name,
+        errorMessage(error),
+      );
+    }
+
+    if (!isAdminCommandSuccessResponse(action, response, normalized.playFabId)) {
+      const trimmed = response.trim();
+      return this.failureResult(
+        action,
+        normalized.playFabId,
+        serverId,
+        server.name,
+        `RCON rejected "${command}"${trimmed ? `: ${trimmed}` : ': empty response'}`,
+        trimmed,
+      );
+    }
+
+    try {
+      await this.persistRoster(action, serverId, server, normalized);
+    } catch (error) {
+      let rolledBack = false;
+      try {
+        const inverseResponse = await this.manager.send(serverId, inverseCommand);
+        rolledBack = isAdminCommandSuccessResponse(
+          inverseAction,
+          inverseResponse,
+          normalized.playFabId,
+        );
+      } catch {
+        // Inverse command failed; rolledBack stays false.
+      }
+      return {
+        ...this.failureResult(
+          action,
+          normalized.playFabId,
+          serverId,
+          server.name,
+          `Admin roster persistence failed after RCON success: ${errorMessage(error)}`,
+          response.trim(),
+        ),
+        rolledBack,
+      };
+    }
+
+    this.manager.setLiveAdmin(serverId, normalized.playFabId, action === 'add');
+    await this.updateActivitySession(action, serverId, server, normalized);
+
+    return {
+      serverId,
+      serverName: server.name,
+      action,
+      playFabId: normalized.playFabId,
+      ok: true,
+      response: response.trim(),
+    };
+  }
+
+  private async persistRoster(
+    action: AdminMutationAction,
+    serverId: string,
+    server: AdminServerConnectionLike,
+    normalized: NormalizedMutation,
+  ): Promise<void> {
+    if (action === 'remove') {
+      await this.roster.remove(serverId, normalized.playFabId);
+      return;
+    }
+    const onlineName = server.getOnlinePlayer?.(normalized.playFabId)?.name;
+    const adminName = normalized.adminName ?? optionalTrimmed(onlineName);
+    await this.roster.upsert({
+      playFabId: normalized.playFabId,
+      serverId,
+      ...(adminName !== undefined ? { adminName } : {}),
+      ...(normalized.discordId !== undefined ? { discordId: normalized.discordId } : {}),
+      ...(normalized.discordUsername !== undefined
+        ? { discordUsername: normalized.discordUsername }
+        : {}),
+      ...(normalized.actor !== undefined ? { addedBy: normalized.actor } : {}),
+      addedAt: normalized.now,
+      updatedAt: normalized.now,
+    });
+  }
+
+  private async updateActivitySession(
+    action: AdminMutationAction,
+    serverId: string,
+    server: AdminServerConnectionLike,
+    normalized: NormalizedMutation,
+  ): Promise<void> {
+    try {
+      if (action === 'remove') {
+        await this.activity.endSession({
+          serverId,
+          playFabId: normalized.playFabId,
+          endedAt: normalized.now,
+        });
+        return;
+      }
+      if (server.config.saveAdminActivity === false) return;
+      const online = server.getOnlinePlayer?.(normalized.playFabId);
+      if (!online) return;
+      await this.activity.startSession({
+        serverId,
+        playFabId: normalized.playFabId,
+        adminName: normalized.adminName ?? optionalTrimmed(online.name),
+        startedAt: normalized.now,
+      });
+    } catch (error) {
+      this.logger?.error(
+        { err: error, serverId, playFabId: normalized.playFabId },
+        'Failed to update admin activity session after admin mutation',
+      );
+    }
+  }
+
+  private failureResult(
+    action: AdminMutationAction,
+    playFabId: string,
+    serverId: string,
+    serverName: string,
+    error: string,
+    response?: string,
+  ): ServerAdminResult {
+    return {
+      serverId,
+      serverName,
+      action,
+      playFabId,
+      ok: false,
+      error,
+      ...(response !== undefined ? { response } : {}),
+    };
+  }
+}
+
+export { AdminFeatureError };

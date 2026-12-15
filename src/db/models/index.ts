@@ -1,4 +1,5 @@
 export { AdminActionModel, type AdminAction } from './admin-action.js';
+export { AdminRosterModel, type AdminRosterEntry } from './admin-roster.js';
 export { AdminActivityModel, type AdminActivity } from './admin-activity.js';
 export {
   INFRACTION_SOURCES,
