@@ -22,8 +22,9 @@ This startup does not provide a private RCON transport. Authorized admin-managed
 remains available; self-service linking needs a verified private-delivery integration before
 in-game code issuance can be enabled.
 
-The shared moderation policy checks durations and admin limits before dispatch. Successful
-admin roster changes update only their approved delta in AdminGuard's trusted baseline.
+The shared moderation policy checks durations and admin limits before dispatch. Admin roster
+changes are authorized with AdminGuard before dispatch; rejected or failed sends cancel that
+reservation. Successful changes update only their approved delta in the trusted baseline.
 
 ## Connections and shutdown
 
@@ -32,8 +33,14 @@ counting store. Discord needs access to configured channels and webhook-manageme
 for chat and admin-call webhook channels. The RCON endpoints and credentials come from the
 validated configuration.
 
+Startup initializes the policy store before Discord login and waits for each connected server's
+initial state refresh before recovering persisted admin activity. After Discord login, policy
+audit notifications receive a bounded startup sweep and another sweep five seconds after each
+completion, so queued deliveries retry even without new moderation activity.
+
 SIGINT/SIGTERM stop status updates and RCON, detach listeners, stop feature services, drain
-pending punishment reports, clear shared command hooks, close Discord, and finally disconnect
+pending punishment reports, stop policy audit retries and drain a final bounded batch, clear
+shared command hooks, close Discord, and finally disconnect
 MongoDB. Partial startup follows the same cleanup path. A failed cleanup is logged and does
 not prevent later services from closing; the process handler still enforces its overall timeout.
 

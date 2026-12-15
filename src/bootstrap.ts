@@ -12,7 +12,8 @@ import {
   setDefaultKillstreaksSource,
 } from './discord/commands/index.js';
 import { AdminGuard, formatAdminGuardAlert } from './features/adminguard/index.js';
-import { AdminService } from './features/admins/index.js';
+import { AdminService, isAdminCommandSuccessResponse } from './features/admins/index.js';
+import { createPolicyNotifications } from './policy-notifications.js';
 import { ChatRelay } from './features/chatlog/index.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
 import { KillstreakTracker } from './features/killstreaks/index.js';
@@ -73,6 +74,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     playerLookup: playfab,
     identityResolver: {
       async resolveAdmin(input) {
+        if (!input.playFabId && !input.discordId) return null;
         const identity = await defaultAdminIdentityService.resolveIdentity({
           playFabId: input.playFabId,
           discordId: input.discordId,
@@ -103,7 +105,21 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
   const admins = new AdminService({
     logger,
     manager: {
-      send: manager.send.bind(manager),
+      async send(serverId, command) {
+        const mutation = /^(addadmin|removeadmin) ([0-9A-F]{14,16})$/i.exec(command);
+        if (!mutation) return manager.send(serverId, command);
+        const action = mutation[1]!.toLowerCase() === 'addadmin' ? 'add' : 'remove';
+        const adminId = mutation[2]!.toUpperCase();
+        const cancel = guard.authorizeAdminChange(serverId, { action, adminId });
+        try {
+          const response = await manager.send(serverId, command);
+          if (!isAdminCommandSuccessResponse(action, response, adminId)) cancel();
+          return response;
+        } catch (error) {
+          cancel();
+          throw error;
+        }
+      },
       getServer: manager.getServer.bind(manager),
       getAllServers: manager.getAllServers.bind(manager),
       isLiveAdmin: manager.isLiveAdmin.bind(manager),
@@ -155,12 +171,13 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     logger,
   });
   const router = new InGameCommandRouter({ config, manager, logger });
+  const policyStore = new MongoModerationPolicyStore();
   const policy = new ModerationPolicy({
     limits: config.banLimits,
     servers: config.servers,
     roles: config.discord.roles,
     identities: defaultAdminIdentityService,
-    store: new MongoModerationPolicyStore(),
+    store: policyStore,
     logger,
     getRoleIds: async (discordId) => {
       const guild = await discord.client.guilds.fetch(config.discord.guildId);
@@ -169,6 +186,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     postAudit: createPolicyWebhookPoster((channelId) => resolveWebhook(channelId)),
   });
+  const policyNotifications = createPolicyNotifications(policy, logger);
   const moderation: DefaultInGameCommandOptions['moderation'] = {
     config,
     logger,
@@ -250,6 +268,9 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     router,
     punishments,
     playfab,
+    policy,
+    policyStore,
+    policyNotifications,
     installHooks() {
       setDefaultInfoServerManager(manager);
       setDefaultRconServerManager(manager);
@@ -333,8 +354,15 @@ export function createApplication(
       const runtime = (services = deps.createServices(config, logger));
       cleanup.push({ name: 'discord', stop: () => runtime.discord.stop() });
       cleanup.push({ name: 'command hooks', stop: runtime.installHooks() });
+      await runtime.policyStore.initialize();
+      checkRunning();
       await runtime.discord.start();
       checkRunning();
+      cleanup.push({
+        name: 'policy notifications',
+        stop: () => runtime.policyNotifications.stop(),
+      });
+      runtime.policyNotifications.start();
       cleanup.push({ name: 'event drain', stop: () => runtime.drain() });
       cleanup.push({ name: 'admin activity', stop: () => runtime.admins.stop() });
       cleanup.push({ name: 'chat relay', stop: () => runtime.relay.stop() });
@@ -347,6 +375,10 @@ export function createApplication(
       cleanup.push({ name: 'event listeners', stop: runtime.attach() });
       cleanup.push({ name: 'RCON', stop: () => runtime.manager.stop() });
       await runtime.manager.start();
+      checkRunning();
+      // connect() resolves at authentication; listen subscriptions and the first state
+      // refresh may still be running. Join/trigger those refreshes before deciding who is offline.
+      await Promise.all(config.servers.map((server) => runtime.manager.refreshServer(server.id)));
       checkRunning();
       await runtime.admins.recoverOpenSessions();
       checkRunning();
