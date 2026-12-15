@@ -1,0 +1,330 @@
+import { escapeMarkdown } from 'discord.js';
+import type { Logger } from 'pino';
+import type { AppConfig } from './config/index.js';
+import { connectDatabase, disconnectDatabase, PlayerCacheModel } from './db/index.js';
+import { createDiscordBot } from './discord/client.js';
+import {
+  commands,
+  setDefaultAdminService,
+  setDefaultInfoServerManager,
+  setDefaultRconServerManager,
+} from './discord/commands/index.js';
+import { AdminGuard, formatAdminGuardAlert } from './features/adminguard/index.js';
+import { AdminService } from './features/admins/index.js';
+import { ChatRelay } from './features/chatlog/index.js';
+import { defaultAdminIdentityService } from './features/identity/index.js';
+import { KillstreakTracker } from './features/killstreaks/index.js';
+import { MongoModerationStore, PunishmentService } from './features/moderation/index.js';
+import {
+  createDiscordStatusApi,
+  MongoStatusMessageStore,
+  StatusUpdater,
+} from './features/status/index.js';
+import { MongoWhitelistStore, WhitelistService } from './features/whitelist/index.js';
+import { InGameCommandRouter } from './ingame/router.js';
+import { registerKillstreakCommands, registerUtilityCommands } from './ingame/commands/index.js';
+import { createPlayFabService } from './services/index.js';
+import {
+  ServerManager,
+  type ServerDownEvent,
+  type ServerUpEvent,
+  type ServerPunishmentEvent,
+} from './servers/index.js';
+import {
+  createPunishmentReportSink,
+  createWebhookResolver,
+  sendChannelMessage,
+} from './bootstrap-discord.js';
+
+/** Construct the production graph without opening connections. */
+export function createRuntimeServices(config: AppConfig, logger: Logger) {
+  const manager = new ServerManager({
+    servers: config.servers,
+    discordRoles: config.discord.roles,
+    logger,
+  });
+  const discord = createDiscordBot({ config, logger, commands });
+  const resolveWebhook = createWebhookResolver(discord.client);
+  const playfab = createPlayFabService({
+    playFabCustomId: config.env.PLAYFAB_CUSTOM_ID,
+    steamApiKey: config.env.STEAM_API_KEY,
+    cacheModel: PlayerCacheModel,
+    logger,
+  });
+  const punishments = new PunishmentService({
+    store: new MongoModerationStore(),
+    playerLookup: playfab,
+    identityResolver: {
+      async resolveAdmin(input) {
+        const identity = await defaultAdminIdentityService.resolveIdentity({
+          playFabId: input.playFabId,
+          discordId: input.discordId,
+        });
+        return identity
+          ? {
+              name: identity.displayName,
+              playFabId: identity.playFabId,
+              discordId: identity.discordId,
+            }
+          : null;
+      },
+    },
+    reportSink: createPunishmentReportSink(config, discord.client),
+    logger,
+  });
+  const guard = new AdminGuard({
+    config,
+    manager,
+    logger,
+    alertSink: async (alert) => {
+      await sendChannelMessage(discord.client, alert.channelId, {
+        content: formatAdminGuardAlert(alert).slice(0, 2000),
+        allowedMentions: { parse: [], roles: [...alert.pingRoleIds] },
+      });
+    },
+  });
+  const admins = new AdminService({
+    logger,
+    manager: {
+      send: manager.send.bind(manager),
+      getServer: manager.getServer.bind(manager),
+      getAllServers: manager.getAllServers.bind(manager),
+      isLiveAdmin: manager.isLiveAdmin.bind(manager),
+      setLiveAdmin(serverId, id, present) {
+        const updated = manager.setLiveAdmin(serverId, id, present);
+        if (updated) {
+          // AdminService calls this only after a successful command. Preserve all other
+          // expected entries, including unresolved unauthorized changes in the live cache.
+          const expected = guard.getExpectedAdminList(serverId);
+          if (expected) {
+            const next = new Set(expected);
+            if (present) next.add(id.toUpperCase());
+            else next.delete(id.toUpperCase());
+            guard.setExpectedAdminList(serverId, next);
+          } else {
+            guard.authorizeAdminChange(serverId, {
+              action: present ? 'add' : 'remove',
+              adminId: id,
+            });
+          }
+        }
+        return updated;
+      },
+    },
+  });
+  const whitelist = new WhitelistService({
+    store: new MongoWhitelistStore(),
+    manager,
+    servers: config.servers,
+    logger,
+  });
+  const killstreaks = new KillstreakTracker({
+    servers: config.servers,
+    messages: config.killstreaks.messages,
+    manager,
+    logger,
+  });
+  const relay = new ChatRelay({
+    config,
+    manager,
+    logger,
+    resolveWebhookUrl: (server) => resolveWebhook(server.logChannels?.chat),
+  });
+  const status = new StatusUpdater({
+    servers: config.servers,
+    manager,
+    discord: createDiscordStatusApi(discord.client),
+    store: new MongoStatusMessageStore(),
+    logger,
+  });
+  const router = new InGameCommandRouter({ config, manager, logger });
+  registerUtilityCommands(router, manager, {
+    config,
+    logger,
+    resolveWebhookUrl: (server) => resolveWebhook(server.logChannels?.adminCalls),
+  });
+  registerKillstreakCommands(router, killstreaks);
+
+  const pending = new Set<Promise<unknown>>();
+  function track(operation: Promise<unknown>, label: string): void {
+    const task = operation
+      .catch((error: unknown) => {
+        logger.error({ err: error, service: label }, 'Runtime event handler failed');
+      })
+      .finally(() => {
+        pending.delete(task);
+      });
+    pending.add(task);
+  }
+  const onPunishment = (event: ServerPunishmentEvent): void => {
+    track(
+      punishments.handlePunishmentBroadcast(event.serverId, event.event, {
+        serverName: event.serverName,
+      }),
+      'punishments',
+    );
+  };
+  const onDown = (event: ServerDownEvent): void => {
+    track(
+      sendChannelMessage(discord.client, event.channelId, {
+        content: `${event.pingRoleIds.map((id) => `<@&${id}>`).join(' ')}\n${escapeMarkdown(event.serverName)} has been offline for ${event.afterMinutes} minutes.`,
+        allowedMentions: { parse: [], roles: [...event.pingRoleIds] },
+      }),
+      'serverDown',
+    );
+  };
+  const onUp = (event: ServerUpEvent): void => {
+    track(
+      sendChannelMessage(discord.client, event.channelId, {
+        content: `${escapeMarkdown(event.serverName)} is back online.`,
+      }),
+      'serverUp',
+    );
+  };
+  return {
+    manager,
+    discord,
+    guard,
+    admins,
+    whitelist,
+    killstreaks,
+    relay,
+    status,
+    router,
+    punishments,
+    playfab,
+    installHooks() {
+      setDefaultInfoServerManager(manager);
+      setDefaultRconServerManager(manager);
+      setDefaultAdminService(admins);
+      return () => {
+        setDefaultAdminService(undefined);
+        setDefaultRconServerManager(undefined);
+        setDefaultInfoServerManager(undefined);
+      };
+    },
+    attach() {
+      const detachRouter = router.attach(manager);
+      const detachKillstreaks = killstreaks.attach(manager);
+      manager.on('punishment', onPunishment);
+      manager.on('serverDown', onDown);
+      manager.on('serverUp', onUp);
+      return () => {
+        detachRouter();
+        detachKillstreaks();
+        manager.off('punishment', onPunishment);
+        manager.off('serverDown', onDown);
+        manager.off('serverUp', onUp);
+      };
+    },
+    async drain() {
+      await Promise.allSettled([...pending]);
+      await punishments.flush();
+    },
+  };
+}
+
+export interface ApplicationDependencies {
+  connect: typeof connectDatabase;
+  disconnect: typeof disconnectDatabase;
+  createServices: typeof createRuntimeServices;
+}
+
+const productionDependencies: ApplicationDependencies = {
+  connect: connectDatabase,
+  disconnect: disconnectDatabase,
+  createServices: createRuntimeServices,
+};
+
+/** A single-use application. Cleanup runs in dependency order, including after partial startup. */
+export function createApplication(
+  config: AppConfig,
+  logger: Logger,
+  deps: ApplicationDependencies = productionDependencies,
+) {
+  const cleanup: { name: string; stop: () => unknown | Promise<unknown> }[] = [];
+  let starting: Promise<void> | undefined;
+  let stopping: Promise<void> | undefined;
+  let stopRequested = false;
+  let services: ReturnType<typeof createRuntimeServices> | undefined;
+  function checkRunning() {
+    if (stopRequested) throw new Error('Application stopped during startup');
+  }
+  async function clean() {
+    const failures: unknown[] = [];
+    while (cleanup.length) {
+      const entry = cleanup.pop()!;
+      try {
+        await entry.stop();
+      } catch (error) {
+        failures.push(error);
+        logger.error({ err: error, service: entry.name }, 'Service cleanup failed');
+      }
+    }
+    if (failures.length) throw new AggregateError(failures, 'Application cleanup failed');
+  }
+  async function launch() {
+    try {
+      cleanup.push({ name: 'database', stop: deps.disconnect });
+      await deps.connect(config.env.MONGODB_URI, { logger });
+      checkRunning();
+      const runtime = (services = deps.createServices(config, logger));
+      cleanup.push({ name: 'discord', stop: () => runtime.discord.stop() });
+      cleanup.push({ name: 'command hooks', stop: runtime.installHooks() });
+      await runtime.discord.start();
+      checkRunning();
+      cleanup.push({ name: 'event drain', stop: () => runtime.drain() });
+      cleanup.push({ name: 'admin activity', stop: () => runtime.admins.stop() });
+      cleanup.push({ name: 'chat relay', stop: () => runtime.relay.stop() });
+      await runtime.relay.start();
+      checkRunning();
+      cleanup.push({ name: 'admin guard', stop: () => runtime.guard.stop() });
+      runtime.guard.start();
+      cleanup.push({ name: 'whitelist', stop: () => runtime.whitelist.stop() });
+      runtime.whitelist.start();
+      cleanup.push({ name: 'event listeners', stop: runtime.attach() });
+      cleanup.push({ name: 'RCON', stop: () => runtime.manager.stop() });
+      await runtime.manager.start();
+      checkRunning();
+      await runtime.admins.recoverOpenSessions();
+      checkRunning();
+      cleanup.push({
+        name: 'admin activity listeners',
+        stop: runtime.admins.activity.attachServerManager(runtime.manager),
+      });
+      await Promise.all(
+        config.servers.map((server) =>
+          runtime.admins.activity.reconcileServer(server.id, runtime.manager),
+        ),
+      );
+      checkRunning();
+      cleanup.push({ name: 'status', stop: () => runtime.status.stop() });
+      await runtime.status.start();
+      checkRunning();
+      logger.info({ servers: config.servers.map((server) => server.id) }, 'Frezz started');
+    } catch (error) {
+      try {
+        await clean();
+      } catch (cleanupError) {
+        logger.error({ err: cleanupError }, 'Startup cleanup failed');
+      }
+      throw error;
+    }
+  }
+  return {
+    get services() {
+      return services;
+    },
+    start(): Promise<void> {
+      if (stopRequested) return Promise.reject(new Error('Application has been stopped'));
+      return (starting ??= launch());
+    },
+    stop(): Promise<void> {
+      stopRequested = true;
+      return (stopping ??= (async () => {
+        await starting?.catch(() => undefined);
+        await clean();
+      })());
+    },
+  };
+}
