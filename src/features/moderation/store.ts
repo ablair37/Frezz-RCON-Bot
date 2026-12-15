@@ -31,7 +31,8 @@ function idToString(value: unknown): string | undefined {
 
 function toPersistedPunishment(doc: Punishment & { _id?: unknown }): PersistedPunishment {
   // `adminActionPending` is internal bookkeeping, never part of history/report output.
-  const { _id, adminActionPending: _pending, ...rest } = doc;
+  const { _id, ...rest } = doc;
+  delete rest.adminActionPending;
   const id = idToString(_id);
   return id !== undefined ? { ...rest, id } : rest;
 }
@@ -39,7 +40,8 @@ function toPersistedPunishment(doc: Punishment & { _id?: unknown }): PersistedPu
 /** Mongoose-backed moderation store using the canonical Punishment/AdminAction models. */
 export class MongoModerationStore implements ModerationStore {
   async persistPunishment(input: PersistPunishmentInput): Promise<PersistPunishmentResult> {
-    const { idempotencyKey, adminActionPending: _ignored, ...record } = input;
+    const { idempotencyKey, ...record } = input;
+    delete record.adminActionPending;
     try {
       const result = await PunishmentModel.updateOne(
         { idempotencyKey },
