@@ -5,7 +5,7 @@ import type { ServerManager } from '../../servers/index.js';
 /** Minimal `ServerManager` surface consumed by AdminGuard (eases test doubles). */
 export type AdminGuardManager = Pick<
   ServerManager,
-  'on' | 'off' | 'getServerState' | 'isLiveAdmin' | 'send'
+  'on' | 'off' | 'getServerState' | 'isLiveAdmin' | 'send' | 'refreshServer'
 >;
 
 /** Why an automatic rollback was not attempted. */

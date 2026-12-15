@@ -88,6 +88,7 @@ interface ServerState {
   resolved: ResolvedServer;
   /** Changes on every disconnect/auth event, even when timestamps and admin IDs are identical. */
   connectionGeneration: number;
+  adminDiffSequence: number;
   connectedAtMs: number | null;
   /** Authoritative admin list expected on the server; null until a baseline is known. */
   expected: Set<string> | null;
@@ -182,6 +183,7 @@ export class AdminGuard {
     if (!state || !state.resolved.enabled) return;
     const seq = ++this.eventSeq;
     const connectionGeneration = state.connectionGeneration;
+    state.adminDiffSequence += 1;
     // Capture approvals when the event is observed, before queue latency can expire them.
     // Apply only approved deltas, never the entire possibly-compromised snapshot.
     state.expected ??= normalizeIdSet(payload.previous);
@@ -264,6 +266,7 @@ export class AdminGuard {
         },
         connectedAtMs: null,
         connectionGeneration: 0,
+        adminDiffSequence: 0,
         expected: null,
         pendingMutations: [],
         pendingPunishments: [],
@@ -407,15 +410,48 @@ export class AdminGuard {
             this.scheduleReconnectCheck(state, remaining, deadline);
             return;
           }
+          const runId = this.runId;
+          const diffSequence = state.adminDiffSequence;
+          const refreshedBefore = live.adminsRefreshedAt?.getTime() ?? -Infinity;
+          const refreshStartedAt = this.now();
+          try {
+            await this.manager.refreshServer(serverId);
+          } catch (error) {
+            this.logger?.warn({ err: error, serverId }, 'Reconnect admin refresh failed');
+          }
+          if (!this.running || this.runId !== runId || state.connectionGeneration !== generation)
+            return;
+          const fresh = this.manager.getServerState(serverId);
+          if (!fresh?.connected) return;
+          const refreshedAt = fresh.adminsRefreshedAt?.getTime() ?? -Infinity;
+          // refreshServer can resolve after a failed adminlist request with its old cache intact.
+          // A refresh can also emit a diff: let its queued handler run before reconciling again.
+          if (
+            !fresh.adminsKnown ||
+            refreshedAt <= refreshedBefore ||
+            refreshedAt < refreshStartedAt ||
+            state.adminDiffSequence !== diffSequence
+          ) {
+            if (this.now() < deadline && this.unknownAdminListRetryMs > 0) {
+              this.scheduleReconnectCheck(
+                state,
+                Math.min(this.unknownAdminListRetryMs, deadline - this.now()),
+                deadline,
+              );
+            }
+            return;
+          }
+          const freshCurrent = normalizeIdSet(fresh.admins);
+          this.applyObservedApprovals(state, freshCurrent);
           const previous = new Set(state.expected);
           await this.processAdminListDiff(
             {
               serverId,
               serverName: state.resolved.config.name,
               previous,
-              current,
-              added: [...current].filter((id) => !previous.has(id)),
-              removed: [...previous].filter((id) => !current.has(id)),
+              current: freshCurrent,
+              added: [...freshCurrent].filter((id) => !previous.has(id)),
+              removed: [...previous].filter((id) => !freshCurrent.has(id)),
             },
             ++this.eventSeq,
           );
