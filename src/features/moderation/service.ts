@@ -218,6 +218,7 @@ export class PunishmentService {
       ...(reason ? { reason } : {}),
       admin,
       date,
+      ...(input.appliedServerIds ? { appliedServerIds: [...input.appliedServerIds] } : {}),
     };
 
     const idempotencyKey = input.idempotencyKey?.trim() || randomUUID();

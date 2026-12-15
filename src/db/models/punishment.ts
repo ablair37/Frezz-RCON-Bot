@@ -30,6 +30,11 @@ export interface Punishment {
   /** Optional idempotency key for deduplicating retries and bot-issued echo events. */
   idempotencyKey?: string;
   /**
+   * GLOBAL rows only: the server ids where the RCON command was confirmed. Absent on legacy
+   * GLOBAL rows (treated as applied everywhere) and on per-server rows.
+   */
+  appliedServerIds?: string[];
+  /**
    * True until the AdminAction count commits; false until its best-effort report is claimed.
    * The count and true-to-false transition share a transaction. Absent (including legacy and
    * imported rows) means already handled. Retries must use the same idempotency key.
@@ -63,6 +68,7 @@ const punishmentSchema = new Schema<Punishment>(
     date: { type: Date, required: true, default: () => new Date() },
     legacyId: { type: String, trim: true },
     idempotencyKey: { type: String, trim: true },
+    appliedServerIds: { type: [String], default: undefined },
     adminActionPending: { type: Boolean },
   },
   {

@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PunishmentModel } from '../../db/models/index.js';
 import {
   GlobalPunishmentService,
+  MongoActivePunishmentLookup,
   activeUntilFromRow,
   buildServerCommand,
   formatGlobalResult,
@@ -41,7 +43,8 @@ function setup(
   opts: {
     reply?: (serverId: string, command: string) => Promise<string>;
     disconnected?: string[];
-    activeLookup?: ActivePunishmentLookup;
+    /** 'default' leaves the option unset so the service uses MongoActivePunishmentLookup. */
+    activeLookup?: ActivePunishmentLookup | 'default';
     recordFails?: boolean;
     cfg?: GlobalPunishmentConfig;
   } = {},
@@ -74,7 +77,9 @@ function setup(
     config: opts.cfg ?? config,
     manager,
     recorder,
-    ...(opts.activeLookup ? { activeLookup: opts.activeLookup } : {}),
+    ...(opts.activeLookup === 'default'
+      ? {}
+      : { activeLookup: opts.activeLookup ?? { activeUntil: () => Promise.resolve(null) } }),
     now: () => NOW,
   });
   return { service, sent, records, echoes };
@@ -209,6 +214,8 @@ describe('GlobalPunishmentService.apply', () => {
     expect(byId.eu2).toMatchObject({ outcome: 'failed' });
     expect(byId.na2).toMatchObject({ outcome: 'ok' });
     expect(result.recorded).toBe(true);
+    // A failed lookup fails closed: nothing is sent to that server.
+    expect(t.sent.map((s) => s.serverId)).not.toContain('eu1');
   });
 
   it('rejects bad durations and ids before sending anything', async () => {
@@ -522,6 +529,182 @@ describe('GlobalPunishmentService.apply', () => {
     });
     expect(result).toMatchObject({ succeeded: 3, recorded: false });
     expect(formatGlobalResult(result)).toMatch(/could not be written/);
+  });
+});
+
+type Row = Record<string, unknown> & { date: Date };
+
+/** Minimal evaluator for the filters MongoActivePunishmentLookup sends (, $or, $exists, array contains). */
+function matches(row: Row, filter: Record<string, unknown>): boolean {
+  return Object.entries(filter).every(([key, cond]) => {
+    if (key === '$or') return (cond as Record<string, unknown>[]).some((sub) => matches(row, sub));
+    const value = row[key];
+    if (cond && typeof cond === 'object' && !Array.isArray(cond)) {
+      const c = cond as { $in?: unknown[]; $exists?: boolean };
+      if (c.$in) return c.$in.includes(value);
+      if (c.$exists !== undefined) return (value !== undefined) === c.$exists;
+    }
+    return Array.isArray(value) ? value.includes(cond) : value === cond;
+  });
+}
+
+/** Fakes PunishmentModel.findOne(...).sort({date:-1}).lean().exec() over in-memory rows. */
+function fakePunishments(rows: Row[]) {
+  return vi.spyOn(PunishmentModel, 'findOne').mockImplementation(((
+    filter: Record<string, unknown>,
+  ) => ({
+    sort: () => ({
+      lean: () => ({
+        exec: () =>
+          Promise.resolve(
+            rows
+              .filter((row) => matches(row, filter))
+              .sort((a, b) => b.date.getTime() - a.date.getTime())[0] ?? null,
+          ),
+      }),
+    }),
+  })) as never);
+}
+
+describe('per-server applied outcomes and the default active-punishment lookup', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('stores which servers confirmed the punishment on the GLOBAL row', async () => {
+    const t = setup({
+      reply: (serverId) => Promise.resolve(serverId === 'eu2' ? 'Could not ban player' : OK),
+    });
+    await t.service.apply({
+      type: 'globalban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      durationMinutes: 5,
+      admin: ADMIN,
+    });
+    expect(t.records[0]?.appliedServerIds).toEqual(['eu1', 'na2']);
+  });
+
+  it('uses MongoActivePunishmentLookup by default and fails closed when it throws', async () => {
+    const spy = vi.spyOn(PunishmentModel, 'findOne').mockImplementation((() => ({
+      sort: () => ({ lean: () => ({ exec: () => Promise.reject(new Error('db down')) }) }),
+    })) as never);
+    const t = setup({ activeLookup: 'default' });
+    const result = await t.service.apply({
+      type: 'globalban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      durationMinutes: 5,
+      admin: ADMIN,
+    });
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(t.sent).toEqual([]);
+    expect(result).toMatchObject({ succeeded: 0, failed: 3, recorded: false });
+  });
+
+  it('a partial GLOBAL row does not hide a longer ban on a server it skipped', async () => {
+    const rows: Row[] = [
+      {
+        playFabId: ID,
+        serverId: 'eu1',
+        type: 'ban',
+        durationMinutes: 0,
+        date: new Date(NOW - 600_000),
+      },
+    ];
+    fakePunishments(rows);
+    let clock = NOW;
+    const t = setup({ activeLookup: 'default' });
+    const persist = () => {
+      const r = t.records.at(-1)!;
+      rows.push({
+        playFabId: r.playerId,
+        serverId: r.serverId,
+        type: r.type,
+        durationMinutes: r.durationMinutes ?? undefined,
+        appliedServerIds: r.appliedServerIds,
+        date: new Date((clock += 1000)),
+      });
+    };
+    const first = await t.service.apply({
+      type: 'globalban',
+      idempotencyKey: 'k1',
+      playFabId: PLAYER,
+      durationMinutes: 60,
+      admin: ADMIN,
+    });
+    expect(first.results.find((r) => r.serverId === 'eu1')?.skipReason).toBe('longer_existing');
+    persist();
+    const second = await t.service.apply({
+      type: 'globalban',
+      idempotencyKey: 'k2',
+      playFabId: PLAYER,
+      durationMinutes: 120,
+      admin: ADMIN,
+    });
+    // Before: the newer 60-minute GLOBAL row looked like EU1's active ban, so 120 overwrote permanent.
+    expect(second.results.find((r) => r.serverId === 'eu1')).toMatchObject({
+      outcome: 'skipped',
+      skipReason: 'longer_existing',
+    });
+    expect(t.sent.filter((s) => s.serverId === 'eu1')).toEqual([]);
+  });
+
+  it('a GLOBAL unban that failed on a server does not hide its still-active ban', async () => {
+    const rows: Row[] = [
+      {
+        playFabId: ID,
+        serverId: 'eu1',
+        type: 'ban',
+        durationMinutes: 0,
+        date: new Date(NOW - 600_000),
+      },
+    ];
+    fakePunishments(rows);
+    const t = setup({
+      activeLookup: 'default',
+      reply: (serverId, command) =>
+        Promise.resolve(serverId === 'eu1' && command.startsWith('unban') ? 'Error: failed' : OK),
+    });
+    await t.service.apply({
+      type: 'globalunban',
+      idempotencyKey: 'u1',
+      playFabId: PLAYER,
+      admin: ADMIN,
+    });
+    const r = t.records.at(-1)!;
+    expect(r.appliedServerIds).toEqual(['eu2', 'na2']);
+    rows.push({
+      playFabId: ID,
+      serverId: 'GLOBAL',
+      type: 'globalunban',
+      appliedServerIds: r.appliedServerIds,
+      date: new Date(NOW - 1000),
+    });
+    const ban = await t.service.apply({
+      type: 'globalban',
+      idempotencyKey: 'b1',
+      playFabId: PLAYER,
+      durationMinutes: 30,
+      admin: ADMIN,
+    });
+    expect(ban.results.find((x) => x.serverId === 'eu1')?.skipReason).toBe('longer_existing');
+    expect(ban.results.find((x) => x.serverId === 'eu2')?.outcome).toBe('ok');
+  });
+
+  it('still treats legacy GLOBAL rows (no per-server outcomes) as applying everywhere', async () => {
+    fakePunishments([
+      {
+        playFabId: ID,
+        serverId: 'GLOBAL',
+        type: 'globalban',
+        durationMinutes: 0,
+        date: new Date(NOW - 1000),
+      },
+    ]);
+    await expect(
+      new MongoActivePunishmentLookup(() => NOW).activeUntil(ID, 'eu1', 'ban'),
+    ).resolves.toBe('permanent');
   });
 });
 

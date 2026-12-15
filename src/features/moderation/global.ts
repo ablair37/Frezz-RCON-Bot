@@ -147,7 +147,11 @@ export interface GlobalPunishmentServiceOptions {
   config: GlobalPunishmentConfig;
   manager: GlobalServerManagerLike;
   recorder: GlobalPunishmentRecorder;
-  /** When set, bans and mutes never replace a longer one already active on a server. */
+  /**
+   * Bans and mutes never replace a longer one already active on a server. Defaults to
+   * MongoActivePunishmentLookup; there is no way to turn the safeguard off. A lookup that
+   * throws fails closed for that server (nothing is sent there).
+   */
   activeLookup?: ActivePunishmentLookup;
   logger?: ModerationLogger;
   now?: () => number;
@@ -271,7 +275,7 @@ const noopLogger: ModerationLogger = { warn: () => undefined, error: () => undef
  * - Skips servers with `ignoreGlobalPunishments` and servers that are not connected (reported as
  *   skipped, so a retry queue can pick them up later).
  * - Never lifts an existing punishment first, so a failed apply can't lose a temporary ban; with
- *   an `activeLookup`, a ban or mute is not sent where a longer one is already active.
+ *   the active-punishment lookup, a ban or mute is not sent where a longer one is already active.
  * - Checks every RCON reply (explicit success only) and reports a result per server. One GLOBAL
  *   row is recorded when at least one server confirmed it or a sent command timed out.
  * - The per-server deadline stops waiting but never shortens the RCON client's own command
@@ -281,7 +285,7 @@ export class GlobalPunishmentService {
   private readonly config: GlobalPunishmentConfig;
   private readonly manager: GlobalServerManagerLike;
   private readonly recorder: GlobalPunishmentRecorder;
-  private readonly activeLookup: ActivePunishmentLookup | undefined;
+  private readonly activeLookup: ActivePunishmentLookup;
   private readonly logger: ModerationLogger;
   private readonly now: () => number;
   private readonly perServerTimeoutMs: number;
@@ -291,9 +295,9 @@ export class GlobalPunishmentService {
     this.config = options.config;
     this.manager = options.manager;
     this.recorder = options.recorder;
-    this.activeLookup = options.activeLookup;
     this.logger = options.logger ?? noopLogger;
     this.now = options.now ?? (() => Date.now());
+    this.activeLookup = options.activeLookup ?? new MongoActivePunishmentLookup(this.now);
     this.perServerTimeoutMs =
       options.config.globalPunishments?.perServerTimeoutMs ?? DEFAULT_PER_SERVER_TIMEOUT_MS;
     this.maxConcurrency =
@@ -355,6 +359,8 @@ export class GlobalPunishmentService {
           admin: input.admin,
           date: new Date(this.now()),
           idempotencyKey,
+          // Only confirmed servers: the lookup must not treat this row as active elsewhere.
+          appliedServerIds: results.filter((r) => r.outcome === 'ok').map((r) => r.serverId),
         });
         summary.recorded = true;
       } catch (error) {
@@ -474,7 +480,7 @@ export class GlobalPunishmentService {
     attempt: Attempt,
   ): Promise<ServerResult> {
     const base = { serverId: server.id, serverName: server.name };
-    if (this.activeLookup && (job.action === 'ban' || job.action === 'mute')) {
+    if (job.action === 'ban' || job.action === 'mute') {
       const existing = await this.activeLookup.activeUntil(job.playFabId, server.id, job.action);
       if (outlasts(existing, newEnd)) {
         const skipReason = existing === 'unknown' ? 'unknown_existing' : 'longer_existing';
@@ -612,7 +618,10 @@ type ActiveRow = { type: PunishmentType; date: Date; durationMinutes?: number | 
 
 /**
  * `ActivePunishmentLookup` backed by the `punishments` collection: the newest ban/unban (or
- * mute/unmute) row for the player on that server or GLOBAL decides what is active.
+ * mute/unmute) row for the player that applies to that server decides what is active. A GLOBAL
+ * row applies only to the servers in its `appliedServerIds`; legacy GLOBAL rows without that
+ * field applied everywhere. So a partial global punishment, or a global unban that failed on a
+ * server, never hides what is really active there.
  */
 export class MongoActivePunishmentLookup implements ActivePunishmentLookup {
   constructor(private readonly now: () => number = () => Date.now()) {}
@@ -628,8 +637,12 @@ export class MongoActivePunishmentLookup implements ActivePunishmentLookup {
         : ['mute', 'globalmute', 'unmute', 'globalunmute'];
     const row = (await PunishmentModel.findOne({
       playFabId: playFabId.trim().toUpperCase(),
-      serverId: { $in: [serverId, GLOBAL_SERVER_ID] },
       type: { $in: types },
+      $or: [
+        { serverId },
+        { serverId: GLOBAL_SERVER_ID, appliedServerIds: { $exists: false } },
+        { serverId: GLOBAL_SERVER_ID, appliedServerIds: serverId },
+      ],
     })
       .sort({ date: -1 })
       .lean()

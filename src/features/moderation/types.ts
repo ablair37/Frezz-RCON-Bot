@@ -87,6 +87,8 @@ export interface RecordPunishmentInput {
    * deduplicate retries of one event.
    */
   idempotencyKey?: string;
+  /** GLOBAL rows only: server ids where the command was confirmed (see Punishment). */
+  appliedServerIds?: readonly string[];
 }
 
 export interface PersistPunishmentInput extends Punishment {
