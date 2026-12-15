@@ -171,6 +171,7 @@ export class AdminGuard {
   private readonly servers = new Map<string, ServerState>();
   private readonly queues = new Map<string, Promise<void>>();
   private readonly recheckTimers = new Set<NodeJS.Timeout>();
+  private readonly reconnectChecks = new Map<string, NodeJS.Timeout>();
 
   private running = false;
   private runId = 0;
@@ -181,9 +182,23 @@ export class AdminGuard {
     if (!state || !state.resolved.enabled) return;
     const seq = ++this.eventSeq;
     const connectionGeneration = state.connectionGeneration;
+    // Capture approvals when the event is observed, before queue latency can expire them.
+    // Apply only approved deltas, never the entire possibly-compromised snapshot.
+    state.expected ??= normalizeIdSet(payload.previous);
+    const observedAt = this.now();
+    for (const id of payload.added.map(normalizePlayerId)) {
+      if (this.consumePendingMutation(state, 'add', id, observedAt, seq)) state.expected.add(id);
+    }
+    for (const id of payload.removed.map(normalizePlayerId)) {
+      if (this.consumePendingMutation(state, 'remove', id, observedAt, seq))
+        state.expected.delete(id);
+    }
     this.enqueue(payload.serverId, async () => {
-      if (state.connectionGeneration !== connectionGeneration) return;
-      await this.processAdminListDiff(payload, seq);
+      await this.processAdminListDiff(
+        payload,
+        seq,
+        state.connectionGeneration !== connectionGeneration,
+      );
     });
   };
 
@@ -200,12 +215,14 @@ export class AdminGuard {
     const state = this.servers.get(payload.serverId);
     if (!state || !state.resolved.enabled) return;
     state.connectionGeneration += 1;
+    this.cancelReconnectCheck(payload.serverId);
     if (payload.connected) {
       state.connectedAtMs = this.now();
       // Only trust the snapshot as a baseline once an adminlist refresh has succeeded.
       if (state.expected === null && payload.state.adminsKnown && payload.state.admins.size > 0) {
         state.expected = normalizeIdSet(payload.state.admins);
       }
+      this.scheduleReconnectCheck(state);
     } else {
       state.connectedAtMs = null;
     }
@@ -270,7 +287,7 @@ export class AdminGuard {
       const live = this.manager.getServerState(serverId);
       if (live?.connected) {
         state.connectedAtMs = live.lastConnectedAt?.getTime() ?? now;
-        if (live.adminsKnown && live.admins.size > 0) {
+        if (state.expected === null && live.adminsKnown) {
           state.expected = normalizeIdSet(live.admins);
         }
       }
@@ -293,6 +310,7 @@ export class AdminGuard {
       this.clearTimer(handle);
     }
     this.recheckTimers.clear();
+    for (const serverId of this.reconnectChecks.keys()) this.cancelReconnectCheck(serverId);
     this.manager.off('adminListDiff', this.onAdminListDiffBound);
     this.manager.off('punishment', this.onPunishmentBound);
     this.manager.off('stateChange', this.onStateChangeBound);
@@ -334,6 +352,90 @@ export class AdminGuard {
     const state = this.servers.get(serverId);
     if (!state) return;
     state.expected = normalizeIdSet(admins);
+  }
+
+  private cancelReconnectCheck(serverId: string): void {
+    const handle = this.reconnectChecks.get(serverId);
+    if (handle !== undefined) this.clearTimer(handle);
+    this.reconnectChecks.delete(serverId);
+  }
+
+  /** Reconcile a fresh connection snapshot even when ServerConnection emits no new diff. */
+  private scheduleReconnectCheck(
+    state: ServerState,
+    delay = Math.max(1, this.unknownAdminListRetryMs),
+    deadline = this.now() + this.unknownAdminListTimeoutMs,
+  ): void {
+    const serverId = state.resolved.config.id;
+    if (!this.running || this.reconnectChecks.has(serverId)) return;
+    const generation = state.connectionGeneration;
+    const handle = this.setTimer(
+      () => {
+        this.enqueue(serverId, async () => {
+          if (this.reconnectChecks.get(serverId) !== handle) return;
+          this.reconnectChecks.delete(serverId);
+          if (state.connectionGeneration !== generation) return;
+          const live = this.manager.getServerState(serverId);
+          if (!live?.connected) return;
+          if (!live.adminsKnown) {
+            if (this.now() < deadline && this.unknownAdminListRetryMs > 0) {
+              this.scheduleReconnectCheck(
+                state,
+                Math.min(this.unknownAdminListRetryMs, deadline - this.now()),
+                deadline,
+              );
+            } else {
+              this.logger?.warn(
+                { serverId },
+                'Reconnect reconciliation expired while admin list was unknown',
+              );
+            }
+            return;
+          }
+          const current = normalizeIdSet(live.admins);
+          if (state.expected === null) {
+            state.expected = current;
+            return;
+          }
+          // Consume observed approved changes now, even if rollback must wait for cooldown.
+          this.applyObservedApprovals(state, current);
+          const remaining =
+            state.lastRollbackAtMs === null
+              ? 0
+              : state.resolved.rollbackCooldownMs - (this.now() - state.lastRollbackAtMs);
+          if (state.resolved.rollbackEnabled && remaining > 0) {
+            this.scheduleReconnectCheck(state, remaining, deadline);
+            return;
+          }
+          const previous = new Set(state.expected);
+          await this.processAdminListDiff(
+            {
+              serverId,
+              serverName: state.resolved.config.name,
+              previous,
+              current,
+              added: [...current].filter((id) => !previous.has(id)),
+              removed: [...previous].filter((id) => !current.has(id)),
+            },
+            ++this.eventSeq,
+          );
+        });
+      },
+      Math.max(1, delay),
+    );
+    this.reconnectChecks.set(serverId, handle);
+  }
+
+  private applyObservedApprovals(state: ServerState, current: ReadonlySet<string>): void {
+    if (state.expected === null) return;
+    const now = this.now();
+    state.pendingMutations = state.pendingMutations.filter((entry) => {
+      if (entry.expiresAt <= now) return false;
+      if (current.has(entry.adminId) !== (entry.action === 'add')) return true;
+      if (entry.action === 'add') state.expected!.add(entry.adminId);
+      else state.expected!.delete(entry.adminId);
+      return false;
+    });
   }
 
   /** Returns a copy of the expected admin-list snapshot, or undefined before a baseline exists. */
@@ -413,6 +515,7 @@ export class AdminGuard {
   private async processAdminListDiff(
     payload: ServerAdminListDiffEvent,
     eventSeq: number,
+    cancelled = false,
   ): Promise<void> {
     const state = this.servers.get(payload.serverId);
     if (!state) return;
@@ -464,6 +567,7 @@ export class AdminGuard {
       unauthorizedAdded,
       unauthorizedRemoved,
       now,
+      cancelled,
     );
 
     const base = {
@@ -481,28 +585,34 @@ export class AdminGuard {
     };
 
     for (const id of unauthorizedAdded) {
-      if (!this.running || this.runId !== runId) return;
       const rollback = rollbacks.get(id) ?? skippedReport(false, 'ambiguous_state');
-      await this.sendAlert({
-        ...base,
-        kind: 'unauthorized_admin_add',
-        adminId: id,
-        adminName: null,
-        action: 'admin_add',
-        rollback,
-      });
+      if ((!this.running || this.runId !== runId) && !rollback.attempted) continue;
+      await this.sendAlert(
+        {
+          ...base,
+          kind: 'unauthorized_admin_add',
+          adminId: id,
+          adminName: null,
+          action: 'admin_add',
+          rollback,
+        },
+        rollback.attempted,
+      );
     }
     for (const id of unauthorizedRemoved) {
-      if (!this.running || this.runId !== runId) return;
       const rollback = rollbacks.get(id) ?? skippedReport(false, 'ambiguous_state');
-      await this.sendAlert({
-        ...base,
-        kind: 'unauthorized_admin_remove',
-        adminId: id,
-        adminName: null,
-        action: 'admin_remove',
-        rollback,
-      });
+      if ((!this.running || this.runId !== runId) && !rollback.attempted) continue;
+      await this.sendAlert(
+        {
+          ...base,
+          kind: 'unauthorized_admin_remove',
+          adminId: id,
+          adminName: null,
+          action: 'admin_remove',
+          rollback,
+        },
+        rollback.attempted,
+      );
     }
   }
 
@@ -512,6 +622,7 @@ export class AdminGuard {
     unauthorizedAdded: readonly string[],
     unauthorizedRemoved: readonly string[],
     now: number,
+    cancelled = false,
   ): Promise<Map<string, AdminGuardRollbackReport>> {
     const reports = new Map<string, AdminGuardRollbackReport>();
     const runId = this.runId;
@@ -526,6 +637,10 @@ export class AdminGuard {
 
     if (!enabled) {
       fillSkipped(skippedReport(false, 'disabled'));
+      return reports;
+    }
+    if (cancelled) {
+      fillSkipped(skippedReport(true, 'cancelled'));
       return reports;
     }
 
@@ -555,8 +670,6 @@ export class AdminGuard {
       return reports;
     }
 
-    state.lastRollbackAtMs = now;
-
     const targets: { id: string; command: string; unauthorized: 'add' | 'remove' }[] = [
       ...unauthorizedAdded.map((id) => ({
         id,
@@ -570,6 +683,7 @@ export class AdminGuard {
       })),
     ];
 
+    let started = false;
     for (const target of targets) {
       if (
         !this.running ||
@@ -595,17 +709,12 @@ export class AdminGuard {
         continue;
       }
       const currentAdmins = normalizeIdSet(current.admins);
+      this.applyObservedApprovals(state, currentAdmins);
       const stillUnauthorized =
         target.unauthorized === 'add'
           ? currentAdmins.has(target.id) && !state.expected.has(target.id)
           : !currentAdmins.has(target.id) && state.expected.has(target.id);
-      const approvedSinceDiff = state.pendingMutations.some(
-        (entry) =>
-          entry.action === target.unauthorized &&
-          entry.adminId === target.id &&
-          entry.expiresAt > this.now(),
-      );
-      if (!stillUnauthorized || approvedSinceDiff) {
+      if (!stillUnauthorized) {
         reports.set(
           target.id,
           skippedReport(true, 'ambiguous_state', [
@@ -622,6 +731,10 @@ export class AdminGuard {
         continue;
       }
       try {
+        if (!started) {
+          state.lastRollbackAtMs = this.now();
+          started = true;
+        }
         const response = await this.manager.send(payload.serverId, target.command);
         if (isAdminGuardCommandFailureResponse(response)) {
           const error = `RCON rejected ${target.command}: ${response.trim() || 'empty response'}`;
@@ -904,8 +1017,8 @@ export class AdminGuard {
     }
   }
 
-  private async sendAlert(alert: AdminGuardAlert): Promise<void> {
-    if (!this.running) return;
+  private async sendAlert(alert: AdminGuardAlert, attemptedCommand = false): Promise<void> {
+    if (!this.running && !attemptedCommand) return;
     try {
       await this.alertSink(alert);
     } catch (error) {
