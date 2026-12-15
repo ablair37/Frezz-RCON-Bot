@@ -109,7 +109,7 @@ describe('whitelist decisions across asynchronous changes', () => {
     const task = h.service.handleLogin(h.login);
     await h.service.addPlayer('eu', A);
     read.resolve(old);
-    expect((await task).action).toBe('ignored');
+    expect((await task).action).toBe('whitelisted');
     expect(h.manager.send).not.toHaveBeenCalled();
   });
   it('does not dispatch during an unfinished mutation and isolates other servers', async () => {
@@ -138,5 +138,79 @@ describe('whitelist decisions across asynchronous changes', () => {
     h.online.set('eu', [{ ...player(A), joinedAt: new Date('2026-12-14T13:00:00Z') }]);
     expect((await h.service.handleLogin(h.login)).action).toBe('ignored');
     expect(h.manager.send).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'does not start kicks after stop during an enable write (restart=%s)',
+    async (restart) => {
+      const h = harness();
+      h.service.start();
+      const original = h.store.setEnabled.bind(h.store);
+      const write = deferred<void>();
+      vi.spyOn(h.store, 'setEnabled').mockImplementationOnce(async (...args) => {
+        await write.promise;
+        return original(...args);
+      });
+      const enabling = h.service.enableServer('eu', { kickOnline: true });
+      h.service.stop();
+      if (restart) h.service.start();
+      write.resolve();
+      expect((await enabling).enforcement?.checked).toBe(0);
+      expect(h.manager.send).not.toHaveBeenCalled();
+      h.service.stop();
+    },
+  );
+
+  it('retains the lifecycle captured before a toggle reads its current state', async () => {
+    const h = harness();
+    await h.service.disableServer('eu');
+    const old = await h.store.get('eu');
+    const read = deferred<typeof old>();
+    vi.spyOn(h.store, 'get').mockReturnValueOnce(read.promise);
+    h.service.start();
+    const toggling = h.service.toggleServer('eu', { kickOnline: true });
+    h.service.stop();
+    h.service.start();
+    read.resolve(old);
+    expect((await toggling).enforcement?.checked).toBe(0);
+    expect(h.manager.send).not.toHaveBeenCalled();
+    h.service.stop();
+  });
+
+  it('rechecks a login invalidated by allowing a different player', async () => {
+    const h = harness();
+    const old = await h.store.get('eu');
+    const read = deferred<typeof old>();
+    const get = vi.spyOn(h.store, 'get').mockReturnValueOnce(read.promise);
+    const task = h.service.handleLogin(h.login);
+    await h.service.addPlayer('eu', B);
+    read.resolve(old);
+    expect((await task).action).toBe('kicked');
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(h.manager.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds repeated invalidation instead of looping indefinitely', async () => {
+    const h = harness();
+    const original = h.store.get.bind(h.store);
+    const get = vi.spyOn(h.store, 'get').mockImplementation(async (id) => {
+      const old = await original(id);
+      await h.service.addPlayer('eu', B);
+      return old;
+    });
+    expect((await h.service.handleLogin(h.login)).action).toBe('ignored');
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(h.manager.send).not.toHaveBeenCalled();
+  });
+
+  it('reports only players actually checked when a batch stops early', async () => {
+    const h = harness();
+    const first = deferred<string>();
+    h.manager.send.mockReturnValueOnce(first.promise);
+    const task = h.service.enforceOnline('eu');
+    await vi.waitFor(() => expect(h.manager.send).toHaveBeenCalledTimes(1));
+    h.service.stop();
+    first.resolve('OK');
+    expect(await task).toMatchObject({ checked: 1, kicked: [A], failed: [] });
   });
 });

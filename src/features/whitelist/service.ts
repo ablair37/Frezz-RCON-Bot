@@ -235,6 +235,14 @@ export class WhitelistService {
     serverId: string,
     options: EnableWhitelistOptions = {},
   ): Promise<EnableResult> {
+    return this.enableAtGeneration(serverId, options, this.generation);
+  }
+
+  private async enableAtGeneration(
+    serverId: string,
+    options: EnableWhitelistOptions,
+    generation: number,
+  ): Promise<EnableResult> {
     const defaults = this.getDefaults(serverId);
     const record = await this.change(serverId, () =>
       this.store.setEnabled(serverId, true, this.clock()),
@@ -244,7 +252,7 @@ export class WhitelistService {
     let enforcement: EnforcementResult | null = null;
     if (shouldKick) {
       try {
-        enforcement = await this.enforceOnline(serverId);
+        enforcement = await this.enforceAtGeneration(serverId, generation);
       } catch (error) {
         this.logger?.error(
           { err: error, serverId },
@@ -281,9 +289,10 @@ export class WhitelistService {
     serverId: string,
     options: EnableWhitelistOptions = {},
   ): Promise<ToggleResult> {
+    const generation = this.generation;
     const next = !(await this.isEnabled(serverId));
     if (next) {
-      const result = await this.enableServer(serverId, options);
+      const result = await this.enableAtGeneration(serverId, options, generation);
       return { enabled: true, ...result };
     }
     const whitelist = await this.disableServer(serverId);
@@ -296,8 +305,15 @@ export class WhitelistService {
    * recorded and never stops the rest.
    */
   async enforceOnline(serverId: string): Promise<EnforcementResult> {
+    return this.enforceAtGeneration(serverId, this.generation);
+  }
+
+  private async enforceAtGeneration(
+    serverId: string,
+    generation: number,
+  ): Promise<EnforcementResult> {
     this.getDefaults(serverId);
-    const generation = this.generation;
+    if (generation !== this.generation) return { serverId, checked: 0, kicked: [], failed: [] };
     const state = await this.getWhitelist(serverId);
     if (!state.enabled) {
       return { serverId, checked: 0, kicked: [], failed: [] };
@@ -320,10 +336,12 @@ export class WhitelistService {
     }));
     const kicked: string[] = [];
     const failed: EnforcementResult['failed'] = [];
+    let checked = 0;
 
     for (const player of online) {
       if (generation !== this.generation) break;
       const result = await this.checkPlayer(serverId, player, generation);
+      checked += 1;
       if (result.action === 'kicked') kicked.push(result.playFabId);
       else if (result.action === 'failed')
         failed.push({ playFabId: result.playFabId, error: result.error });
@@ -332,10 +350,10 @@ export class WhitelistService {
     }
 
     this.logger?.info(
-      { serverId, checked: online.length, kicked: kicked.length, failed: failed.length },
+      { serverId, checked, kicked: kicked.length, failed: failed.length },
       'Whitelist online enforcement complete',
     );
-    return { serverId, checked: online.length, kicked, failed };
+    return { serverId, checked, kicked, failed };
   }
 
   /** Handles a ServerManager `login` event. Never throws: failures allow the player (fail open). */
@@ -354,6 +372,7 @@ export class WhitelistService {
     serverId: string,
     player: OnlinePlayer,
     generation: number,
+    retries = 2,
   ): Promise<LoginCheckResult> {
     const rawId = player.playFabId;
     const revision = this.revisions.get(serverId) ?? 0;
@@ -369,12 +388,14 @@ export class WhitelistService {
       );
       return { action: 'failed', playFabId: rawId, error: message };
     }
+    if (generation !== this.generation) return { action: 'ignored' };
     if (
-      generation !== this.generation ||
       revision !== (this.revisions.get(serverId) ?? 0) ||
       (this.pendingWrites.get(serverId) ?? 0) > 0
     ) {
-      return { action: 'ignored' };
+      return retries > 0
+        ? this.checkPlayer(serverId, player, generation, retries - 1)
+        : { action: 'ignored' };
     }
     if (!state.enabled) {
       return { action: 'disabled' };

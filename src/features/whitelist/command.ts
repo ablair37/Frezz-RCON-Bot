@@ -39,6 +39,7 @@ function formatEnforcement(result: EnforcementResult): string {
   const parts = [
     `Checked ${result.checked} online player${result.checked === 1 ? '' : 's'}`,
     `kicked ${result.kicked.length}`,
+    `${result.checked - result.kicked.length - result.failed.length} skipped`,
   ];
   if (result.failed.length > 0) {
     parts.push(`${result.failed.length} failed (see logs)`);
