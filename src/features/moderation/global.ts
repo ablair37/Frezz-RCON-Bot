@@ -1,6 +1,6 @@
 import type { PunishmentType } from '../../db/models/index.js';
 import { PunishmentModel } from '../../db/models/index.js';
-import type { SendOptions } from '../../rcon/index.js';
+import { RconTimeoutError, type SendOptions } from '../../rcon/index.js';
 import type {
   AdminInput,
   ExpectedEchoInput,
@@ -42,7 +42,6 @@ export interface GlobalServerConfig {
   id: string;
   name: string;
   ignoreGlobalPunishments?: boolean;
-  rcon?: { commandTimeoutMs?: number };
 }
 
 export interface GlobalPunishmentConfig {
@@ -86,6 +85,11 @@ export interface ServerResult {
   skipReason?: SkipReason;
   /** Server reply or error text (trimmed, at most 300 characters). */
   detail?: string;
+  /**
+   * Set on a `timeout` when the command was already sent but no reply arrived in time: the
+   * punishment may have applied. Absent when the deadline passed before anything was sent.
+   */
+  uncertain?: true;
 }
 
 export interface GlobalResult {
@@ -93,9 +97,16 @@ export interface GlobalResult {
   playFabId: string;
   results: ServerResult[];
   succeeded: number;
+  /** Failures and timeouts (including uncertain ones). */
   failed: number;
+  /** Timeouts after the command was sent (may have applied); a subset of `failed`. */
+  uncertain: number;
   skipped: number;
-  /** Whether the single GLOBAL punishment row was written (only when at least one server succeeded). */
+  /**
+   * Whether the single GLOBAL punishment row was written. It is written when at least one
+   * server confirmed, or when a command was sent with an uncertain outcome (its echo was
+   * already registered, so the server broadcast would otherwise go unlogged).
+   */
   recorded: boolean;
 }
 
@@ -177,18 +188,43 @@ export function outlasts(existing: ActiveUntil, newEnd: ActiveUntil): boolean {
 }
 
 class TimeoutError extends Error {
-  constructor(ms: number) {
-    super(`timed out after ${ms}ms`);
+  constructor(
+    ms: number,
+    readonly dispatched: boolean,
+  ) {
+    super(
+      dispatched
+        ? `no reply within ${ms}ms (sent; it may have applied)`
+        : `timed out after ${ms}ms before sending`,
+    );
     this.name = 'TimeoutError';
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+/**
+ * Per-server attempt state shared between the outer deadline and the work. Once `expired` is
+ * set the work must not dispatch; `dispatched` tells a timeout whether the command already left.
+ */
+interface Attempt {
+  expired: boolean;
+  dispatched: boolean;
+}
+
+/**
+ * Stops waiting after `ms` and marks the attempt expired. It never cancels an RCON command that
+ * is already in flight (that is the RCON client's own `commandTimeoutMs`, and an in-flight
+ * timeout there drops the connection), it only stops waiting for it.
+ */
+function withDeadline<T>(work: (attempt: Attempt) => Promise<T>, ms: number): Promise<T> {
+  const attempt: Attempt = { expired: false, dispatched: false };
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new TimeoutError(ms)), ms);
+    timer = setTimeout(() => {
+      attempt.expired = true;
+      reject(new TimeoutError(ms, attempt.dispatched));
+    }, ms);
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([work(attempt), timeout]).finally(() => clearTimeout(timer));
 }
 
 async function mapLimited<T, R>(
@@ -223,8 +259,10 @@ const noopLogger: ModerationLogger = { warn: () => undefined, error: () => undef
  *   skipped, so a retry queue can pick them up later).
  * - Never lifts an existing punishment first, so a failed apply can't lose a temporary ban; with
  *   an `activeLookup`, a ban or mute is not sent where a longer one is already active.
- * - Checks every RCON reply and reports a result per server. One GLOBAL row is recorded when at
- *   least one server applied it.
+ * - Checks every RCON reply (explicit success only) and reports a result per server. One GLOBAL
+ *   row is recorded when at least one server confirmed it or a sent command timed out.
+ * - The per-server deadline stops waiting but never shortens the RCON client's own command
+ *   timeout; work that misses the deadline before sending never sends afterwards.
  */
 export class GlobalPunishmentService {
   private readonly config: GlobalPunishmentConfig;
@@ -268,7 +306,8 @@ export class GlobalPunishmentService {
     });
     const summary = summarize(input.type, playFabId, results);
 
-    if (summary.succeeded > 0) {
+    // An uncertain send counts: its echo is registered, so its broadcast would not be logged.
+    if (summary.succeeded > 0 || summary.uncertain > 0) {
       try {
         await this.recorder.recordPunishment({
           playerId: playFabId,
@@ -354,13 +393,27 @@ export class GlobalPunishmentService {
         return { ...base, outcome: 'skipped', skipReason: 'disconnected' } as const;
       }
       try {
-        return await withTimeout(
-          this.applyOnServer(server, job, command, newEnd),
+        return await withDeadline(
+          (attempt) => this.applyOnServer(server, job, command, newEnd, attempt),
           this.perServerTimeoutMs,
         );
       } catch (error) {
         if (error instanceof TimeoutError) {
-          return { ...base, outcome: 'timeout', detail: error.message } as const;
+          return {
+            ...base,
+            outcome: 'timeout',
+            detail: error.message,
+            ...(error.dispatched ? { uncertain: true } : {}),
+          } as const;
+        }
+        if (error instanceof RconTimeoutError) {
+          // The RCON client's own command timeout: the command was sent, the reply never came.
+          return {
+            ...base,
+            outcome: 'timeout',
+            detail: detailOf(messageOf(error)),
+            uncertain: true,
+          } as const;
         }
         return { ...base, outcome: 'failed', detail: detailOf(messageOf(error)) } as const;
       }
@@ -377,6 +430,7 @@ export class GlobalPunishmentService {
     },
     command: string,
     newEnd: ActiveUntil,
+    attempt: Attempt,
   ): Promise<ServerResult> {
     const base = { serverId: server.id, serverName: server.name };
     if (this.activeLookup && (job.action === 'ban' || job.action === 'mute')) {
@@ -386,6 +440,8 @@ export class GlobalPunishmentService {
         return { ...base, outcome: 'skipped', skipReason };
       }
     }
+    // The caller already reported a timeout for this server: never send a late, unaudited command.
+    if (attempt.expired) throw new TimeoutError(this.perServerTimeoutMs, false);
     try {
       this.recorder.registerExpectedEcho({
         serverId: server.id,
@@ -399,11 +455,9 @@ export class GlobalPunishmentService {
         'Could not register expected echo; the server broadcast may be logged separately',
       );
     }
-    const timeoutMs = Math.min(
-      server.rcon?.commandTimeoutMs ?? this.perServerTimeoutMs,
-      this.perServerTimeoutMs,
-    );
-    const reply = await this.manager.send(server.id, command, { timeoutMs });
+    attempt.dispatched = true;
+    // No `timeoutMs` override: the per-server deadline only stops waiting (see `withDeadline`).
+    const reply = await this.manager.send(server.id, command);
     const text = typeof reply === 'string' ? reply : '';
     if (isPunishmentFailureResponse(text)) {
       return {
@@ -452,6 +506,7 @@ function summarize(
     results,
     succeeded: results.filter((r) => r.outcome === 'ok').length,
     failed: results.filter((r) => r.outcome === 'failed' || r.outcome === 'timeout').length,
+    uncertain: results.filter((r) => r.uncertain === true).length,
     skipped: results.filter((r) => r.outcome === 'skipped').length,
     recorded: false,
   };
@@ -490,7 +545,9 @@ export function formatGlobalResult(result: GlobalResult): string {
         : r.outcome === 'skipped'
           ? skip[r.skipReason ?? 'disconnected']
           : r.outcome === 'timeout'
-            ? 'timed out'
+            ? r.uncertain
+              ? 'timed out after sending (may have applied)'
+              : 'timed out'
             : `failed${r.detail ? `: ${r.detail}` : ''}`;
     lines.push(`- ${r.serverName}: ${status}`);
   }

@@ -12,6 +12,7 @@ import {
   type GlobalPunishmentRecorder,
   type GlobalServerManagerLike,
 } from './global.js';
+import { RconTimeoutError, type SendOptions } from '../../rcon/index.js';
 import type { RecordPunishmentInput } from './types.js';
 
 const PLAYER = 'aabbccddeeff0011';
@@ -40,12 +41,12 @@ function setup(
     cfg?: GlobalPunishmentConfig;
   } = {},
 ) {
-  const sent: { serverId: string; command: string }[] = [];
+  const sent: { serverId: string; command: string; options?: SendOptions }[] = [];
   const records: RecordPunishmentInput[] = [];
   const echoes: unknown[] = [];
   const manager: GlobalServerManagerLike = {
-    send: (serverId, command) => {
-      sent.push({ serverId, command });
+    send: (serverId, command, options) => {
+      sent.push({ serverId, command, ...(options ? { options } : {}) });
       return opts.reply ? opts.reply(serverId, command) : Promise.resolve(OK);
     },
     getServerState: (serverId) => ({ connected: !(opts.disconnected ?? []).includes(serverId) }),
@@ -118,10 +119,13 @@ describe('GlobalPunishmentService.apply', () => {
     });
     const byId = Object.fromEntries(result.results.map((r) => [r.serverId, r]));
     expect(byId.eu1).toMatchObject({ outcome: 'failed', detail: 'Player not found' });
-    expect(byId.eu2).toMatchObject({ outcome: 'timeout' });
+    // eu2 was sent the command but never answered: it may have applied.
+    expect(byId.eu2).toMatchObject({ outcome: 'timeout', uncertain: true });
     expect(byId.na2).toMatchObject({ outcome: 'skipped', skipReason: 'disconnected' });
-    expect(result).toMatchObject({ succeeded: 0, failed: 2, skipped: 2, recorded: false });
-    expect(t.records).toEqual([]);
+    expect(result).toMatchObject({ succeeded: 0, failed: 2, uncertain: 1, skipped: 2 });
+    // The echo for eu2 was registered, so the audit row is still written for the uncertain send.
+    expect(result.recorded).toBe(true);
+    expect(t.records).toHaveLength(1);
   });
 
   it('runs servers in parallel up to maxConcurrency', async () => {
@@ -266,6 +270,72 @@ describe('GlobalPunishmentService.apply', () => {
     expect(t.sent.map((s) => s.serverId).sort()).toEqual(['eu2', 'na2']);
   });
 
+  it('maps an RCON command timeout to timeout (uncertain), not failed', async () => {
+    const t = setup({
+      reply: (serverId, command) =>
+        serverId === 'eu1'
+          ? Promise.reject(new RconTimeoutError(`Command "${command}" timed out after 10ms`))
+          : Promise.resolve(OK),
+    });
+    const result = await t.service.apply({
+      type: 'globalban',
+      playFabId: PLAYER,
+      durationMinutes: 5,
+      admin: ADMIN,
+    });
+    expect(result.results.find((r) => r.serverId === 'eu1')).toMatchObject({
+      outcome: 'timeout',
+      uncertain: true,
+    });
+  });
+
+  it('never overrides the RCON client command timeout (that would drop the connection)', async () => {
+    // A real ServerConfig carries its own RCON command timeout; it must be left alone.
+    const server = { id: 'eu1', name: 'EU 1', rcon: { commandTimeoutMs: 10_000 } };
+    const t = setup({
+      cfg: {
+        ...config,
+        servers: [server],
+        globalPunishments: { perServerTimeoutMs: 50 },
+      },
+    });
+    await t.service.apply({
+      type: 'globalban',
+      playFabId: PLAYER,
+      durationMinutes: 5,
+      admin: ADMIN,
+    });
+    expect(t.sent).toHaveLength(1);
+    expect(t.sent[0]?.options?.timeoutMs).toBeUndefined();
+  });
+
+  it('never dispatches after the per-server deadline when preflight was slow', async () => {
+    let resolveLookup!: (value: null) => void;
+    const lookup: ActivePunishmentLookup = {
+      activeUntil: () =>
+        new Promise((resolve) => {
+          resolveLookup = resolve;
+        }),
+    };
+    const t = setup({
+      activeLookup: lookup,
+      cfg: { ...config, servers: [{ id: 'eu1', name: 'EU 1' }] },
+    });
+    const result = await t.service.apply({
+      type: 'globalban',
+      playFabId: PLAYER,
+      durationMinutes: 5,
+      admin: ADMIN,
+    });
+    expect(result.results[0]).toMatchObject({ outcome: 'timeout' });
+    expect(result.results[0]?.uncertain).toBeUndefined();
+    expect(result).toMatchObject({ succeeded: 0, uncertain: 0, recorded: false });
+    resolveLookup(null);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(t.sent).toEqual([]);
+    expect(t.echoes).toEqual([]);
+  });
+
   it('treats empty, rejected and unconfirmed replies as failures and records nothing', async () => {
     const replies: Record<string, string> = {
       eu1: '',
@@ -397,6 +467,7 @@ describe('helpers', () => {
       playFabId: ID,
       succeeded: 1,
       failed: 1,
+      uncertain: 0,
       skipped: 1,
       recorded: true,
       results: [
