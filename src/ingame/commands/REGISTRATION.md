@@ -9,11 +9,12 @@ registerDefaultInGameCommands(router, {
   manager,
   killstreaks: tracker,
   requestAdmin: { config, resolveWebhookUrl },
+  moderation: { punishments, config, getEchoAdmin, checkLimits },
   link: { service: playerLinks, sendPrivate },
 });
 ```
 
-This installs `timeleft`, `requestadmin` (and its aliases), `killstreak`, `topkillstreak`, and `link`. The router still enforces server command allow-lists, live admin authorization, and throttling. The shared tracker and canonical link service must be the same instances used elsewhere in the application. Startup construction and teardown belong to issue #108.
+This installs `timeleft`, `requestadmin` (and its aliases), `killstreak`, `topkillstreak`, `link`, and the merged moderation commands `ban`, `kick`, `mute`, `unban`, `unmute`, `kill`. The router still enforces server command allow-lists, live admin authorization, and throttling. The shared tracker, punishment service, full server manager, and canonical link service must be the same instances used elsewhere in the application. Pass the real ban-limit adapter and bot echo identity through the moderation options; see `MODERATION.md`. Startup construction and teardown belong to issue #108.
 
 `sendPrivate(serverId, playFabId, message)` must deliver only to the verified calling player. The original bot's `RCONCommandContext.say` is server-wide and is **not** a suitable implementation. No private Mordhau command is assumed here. Without a verified private transport, `link` remains registered but replies that private delivery is unavailable and never issues a verification code. An administrator can use Discord `/link bind` instead. Private transport failures never echo a code into public chat.
 

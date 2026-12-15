@@ -29,6 +29,8 @@ const discordFactories: Record<string, string[]> = {
   createPingCommand: ['ping'],
 };
 const ingameFactories: Record<string, string[]> = {
+  createInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
+  registerInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
   createTimeleftCommand: ['timeleft'],
   createRequestAdminCommand: ['requestadmin'],
   createInGameLinkCommand: ['link'],
@@ -40,6 +42,12 @@ const ingameFactories: Record<string, string[]> = {
     'link',
     'killstreak',
     'topkillstreak',
+    'ban',
+    'kick',
+    'mute',
+    'unban',
+    'unmute',
+    'kill',
   ],
 };
 
@@ -130,9 +138,22 @@ describe('application command coverage', () => {
         },
       },
       {
-        manager: { send: () => Promise.resolve('OK') },
+        manager: {
+          send: () => Promise.resolve('OK'),
+          getOnlinePlayers: () => [],
+          getServerState: () => ({ connected: true }),
+          isLiveAdmin: () => false,
+        },
         killstreaks: new KillstreakTracker({ servers: [] }),
         requestAdmin: { config: { servers: [] }, resolveWebhookUrl: () => Promise.resolve(null) },
+        moderation: {
+          config: { servers: [] },
+          getEchoAdmin: () => ({ source: 'unknown', name: 'RCON' }),
+          punishments: {
+            recordPunishment: () => Promise.reject(new Error('registration must not audit')),
+            registerExpectedEcho: () => () => {},
+          },
+        },
       },
     );
     for (const [factory, names] of Object.entries(ingameFactories)) {

@@ -5,8 +5,10 @@ import { KillstreakTracker } from '../../features/killstreaks/index.js';
 import { InGameCommandRouter } from '../router.js';
 import { registerDefaultInGameCommands } from './defaults.js';
 import type { InGameLinkOptions } from './link.js';
+import type { InGameModerationOptions } from './moderation.js';
 
 const PLAYER = 'AABBCCDDEEFF0011';
+const TARGET = 'BBBBCCCCDDDDEEEE';
 const CODE = '1234-ABCD';
 function harness(options: { admin?: boolean; privateDelivery?: boolean; enabled?: string[] } = {}) {
   const service = createPlayerLinkService({
@@ -18,9 +20,17 @@ function harness(options: { admin?: boolean; privateDelivery?: boolean; enabled?
   const send = vi
     .fn<(serverId: string, command: string) => Promise<string>>()
     .mockImplementation((_id, command) =>
-      Promise.resolve(command === 'getmatchduration' ? '45' : 'OK'),
+      Promise.resolve(command === 'getmatchduration' ? '45' : 'Command processed successfully.'),
     );
-  const manager = { send, isLiveAdmin: () => options.admin ?? true };
+  const manager = {
+    send,
+    isLiveAdmin: () => options.admin ?? true,
+    getOnlinePlayers: () => [{ playFabId: TARGET, name: 'Target' }],
+    getServerState: () => ({ connected: true }),
+  };
+  const recordPunishment = vi
+    .fn<InGameModerationOptions['punishments']['recordPunishment']>()
+    .mockResolvedValue({} as never);
   const router = new InGameCommandRouter({
     manager,
     config: {
@@ -34,6 +44,12 @@ function harness(options: { admin?: boolean; privateDelivery?: boolean; enabled?
             'killstreak',
             'topkillstreak',
             'link',
+            'kick',
+            'ban',
+            'mute',
+            'unban',
+            'unmute',
+            'kill',
           ],
         },
       ],
@@ -50,6 +66,11 @@ function harness(options: { admin?: boolean; privateDelivery?: boolean; enabled?
       resolveWebhookUrl: () => Promise.resolve(null),
     },
     link: { service, ...(options.privateDelivery === false ? {} : { sendPrivate }) },
+    moderation: {
+      config: { servers: [{ id: 'eu', name: 'Europe' }], banLimits: { enabled: false } },
+      punishments: { recordPunishment, registerExpectedEcho: () => () => {} },
+      getEchoAdmin: () => ({ source: 'unknown', name: 'RCON' }),
+    },
   });
   const dispatch = (message: string) =>
     router.handleChatEvent({
@@ -64,10 +85,30 @@ function harness(options: { admin?: boolean; privateDelivery?: boolean; enabled?
         raw: `Chat: ${PLAYER}, Player, (ALL) ${message}`,
       },
     });
-  return { dispatch, send, sendPrivate, service, issue };
+  return { dispatch, send, sendPrivate, service, issue, recordPunishment };
 }
 
 describe('default in-game command registration', () => {
+  it.each(['kick', 'ban', 'mute', 'unban', 'unmute', 'kill'])(
+    'routes %s through the shared moderation adapter',
+    async (action) => {
+      const h = harness();
+      const duration = ['ban', 'mute'].includes(action) ? ' -d 5' : '';
+      expect(await h.dispatch(`!${action} ${TARGET}${duration}`)).toMatchObject({
+        status: 'handled',
+        command: action,
+      });
+      expect(h.recordPunishment).toHaveBeenCalledWith(
+        expect.objectContaining({ playerId: TARGET, type: action, serverId: 'eu' }),
+      );
+    },
+  );
+  it('retains live admin enforcement on registered moderation commands', async () => {
+    const h = harness({ admin: false });
+    expect(await h.dispatch(`!kick ${TARGET}`)).toMatchObject({ status: 'not_admin' });
+    expect(h.recordPunishment).not.toHaveBeenCalled();
+    expect(h.send.mock.calls.every(([, command]) => !command.startsWith('kick '))).toBe(true);
+  });
   it.each(['timeleft', 'requestadmin', 'killstreak', 'topkillstreak'])(
     'dispatches %s through the real router',
     async (name) => {
