@@ -63,11 +63,26 @@ class MemoryStore implements ModerationStore {
     };
     this.nextId += 1;
     this.punishments.push(stored);
+    this.pending.add(idempotencyKey);
     return Promise.resolve({ inserted: true, punishment: stored });
   }
 
-  deletePunishment(idempotencyKey: string): Promise<void> {
-    this.punishments = this.punishments.filter((p) => p.idempotencyKey !== idempotencyKey);
+  /** Keys whose AdminAction count is still pending (mirrors `adminActionPending`). */
+  pending = new Set<string>();
+  failNextRelease = false;
+
+  claimAdminAction(idempotencyKey: string): Promise<boolean> {
+    return Promise.resolve(this.pending.delete(idempotencyKey));
+  }
+
+  releaseAdminAction(idempotencyKey: string): Promise<void> {
+    if (this.failNextRelease) {
+      this.failNextRelease = false;
+      return Promise.reject(new Error('release failed'));
+    }
+    if (this.punishments.some((p) => p.idempotencyKey === idempotencyKey)) {
+      this.pending.add(idempotencyKey);
+    }
     return Promise.resolve();
   }
 
@@ -427,6 +442,28 @@ describe('PunishmentService validation', () => {
   });
 });
 
+describe('PunishmentService broadcast durations', () => {
+  it.each([
+    { label: 'fractional', input: 1.5, stored: 2 },
+    { label: 'sub-minute', input: 0.4, stored: 1 },
+    { label: 'negative', input: -5, stored: undefined },
+    { label: 'unparseable', input: null, stored: undefined },
+    { label: 'permanent', input: 0, stored: 0 },
+  ])('records a $label broadcast duration instead of dropping it', async ({ input, stored }) => {
+    const { service, store, webhookCalls } = createHarness();
+    const result = await service.handlePunishmentBroadcast(
+      'eu_1',
+      broadcastEvent({ durationMinutes: input }),
+    );
+    await service.flush();
+    expect(result.suppressed).toBe(false);
+    expect(store.punishments).toHaveLength(1);
+    expect(store.punishments[0]?.durationMinutes).toBe(stored);
+    const kinds = webhookCalls.map((call) => call.kind);
+    expect(kinds.includes('permanentBan')).toBe(stored === 0);
+  });
+});
+
 describe('PunishmentService echo deduplication', () => {
   it('suppresses a registered bot echo once and logs a later independent action', async () => {
     let now = BASE_TIME;
@@ -753,9 +790,15 @@ describe('PunishmentService webhooks and reports', () => {
     expect(calls2.map((call) => call.kind)).toEqual(['report']);
 
     const { service: service3, webhookCalls: calls3 } = createHarness();
-    await service3.recordPunishment(baseInput({ type: 'globalban', durationMinutes: null }));
+    await service3.recordPunishment(baseInput({ type: 'globalban', durationMinutes: 0 }));
     await service3.flush();
     expect(calls3.map((call) => call.kind)).toEqual(['report', 'permanentBan']);
+
+    // A missing/unknown ban duration is not proof of a permanent ban.
+    const { service: service5, webhookCalls: calls5 } = createHarness();
+    await service5.recordPunishment(baseInput({ type: 'ban', durationMinutes: null }));
+    await service5.flush();
+    expect(calls5.map((call) => call.kind)).toEqual(['report']);
 
     const { service: service4, webhookCalls: calls4 } = createHarness();
     await service4.recordPunishment(baseInput({ type: 'mute', durationMinutes: 0 }));
@@ -790,13 +833,14 @@ describe('PunishmentService webhooks and reports', () => {
     expect(file?.name).toBe(`history-${PLAYER_ID}.md`);
     expect(file?.contentType).toBe('text/markdown');
     const text = file?.data.toString('utf8') ?? '';
-    expect(text).toContain('new-reason');
+    // History lists prior offences only, not the punishment being reported.
+    expect(text).not.toContain('new-reason');
     expect(text).toContain('old-reason-0');
     expect(text).toContain('old-reason-11');
     const historyField =
       payload.embeds[0]?.fields.find((field) => field.name === 'History')?.value ?? '';
     expect(historyField.length).toBeLessThanOrEqual(1024);
-    expect(historyField).toContain('13 entries');
+    expect(historyField).toContain('12 entries');
     expect(historyField).toContain('Full history attached');
   });
 
@@ -1058,23 +1102,68 @@ describe('PunishmentService history and idempotency', () => {
     expect(webhookCalls.filter((call) => call.kind === 'report')).toHaveLength(3);
   });
 
-  it('rolls back an inserted punishment when AdminAction fails so a retry repairs both writes and report', async () => {
+  it('keeps the punishment when AdminAction fails so a retry finishes the count and report', async () => {
     const { service, store, webhookCalls } = createHarness();
     store.failNextIncrement = true;
     await expect(
       service.recordPunishment(baseInput({ idempotencyKey: 'retry-key' })),
     ).rejects.toThrow('admin action write failed');
-    expect(store.punishments).toHaveLength(0);
+    // The ban already happened on the server, so its record is never deleted.
+    expect(store.punishments).toHaveLength(1);
     expect(store.adminActions.size).toBe(0);
 
     const retry = await service.recordPunishment(baseInput({ idempotencyKey: 'retry-key' }));
-    expect(retry.duplicate).toBe(false);
+    expect(retry.duplicate).toBe(true);
     expect(retry.adminActionRecorded).toBe(true);
     await service.flush();
     expect(store.punishments).toHaveLength(1);
-    expect(store.adminActions.size).toBe(1);
     expect([...store.adminActions.values()][0]?.count).toBe(1);
     expect(webhookCalls).toHaveLength(1);
+
+    // Further retries are plain duplicates: no second count or report.
+    const again = await service.recordPunishment(baseInput({ idempotencyKey: 'retry-key' }));
+    await service.flush();
+    expect(again).toMatchObject({ duplicate: true, adminActionRecorded: false });
+    expect([...store.adminActions.values()][0]?.count).toBe(1);
+    expect(webhookCalls).toHaveLength(1);
+  });
+
+  it('never deletes a row a concurrent retry was told exists', async () => {
+    const { service, store } = createHarness();
+    const gate = createDeferred<void>();
+    const original = store.incrementAdminAction.bind(store);
+    let first = true;
+    store.incrementAdminAction = async (input) => {
+      if (first) {
+        first = false;
+        await gate.promise;
+        throw new Error('admin action write failed');
+      }
+      return original(input);
+    };
+    const a = service.recordPunishment(baseInput({ idempotencyKey: 'race-key' }));
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const b = await service.recordPunishment(baseInput({ idempotencyKey: 'race-key' }));
+    expect(b).toMatchObject({ duplicate: true, adminActionRecorded: false });
+    gate.resolve();
+    await expect(a).rejects.toThrow('admin action write failed');
+    expect(store.punishments).toHaveLength(1);
+
+    // A later retry still completes the missing count.
+    const c = await service.recordPunishment(baseInput({ idempotencyKey: 'race-key' }));
+    expect(c.adminActionRecorded).toBe(true);
+    expect([...store.adminActions.values()][0]?.count).toBe(1);
+  });
+
+  it('surfaces the original error when re-marking the count as pending also fails', async () => {
+    const { service, store } = createHarness();
+    store.failNextIncrement = true;
+    store.failNextRelease = true;
+    await expect(
+      service.recordPunishment(baseInput({ idempotencyKey: 'double-fail' })),
+    ).rejects.toThrow('admin action write failed');
+    expect(store.punishments).toHaveLength(1);
   });
 
   it('scopes report history query to the target and preserves stored source data', async () => {

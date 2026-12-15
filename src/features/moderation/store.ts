@@ -30,7 +30,8 @@ function idToString(value: unknown): string | undefined {
 }
 
 function toPersistedPunishment(doc: Punishment & { _id?: unknown }): PersistedPunishment {
-  const { _id, ...rest } = doc;
+  // `adminActionPending` is internal bookkeeping, never part of history/report output.
+  const { _id, adminActionPending: _pending, ...rest } = doc;
   const id = idToString(_id);
   return id !== undefined ? { ...rest, id } : rest;
 }
@@ -38,11 +39,11 @@ function toPersistedPunishment(doc: Punishment & { _id?: unknown }): PersistedPu
 /** Mongoose-backed moderation store using the canonical Punishment/AdminAction models. */
 export class MongoModerationStore implements ModerationStore {
   async persistPunishment(input: PersistPunishmentInput): Promise<PersistPunishmentResult> {
-    const { idempotencyKey, ...record } = input;
+    const { idempotencyKey, adminActionPending: _ignored, ...record } = input;
     try {
       const result = await PunishmentModel.updateOne(
         { idempotencyKey },
-        { $setOnInsert: { ...record, idempotencyKey } },
+        { $setOnInsert: { ...record, idempotencyKey, adminActionPending: true } },
         { upsert: true },
       );
       if (result.upsertedCount > 0) {
@@ -67,8 +68,19 @@ export class MongoModerationStore implements ModerationStore {
     };
   }
 
-  async deletePunishment(idempotencyKey: string): Promise<void> {
-    await PunishmentModel.deleteOne({ idempotencyKey });
+  async claimAdminAction(idempotencyKey: string): Promise<boolean> {
+    const result = await PunishmentModel.updateOne(
+      { idempotencyKey, adminActionPending: true },
+      { $unset: { adminActionPending: 1 } },
+    );
+    return result.modifiedCount > 0;
+  }
+
+  async releaseAdminAction(idempotencyKey: string): Promise<void> {
+    await PunishmentModel.updateOne(
+      { idempotencyKey, adminActionPending: { $exists: false } },
+      { $set: { adminActionPending: true } },
+    );
   }
 
   async incrementAdminAction(input: AdminActionIncrement): Promise<void> {

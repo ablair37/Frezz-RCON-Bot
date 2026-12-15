@@ -29,6 +29,11 @@ export interface Punishment {
   legacyId?: string;
   /** Optional idempotency key for deduplicating retries and bot-issued echo events. */
   idempotencyKey?: string;
+  /**
+   * True from insert until this punishment's AdminAction count is recorded, so a retry with the
+   * same idempotency key can finish it. Absent (legacy/imported rows) means already recorded.
+   */
+  adminActionPending?: boolean;
 }
 
 const punishmentSchema = new Schema<Punishment>(
@@ -57,6 +62,7 @@ const punishmentSchema = new Schema<Punishment>(
     date: { type: Date, required: true, default: () => new Date() },
     legacyId: { type: String, trim: true },
     idempotencyKey: { type: String, trim: true },
+    adminActionPending: { type: Boolean },
   },
   {
     collection: 'punishments',

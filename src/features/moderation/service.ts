@@ -40,6 +40,7 @@ import {
   isValidSteamId64,
   normalizeDate,
   normalizeDiscordId,
+  normalizeBroadcastDuration,
   normalizeDuration,
   normalizeOptionalText,
   normalizePlatformIds,
@@ -221,12 +222,12 @@ export class PunishmentService {
 
     const idempotencyKey = input.idempotencyKey?.trim() || randomUUID();
     const persisted = await this.store.persistPunishment({ ...record, idempotencyKey });
-    if (!persisted.inserted) {
-      return {
-        duplicate: true,
-        punishment: persisted.punishment,
-        adminActionRecorded: false,
-      };
+    const duplicate = !persisted.inserted;
+    // The punishment row is never deleted once written: the action already happened on the
+    // server. Whoever claims the pending flag (the first call, or a retry after a failed
+    // AdminAction write) records the count and the report exactly once.
+    if (!(await this.store.claimAdminAction(idempotencyKey))) {
+      return { duplicate, punishment: persisted.punishment, adminActionRecorded: false };
     }
 
     const adminAction: AdminActionIncrement = {
@@ -243,18 +244,18 @@ export class PunishmentService {
       await this.store.incrementAdminAction(adminAction);
     } catch (error) {
       try {
-        await this.store.deletePunishment(idempotencyKey);
-      } catch (rollbackError) {
+        await this.store.releaseAdminAction(idempotencyKey);
+      } catch (releaseError) {
         this.logger.error(
-          { event: 'punishment_rollback_failed', errorName: errorName(rollbackError) },
-          'Failed to roll back punishment after AdminAction write failure',
+          { event: 'admin_action_release_failed', errorName: errorName(releaseError) },
+          'Failed to mark punishment AdminAction as pending after write failure',
         );
       }
       throw error;
     }
     this.scheduleReport(persisted.punishment);
     return {
-      duplicate: false,
+      duplicate,
       punishment: persisted.punishment,
       adminActionRecorded: true,
     };
@@ -332,7 +333,7 @@ export class PunishmentService {
       serverId: normalizedServerId,
       serverName: options.serverName,
       type: event.action,
-      durationMinutes: event.durationMinutes,
+      durationMinutes: normalizeBroadcastDuration(event.durationMinutes),
       reason: event.reason,
       admin,
       idempotencyKey: options.idempotencyKey ?? randomUUID(),
@@ -582,8 +583,13 @@ export class PunishmentService {
       let historyTotal = 0;
       try {
         const loaded = await this.loadHistoryForReport(punishment.playFabId);
-        history = loaded.entries;
-        historyTotal = loaded.total;
+        // History is prior offences: leave out the punishment this report is about.
+        const isSelf = (entry: PersistedPunishment): boolean =>
+          (punishment.id !== undefined && entry.id === punishment.id) ||
+          (punishment.idempotencyKey !== undefined &&
+            entry.idempotencyKey === punishment.idempotencyKey);
+        history = loaded.entries.filter((entry) => !isSelf(entry));
+        historyTotal = Math.max(0, loaded.total - (loaded.entries.length - history.length));
       } catch (error) {
         this.logger.warn(
           { event: 'history_query_failed', errorName: errorName(error) },

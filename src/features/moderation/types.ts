@@ -73,7 +73,10 @@ export interface RecordPunishmentInput {
   serverId: string;
   serverName?: string | null;
   type: string;
-  /** Minutes; 0 = permanent; omitted/null for untimed actions. Negative/fractional rejected. */
+  /**
+   * Minutes; 0 = permanent; omitted/null for untimed or unknown. Negative/fractional rejected
+   * (RCON broadcasts are normalized leniently first, see `normalizeBroadcastDuration`).
+   */
   durationMinutes?: number | null;
   reason?: string | null;
   admin: AdminInput;
@@ -137,9 +140,15 @@ export interface HistoryStoreResult {
  * `queryPunishments` must return newest-first deterministic rows before applying limit/offset.
  */
 export interface ModerationStore {
+  /** Inserts with `adminActionPending: true`; never returns that internal flag. */
   persistPunishment(input: PersistPunishmentInput): Promise<PersistPunishmentResult>;
-  /** Used to roll back a newly inserted punishment when the AdminAction write fails. */
-  deletePunishment(idempotencyKey: string): Promise<void>;
+  /**
+   * Atomically clears `adminActionPending` for this key. Returns true only for the single caller
+   * that cleared it, which then records the AdminAction and report exactly once.
+   */
+  claimAdminAction(idempotencyKey: string): Promise<boolean>;
+  /** Sets `adminActionPending` again after a failed AdminAction write so a retry can finish it. */
+  releaseAdminAction(idempotencyKey: string): Promise<void>;
   incrementAdminAction(input: AdminActionIncrement): Promise<void>;
   queryPunishments(query: HistoryStoreQuery): Promise<HistoryStoreResult>;
 }

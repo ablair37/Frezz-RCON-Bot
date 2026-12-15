@@ -15,7 +15,15 @@ export const MAX_HISTORY_EMBED_ENTRIES = 10;
 /** Escapes Discord markdown and neutralizes mention token rendering. */
 export function escapeDiscordText(value: string): string {
   const oneLine = value.replace(/\r?\n/g, ' ');
-  return escapeMarkdown(oneLine)
+  // Masked links (`[text](url)`), headings and list markers render in embed fields, so a
+  // player-chosen name or reason could otherwise become a clickable phishing link.
+  return escapeMarkdown(oneLine, {
+    maskedLink: true,
+    heading: true,
+    bulletedList: true,
+    numberedList: true,
+  })
+    .replace(/\]\(/g, ']\\(')
     .replace(/@(everyone|here)\b/gi, (match) => `@\u200b${match.slice(1)}`)
     .replace(/<([@#][!&]?)(\d+)>/g, '<$1\u200b$2>');
 }
@@ -28,7 +36,8 @@ function truncate(value: string, max: number): string {
 export function formatDuration(type: PunishmentType, durationMinutes?: number | null): string {
   if (durationMinutes === 0) return 'Permanent';
   if (durationMinutes == null) {
-    if (type === 'ban' || type === 'globalban') return 'Permanent';
+    // Permanent is always an explicit 0 (the parser and legacy import both map it to 0).
+    if (type === 'ban' || type === 'globalban') return 'Unknown';
     return 'Not applicable';
   }
   return `${durationMinutes} minute${durationMinutes === 1 ? '' : 's'}`;
