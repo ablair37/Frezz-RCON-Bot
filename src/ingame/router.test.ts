@@ -302,6 +302,31 @@ describe('InGameCommandRouter admin checks', () => {
     expect(isLiveAdmin).toHaveBeenCalledTimes(4);
   });
 
+  it('treats unknown live admin status (null) as not admin', async () => {
+    const sent: { serverId: string; command: string }[] = [];
+    const router = new InGameCommandRouter({
+      config: {
+        ingamePrefix: '!',
+        servers: [serverEntry('eu_1', 'EU #1', ['kick'])],
+      },
+      manager: {
+        send: (serverId, command) => {
+          sent.push({ serverId, command });
+          return Promise.resolve('OK');
+        },
+        isLiveAdmin: () => null,
+      },
+      sayOptions: { burst: 5, refillIntervalMs: 1000 },
+    });
+    const handler = vi.fn();
+    router.register({ name: 'kick', adminOnly: true, handler });
+
+    const result = await router.handleChatEvent(chatEvent('eu_1', '!kick Bob'));
+    expect(result).toEqual({ status: 'not_admin', serverId: 'eu_1', command: 'kick' });
+    expect(handler).not.toHaveBeenCalled();
+    expect(sent).toEqual([{ serverId: 'eu_1', command: `say ${NON_ADMIN_REPLY}` }]);
+  });
+
   it('exposes live admin status to non-gated commands without blocking them', async () => {
     const { router, setAdmin } = makeHarness();
     let seenAdmin: boolean | undefined;
