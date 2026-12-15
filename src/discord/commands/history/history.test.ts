@@ -10,6 +10,8 @@ import {
 } from '../../../features/identity/index.js';
 import { createInMemoryPlayerLinkStore } from '../../../features/identity/fixtures/in-memory-store.js';
 import { canUseCommand } from '../../permissions.js';
+import { commands as defaultCommands, CommandRegistry } from '../index.js';
+import { setDefaultInfoServerManager } from '../info/shared.js';
 import type { CommandContext } from '../types.js';
 import {
   createHistoryCommands,
@@ -94,8 +96,109 @@ function harness(overrides: Partial<HistoryCommandOptions> = {}) {
   return { list, deleteExact, confirm, send, commands, replies, values, ctx, run };
 }
 afterEach(() => {
+  setDefaultInfoServerManager(undefined);
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+describe('default history command registration', () => {
+  const registry = new CommandRegistry(defaultCommands);
+  const player = {
+    playFabId: PLAYER,
+    name: 'Alice',
+    ping: null,
+    team: null,
+    joinedAt: new Date(0),
+  };
+
+  it('registers all four commands once with restricted, ephemeral access', () => {
+    const json = registry.toJSON([]);
+    for (const name of ['history', 'banned', 'deletehistory', 'deletepunishment']) {
+      expect(defaultCommands.filter((command) => command.data.name === name)).toHaveLength(1);
+      expect(registry.get(name)).toMatchObject({ access: 'restricted', visibility: 'ephemeral' });
+      expect(json.some((command) => command.name === name)).toBe(true);
+      if (name.startsWith('delete'))
+        expect(registry.get(name)?.data.default_member_permissions).toBe('0');
+    }
+  });
+
+  it('resolves player names with a manager installed after commands were imported', async () => {
+    const { ctx, values, replies } = harness();
+    values.player = 'Alice';
+    const send = vi.fn().mockResolvedValue(`${PLAYER}, 0`);
+    setDefaultInfoServerManager({ getOnlinePlayers: () => [player], send });
+    await registry.get('banned')!.execute(ctx);
+    expect(send.mock.calls).toEqual([
+      ['eu', 'banlist'],
+      ['na', 'banlist'],
+    ]);
+    expect((replies.at(-1) as InteractionEditReplyOptions).content).toContain(`Alice (${PLAYER})`);
+    expect((replies.at(-1) as InteractionEditReplyOptions).content).toContain('Banned permanently');
+  });
+
+  it('uses replacement managers and their current player caches', async () => {
+    const { ctx, values, replies } = harness();
+    const firstSend = vi.fn().mockResolvedValue(`${PLAYER}, 60`);
+    const secondSend = vi.fn().mockResolvedValue('');
+    setDefaultInfoServerManager({ getOnlinePlayers: () => [player], send: firstSend });
+    values.player = 'Alice';
+    await registry.get('banned')!.execute(ctx);
+    setDefaultInfoServerManager({
+      getOnlinePlayers: () => [{ ...player, name: 'Renamed' }],
+      send: secondSend,
+    });
+    values.player = 'Renamed';
+    await registry.get('banned')!.execute(ctx);
+    expect(firstSend).toHaveBeenCalledTimes(2);
+    expect(secondSend).toHaveBeenCalledTimes(2);
+    expect((replies.at(-1) as InteractionEditReplyOptions).content).toContain(
+      `Renamed (${PLAYER})`,
+    );
+    expect((replies.at(-1) as InteractionEditReplyOptions).content).toContain('Not banned');
+  });
+
+  it('reports unknown ban status if the shared sender is unavailable', async () => {
+    const { ctx, values, replies } = harness();
+    values.player = PLAYER;
+    await registry.get('banned')!.execute(ctx);
+    expect((replies.at(-1) as InteractionEditReplyOptions).content).toContain(
+      'Unavailable (status unknown)',
+    );
+    expect((replies.at(-1) as InteractionEditReplyOptions).content).not.toContain('Not banned');
+  });
+
+  it('retains exact-ID database history without a live manager', async () => {
+    const { ctx, values, replies } = harness();
+    values.player = PLAYER;
+    const list = vi
+      .spyOn(MongoHistoryStore.prototype, 'list')
+      .mockResolvedValue({ records: [], total: 0 });
+    await registry.get('history')!.execute(ctx);
+    expect(list).toHaveBeenCalledWith(
+      { kind: 'player', playFabId: PLAYER, name: PLAYER },
+      0,
+      10,
+      undefined,
+    );
+    expect(replies.at(-1)).toMatchObject({
+      content: 'No matching punishment records. Nothing changed.',
+    });
+  });
+
+  it('keeps default deletion owner-only before database access', async () => {
+    const { ctx, replies } = harness();
+    ctx.interaction.user.id = DISCORD;
+    const list = vi.spyOn(MongoHistoryStore.prototype, 'list');
+    const remove = vi.spyOn(MongoHistoryStore.prototype, 'deleteExact');
+    await registry.get('deletehistory')!.execute(ctx);
+    await registry.get('deletepunishment')!.execute(ctx);
+    expect(replies).toEqual([
+      'Only the bot owner may delete punishment history.',
+      'Only the bot owner may delete punishment history.',
+    ]);
+    expect(list).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  });
 });
 
 describe('safe history queries', () => {
