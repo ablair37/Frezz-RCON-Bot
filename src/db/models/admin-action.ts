@@ -1,10 +1,12 @@
 import mongoose, { Schema, type Model } from 'mongoose';
 import {
+  ADMIN_SOURCES,
   DISCORD_ID_ERROR,
   DISCORD_ID_REGEX,
   PLAYFAB_ID_ERROR,
   PLAYFAB_ID_REGEX,
   UTC_DATE_KEY_REGEX,
+  type AdminSource,
 } from './shared.js';
 
 export interface AdminAction {
@@ -14,6 +16,8 @@ export interface AdminAction {
   adminName: string;
   playFabId?: string;
   discordId?: string;
+  /** Original execution source when known (discord/ingame/console/automod/system). */
+  source?: AdminSource;
   command: string;
   /** UTC day bucket in YYYY-MM-DD format. */
   date: string;
@@ -35,6 +39,7 @@ const adminActionSchema = new Schema<AdminAction>(
       trim: true,
       match: [DISCORD_ID_REGEX, DISCORD_ID_ERROR],
     },
+    source: { type: String, enum: ADMIN_SOURCES },
     command: { type: String, required: true, trim: true, lowercase: true, minlength: 1 },
     date: {
       type: String,
