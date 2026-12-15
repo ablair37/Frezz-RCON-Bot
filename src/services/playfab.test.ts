@@ -23,6 +23,7 @@ const PLAYFAB_15 = '909275ECE8FEDDB';
 const PLAYFAB_14 = '1234567890ABCD';
 const STEAM_1 = '76561198012345678';
 const STEAM_2 = '76561198087654321';
+const DISCORD_SNOWFLAKE_17 = '10000000000000001';
 const DISCORD_SNOWFLAKE_18 = '100000000000000001';
 
 function requestUrl(input: Parameters<typeof globalThis.fetch>[0]): string {
@@ -170,19 +171,30 @@ describe('PlayFab & Steam ID validation and normalization', () => {
     });
   });
 
-  it('accepts 17-digit SteamID64 values and rejects malformed IDs and Discord snowflakes', () => {
-    expect(isValidSteamId64(STEAM_1)).toBe(true);
-    expect(normalizeSteamId64(`  ${STEAM_1}  `)).toBe(STEAM_1);
-    expect(parsePlayerId(`  ${STEAM_1}  `)).toEqual({ kind: 'steam', id: STEAM_1 });
+  it('accepts valid individual SteamID64 range and rejects malformed IDs, out-of-range values, and 17/18-digit Discord snowflakes', () => {
+    // Valid individual SteamID64 values including exact lower and upper bounds.
+    for (const valid of [STEAM_1, '76561197960265728', '76561202255233023']) {
+      expect(isValidSteamId64(valid)).toBe(true);
+      expect(normalizeSteamId64(`  ${valid}  `)).toBe(valid);
+      expect(parsePlayerId(`  ${valid}  `)).toEqual({ kind: 'steam', id: valid });
+    }
 
-    // 13-char hex (too short), 17-char hex with non-digits, 18-digit Discord snowflake, garbage
+    // 13-char hex, non-7656 17-digit numbers (including 17-digit Discord snowflakes),
+    // out-of-range 7656* 17-digit numbers, 18-digit Discord snowflakes, and garbage.
     for (const bad of [
       '',
       '   ',
       '1234567890ABC',
       '1234567890ABCDEF1',
       'ZZZZZZZZZZZZZZZZ',
+      DISCORD_SNOWFLAKE_17,
       DISCORD_SNOWFLAKE_18,
+      '12345678901234567',
+      '99999999999999999',
+      '76560000000000000', // below individual min
+      '76561197960265727', // min - 1
+      '76561202255233024', // max + 1
+      '76569999999999999', // above individual max
       '7656119801234567', // 16 digits — valid PlayFab hex, NOT SteamID64
       '765611980123456789', // 18 digits
     ]) {
@@ -196,7 +208,12 @@ describe('PlayFab & Steam ID validation and normalization', () => {
       'short',
       '1234567890ABC',
       'not-a-valid-id',
+      DISCORD_SNOWFLAKE_17,
       DISCORD_SNOWFLAKE_18,
+      '12345678901234567',
+      '99999999999999999',
+      '76561197960265727',
+      '76561202255233024',
     ]) {
       expect(parsePlayerId(badAny)).toBeNull();
     }
@@ -209,7 +226,13 @@ describe('PlayFab & Steam ID validation and normalization', () => {
       fetch: fetchMock,
     });
 
+    await expect(service.lookupPlayer(DISCORD_SNOWFLAKE_17)).rejects.toBeInstanceOf(
+      PlayFabInvalidIdError,
+    );
     await expect(service.lookupPlayer(DISCORD_SNOWFLAKE_18)).rejects.toBeInstanceOf(
+      PlayFabInvalidIdError,
+    );
+    await expect(service.lookupPlayer('76561197960265727')).rejects.toBeInstanceOf(
       PlayFabInvalidIdError,
     );
     await expect(service.lookupByPlayFabId('not-hex')).rejects.toBeInstanceOf(
@@ -427,6 +450,38 @@ describe('PlayFabService single lookup (SteamID -> PlayFab ID -> profile)', () =
       name: 'FallbackKnight',
     });
     expect(profile?.avatarUrl).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves valid DisplayName from GetPlayerProfile when GetAccountInfo fallback returns AccountNotFound', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>((input) => {
+      const url = requestUrl(input);
+      if (url.endsWith('/Server/GetPlayerProfile')) {
+        // Returns valid DisplayName but omits LinkedAccounts -> triggers GetUserAccountInfo fallback.
+        return Promise.resolve(
+          playFabOk({
+            PlayerProfile: {
+              DisplayName: 'KeptProfileName',
+            },
+          }),
+        );
+      }
+      if (url.endsWith('/Server/GetUserAccountInfo')) {
+        return Promise.resolve(playFabError(400, 1001, 'AccountNotFound', 'User not found'));
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    const service = new PlayFabService({
+      playFabSecretKey: 'secret-server-key',
+      fetch: fetchMock,
+    });
+
+    const profile = await service.lookupByPlayFabId(PLAYFAB_16);
+    expect(profile).toMatchObject({
+      playFabId: PLAYFAB_16,
+      name: 'KeptProfileName',
+    });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 

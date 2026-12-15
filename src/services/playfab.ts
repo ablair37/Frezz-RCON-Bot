@@ -26,8 +26,12 @@ export const DEFAULT_MAX_CONCURRENCY = 5;
 /** Steam Web API base URL — strictly HTTPS. */
 export const DEFAULT_STEAM_API_BASE_URL = 'https://api.steampowered.com';
 
-/** SteamID64 validator: 17 decimal digits. */
-export const STEAM_ID_64_REGEX = /^\d{17}$/;
+/** SteamID64 format prefix validator: 17 decimal digits starting with `7656` (individual universe/type). */
+export const STEAM_ID_64_REGEX = /^7656\d{13}$/;
+/** Minimum valid individual SteamID64 (`0x0110000100000000`). */
+export const STEAM_ID_64_MIN = 76561197960265728n;
+/** Maximum valid individual SteamID64 (`0x01100001FFFFFFFF`). */
+export const STEAM_ID_64_MAX = 76561202255233023n;
 
 const PLAYFAB_NOT_FOUND_CODES: Record<number, true> = {
   1001: true, // AccountNotFound
@@ -304,9 +308,9 @@ export interface PlayFabServiceOptions {
   logger?: PlayFabLogger;
 }
 
-/** Returns true if `value` is a 17-digit SteamID64 string. */
+/** Returns true if `value` is a valid individual SteamID64 string (`76561197960265728`..`76561202255233023`). */
 export function isValidSteamId64(value: string): boolean {
-  return STEAM_ID_64_REGEX.test(value.trim());
+  return normalizeSteamId64(value) !== null;
 }
 
 /** Normalizes a 14-16 char hexadecimal PlayFab ID to uppercase, or returns `null` if invalid. */
@@ -316,10 +320,12 @@ export function normalizePlayFabId(value: string): string | null {
   return trimmed.toUpperCase();
 }
 
-/** Normalizes a 17-digit SteamID64 string, or returns `null` if invalid. */
+/** Normalizes a valid individual SteamID64 string (`76561197960265728`..`76561202255233023`), or returns `null`. */
 export function normalizeSteamId64(value: string): string | null {
   const trimmed = value.trim();
   if (!STEAM_ID_64_REGEX.test(trimmed)) return null;
+  const numeric = BigInt(trimmed);
+  if (numeric < STEAM_ID_64_MIN || numeric > STEAM_ID_64_MAX) return null;
   return trimmed;
 }
 
@@ -1496,10 +1502,11 @@ export class PlayFabService {
           ((err.errorCode !== undefined && PLAYFAB_NOT_FOUND_CODES[err.errorCode] === true) ||
             (err.apiError !== undefined && PLAYFAB_NOT_FOUND_NAMES[err.apiError] === true))
         ) {
-          return null;
+          if (!name) return null;
+        } else if (!name) {
+          // If we already got a valid name from GetPlayerProfile, keep it rather than failing.
+          throw err;
         }
-        // If we already got a valid name from GetPlayerProfile, keep it rather than failing.
-        if (!name) throw err;
       }
     }
 
