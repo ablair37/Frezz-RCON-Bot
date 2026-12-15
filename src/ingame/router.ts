@@ -22,7 +22,8 @@ export interface InGameRouterConfig {
 /** Subset of `ServerManager` used by the router. */
 export interface InGameCommandManager {
   send(serverId: string, command: string): Promise<string>;
-  isLiveAdmin(serverId: string, playFabId: string): boolean;
+  /** `null` means the live adminlist is unknown (disconnected/not refreshed yet). */
+  isLiveAdmin(serverId: string, playFabId: string): boolean | null;
 }
 
 /** Event source emitting `chat` events, satisfied by `ServerManager`. */
@@ -51,7 +52,7 @@ export interface InGameCommandContext {
   parsed: ParsedArguments;
   /** Throttled server-wide reply (`say`). */
   reply: (message: string) => Promise<SayResult>;
-  /** Live admin status from `ServerManager.isLiveAdmin` at dispatch time. */
+  /** Live admin status from `ServerManager.isLiveAdmin` at dispatch time (`null` is false). */
   isAdmin: boolean;
   /** Raw Mordhau `Chat:` broadcast line. */
   rawLine: string;
@@ -267,7 +268,8 @@ export class InGameCommandRouter {
     }
 
     // Live admin check on every dispatch; never read from config or a cached set.
-    const isAdmin = this.manager.isLiveAdmin(serverId, event.playFabId);
+    // An unknown adminlist (`null`) is treated as not admin and denies admin-gated commands.
+    const isAdmin = this.manager.isLiveAdmin(serverId, event.playFabId) === true;
     const reply = (text: string): Promise<SayResult> => this.throttledSay.say(serverId, text);
 
     if (definition.adminOnly === true && !isAdmin) {
