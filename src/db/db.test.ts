@@ -651,12 +651,26 @@ describe('AdminActivityModel, AdminActionModel & PlayerCacheModel', () => {
       adminName: 'Mod',
       discordId: DISCORD_SNOWFLAKE,
       playFabId: PLAYFAB_15,
+      source: 'console',
       command: 'BAN',
       date: '2026-12-14',
       count: 3,
     });
     await expect(action.validate()).resolves.toBeUndefined();
     expect(action.command).toBe('ban');
+    expect(action.source).toBe('console');
+
+    const badSource = new AdminActionModel({
+      serverId: 'eu_1',
+      adminKey: `discord:${DISCORD_SNOWFLAKE}`,
+      adminName: 'Mod',
+      discordId: DISCORD_SNOWFLAKE,
+      source: 'webhook',
+      command: 'ban',
+      date: '2026-12-14',
+      count: 1,
+    });
+    expect((await validationErrors(badSource))['source']).toBeDefined();
 
     const badPlayFab = new AdminActionModel({
       serverId: 'eu_1',

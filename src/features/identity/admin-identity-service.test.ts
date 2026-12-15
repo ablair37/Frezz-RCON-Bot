@@ -3,6 +3,8 @@ import type { AdminIdentity, PunishmentType } from '../../db/index.js';
 import { createAdminIdentityService } from './admin-identity-service.js';
 import {
   AdminIdentityError,
+  parseUtcDateKey,
+  toUtcDateKey,
   type AdminActionRecord,
   type AdminIdentityService,
   type PunishmentRecord,
@@ -157,6 +159,41 @@ describe('AdminIdentityService resolution', () => {
       service.resolveIdentity({ discordUsername: 'shared#0001' }),
       'AMBIGUOUS_DISCORD_USERNAME',
     );
+  });
+
+  it('rejects explicit IDs paired with a mismatched cached Discord username', async () => {
+    const { service, linkService } = createHarness();
+    await linkService.bindAdmin({
+      playFabId: PLAYFAB_ADMIN,
+      discordId: DISCORD_ADMIN,
+      discordUsername: 'Alpha#0001',
+      linkedBy: 'onboarding',
+    });
+    await linkService.bindAdmin({
+      playFabId: PLAYFAB_ADMIN_2,
+      discordId: DISCORD_ADMIN_2,
+      discordUsername: 'Beta#0001',
+      linkedBy: 'onboarding',
+    });
+
+    await expectIdentityError(
+      service.resolveIdentity({ discordId: DISCORD_ADMIN, discordUsername: 'Beta#0001' }),
+      'IDENTITY_CONFLICT',
+    );
+    await expectIdentityError(
+      service.resolveIdentity({
+        playFabId: PLAYFAB_ADMIN_2,
+        discordUsername: 'Alpha#0001',
+      }),
+      'IDENTITY_CONFLICT',
+    );
+  });
+
+  it('rejects impossible UTC calendar date keys', () => {
+    expect(toUtcDateKey(parseUtcDateKey('2026-02-28'))).toBe('2026-02-28');
+    expect(parseUtcDateKey('2024-02-29').toISOString()).toBe('2024-02-29T00:00:00.000Z');
+    expect(() => parseUtcDateKey('2026-02-31')).toThrow(AdminIdentityError);
+    expect(() => parseUtcDateKey('2026-02-31')).toThrow(/Invalid UTC date key/);
   });
 });
 
@@ -762,6 +799,217 @@ describe('AdminIdentityService audit aggregation', () => {
       'INVALID_GROUP_BY',
     );
   });
+
+  it('counts and preserves audited kill/rename/say admin action rows', async () => {
+    const harness = createHarness({
+      adminActions: [
+        makeAction({
+          id: 'audit-kill',
+          serverId: 'eu_1',
+          adminKey: `discord:${DISCORD_ADMIN}`,
+          adminName: 'ModDisc',
+          discordId: DISCORD_ADMIN,
+          source: 'discord',
+          command: 'kill',
+          date: DAY1_KEY,
+          count: 2,
+        }),
+        makeAction({
+          id: 'audit-rename',
+          serverId: 'eu_1',
+          adminKey: `discord:${DISCORD_ADMIN}`,
+          adminName: 'ModDisc',
+          discordId: DISCORD_ADMIN,
+          source: 'discord',
+          command: 'rename',
+          date: DAY1_KEY,
+          count: 1,
+        }),
+        makeAction({
+          id: 'audit-say',
+          serverId: 'eu_1',
+          adminKey: `discord:${DISCORD_ADMIN}`,
+          adminName: 'ModDisc',
+          discordId: DISCORD_ADMIN,
+          source: 'discord',
+          command: 'say',
+          date: DAY1_KEY,
+          count: 3,
+        }),
+      ],
+    });
+    await harness.linkService.bindAdmin({
+      playFabId: PLAYFAB_ADMIN,
+      discordId: DISCORD_ADMIN,
+      discordUsername: 'ModName',
+      linkedBy: 'onboarding',
+    });
+
+    const aggregated = await harness.service.aggregateAdminAudit();
+    expect(aggregated.totals).toEqual({
+      count: 6,
+      byAdmin: { [`playfab:${PLAYFAB_ADMIN}`]: 6 },
+      byServer: { eu_1: 6 },
+      byCommand: { kill: 2, rename: 1, say: 3 },
+      byDate: { [DAY1_KEY]: 6 },
+    });
+
+    const drift = await harness.service.checkAdminActionDrift();
+    expect(drift).toEqual({ drift: [], checked: 0, hasDrift: false });
+
+    const rebuilt = await harness.service.rebuildAdminActions();
+    expect(rebuilt).toMatchObject({
+      punishmentRecords: 0,
+      existingActionRows: 3,
+      finalActionRows: 3,
+      preservedNonPunishment: 3,
+    });
+    expect(rebuilt.entries.map((entry) => [entry.command, entry.count]).sort()).toEqual([
+      ['kill', 2],
+      ['rename', 1],
+      ['say', 3],
+    ]);
+    expect((await harness.service.aggregateAdminAudit()).totals).toEqual(aggregated.totals);
+    expect(
+      harness.auditStore.adminActions.every((entry) =>
+        ['kill', 'rename', 'say'].includes(entry.command),
+      ),
+    ).toBe(true);
+  });
+
+  it('never leaks punishments when scoping by fallback or unmatched canonical keys', async () => {
+    const harness = createHarness({
+      punishments: [
+        makePunishment({
+          id: 'linked-punishment',
+          serverId: 'eu_1',
+          type: 'ban',
+          admin: { source: 'discord', name: 'ModDisc', discordId: DISCORD_ADMIN },
+          date: DAY1,
+        }),
+        makePunishment({
+          id: 'automod-punishment',
+          serverId: 'eu_1',
+          type: 'ban',
+          admin: { source: 'automod', name: 'AutoMod' },
+          date: DAY1,
+        }),
+        makePunishment({
+          id: 'other-bot-punishment',
+          serverId: 'eu_1',
+          type: 'ban',
+          admin: { source: 'automod', name: 'OtherBot' },
+          date: DAY1,
+        }),
+      ],
+      adminActions: [
+        makeAction({
+          id: 'linked-rcon',
+          serverId: 'eu_1',
+          adminKey: `discord:${DISCORD_ADMIN}`,
+          adminName: 'ModDisc',
+          discordId: DISCORD_ADMIN,
+          command: 'rcon',
+          date: DAY1_KEY,
+          count: 1,
+        }),
+        makeAction({
+          id: 'automod-rcon',
+          serverId: 'eu_1',
+          adminKey: 'automod:automod',
+          adminName: 'AutoMod',
+          source: 'automod',
+          command: 'rcon',
+          date: DAY1_KEY,
+          count: 2,
+        }),
+      ],
+    });
+    await harness.linkService.bindAdmin({
+      playFabId: PLAYFAB_ADMIN,
+      discordId: DISCORD_ADMIN,
+      discordUsername: 'ModName',
+      linkedBy: 'onboarding',
+    });
+
+    const bogus = await harness.service.aggregateAdminAudit({ admin: 'playfab:BOGUS' });
+    expect(bogus.totals).toEqual({
+      count: 0,
+      byAdmin: {},
+      byServer: {},
+      byCommand: {},
+      byDate: {},
+    });
+    expect(bogus.buckets).toEqual([]);
+
+    expect(await harness.service.checkAdminActionDrift({ admin: 'playfab:BOGUS' })).toEqual({
+      drift: [],
+      checked: 0,
+      hasDrift: false,
+    });
+
+    const beforeActions = harness.auditStore.adminActions.length;
+    const bogusRebuild = await harness.service.rebuildAdminActions({ admin: 'playfab:BOGUS' });
+    expect(bogusRebuild).toMatchObject({
+      punishmentRecords: 0,
+      existingActionRows: 0,
+      finalActionRows: 0,
+      deleted: 0,
+      inserted: 0,
+      entries: [],
+    });
+    expect(harness.auditStore.adminActions).toHaveLength(beforeActions);
+
+    // Valid fallback canonical key scopes only to that canonical key, never to all records.
+    const automod = await harness.service.aggregateAdminAudit({ admin: 'automod:automod' });
+    expect(automod.totals).toEqual({
+      count: 3,
+      byAdmin: { 'automod:automod': 3 },
+      byServer: { eu_1: 3 },
+      byCommand: { ban: 1, rcon: 2 },
+      byDate: { [DAY1_KEY]: 3 },
+    });
+    expect(automod.buckets.every((bucket) => bucket.admin === 'automod:automod')).toBe(true);
+
+    const automodRebuild = await harness.service.rebuildAdminActions({
+      admin: 'automod:automod',
+    });
+    expect(automodRebuild).toMatchObject({
+      punishmentRecords: 1,
+      existingActionRows: 1,
+      finalActionRows: 2,
+      deleted: 1,
+      inserted: 2,
+      preservedNonPunishment: 1,
+    });
+    expect(automodRebuild.entries.map((entry) => `${entry.command}:${entry.count}`).sort()).toEqual(
+      ['ban:1', 'rcon:2'],
+    );
+    // Unscoped automod action rows for another canonical key are not deleted by scoped rebuild.
+    expect(harness.auditStore.adminActions.some((entry) => entry.id === 'linked-rcon')).toBe(true);
+  });
+
+  it('normalizes timestamp-bearing date bounds consistently for punishments and actions', async () => {
+    const { service } = await createAuditHarness();
+    const bounds = {
+      from: '2026-12-14T15:30:00.000Z',
+      to: '2026-12-14T03:15:00.000Z',
+    };
+
+    const aggregated = await service.aggregateAdminAudit(bounds);
+    expect(aggregated.totals.count).toBe(10);
+    expect(aggregated.totals.byDate).toEqual({ [DAY1_KEY]: 10 });
+
+    const history = await service.getAdminHistory({
+      discordId: DISCORD_ADMIN,
+      ...bounds,
+    });
+    expect(history.entries.filter((entry) => entry.kind === 'punishment')).toHaveLength(5);
+    expect(
+      history.entries.filter((entry) => entry.kind === 'admin_action').map((entry) => entry.id),
+    ).toEqual(['rcon-discord', 'rcon-playfab']);
+    expect(history.total).toBe(7);
+  });
 });
 
 describe('AdminIdentityService audit reconciliation', () => {
@@ -1047,6 +1295,16 @@ describe('AdminIdentityService audit reconciliation', () => {
     expect(afterDrift).toEqual({ drift: [], checked: 4, hasDrift: false });
     expect((await service.aggregateAdminAudit()).totals).toEqual(beforeAggregate.totals);
 
+    const historyAfterRebuild = await service.getAdminHistory({ discordId: DISCORD_ADMIN });
+    expect(historyAfterRebuild.entries.filter((entry) => entry.kind === 'punishment')).toHaveLength(
+      4,
+    );
+    expect(
+      historyAfterRebuild.entries
+        .filter((entry) => entry.kind === 'admin_action')
+        .map((entry) => entry.command),
+    ).toEqual(['rcon']);
+
     const idempotent = await service.rebuildAdminActions();
     expect(idempotent).toMatchObject({
       existingActionRows: 5,
@@ -1230,6 +1488,10 @@ describe('AdminIdentityService onboarding operations', () => {
     // Mismatched dual IDs are rejected rather than unlinking the wrong account.
     await expectIdentityError(
       service.unbindAdmin({ playFabId: PLAYFAB_ADMIN, discordId: DISCORD_ADMIN_2 }),
+      'IDENTITY_CONFLICT',
+    );
+    await expectIdentityError(
+      service.lookupAdmin({ playFabId: PLAYFAB_ADMIN, discordId: DISCORD_ADMIN_2 }),
       'IDENTITY_CONFLICT',
     );
 

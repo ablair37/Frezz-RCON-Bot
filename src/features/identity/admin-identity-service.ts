@@ -1,4 +1,5 @@
 import {
+  ADMIN_SOURCES,
   PUNISHMENT_TYPES,
   isValidDiscordId,
   isValidPlayFabId,
@@ -61,8 +62,23 @@ import {
   type UnlinkResult,
 } from './link-service.js';
 
-const PUNISHMENT_TYPE_SET: ReadonlySet<string> = new Set<string>(PUNISHMENT_TYPES);
+/**
+ * kill/rename/say are audited non-punishment actions in admin_actions even though they are
+ * part of the canonical punishment type union. Other PUNISHMENT_TYPES mirror punishments.
+ */
+const AUDITED_NON_PUNISHMENT_COMMANDS: Readonly<Record<string, true>> = {
+  kill: true,
+  rename: true,
+  say: true,
+};
 const DEFAULT_HISTORY_LIMIT = 50;
+
+function isMirroredPunishmentCommand(command: string): boolean {
+  return (
+    (PUNISHMENT_TYPES as readonly string[]).includes(command) &&
+    AUDITED_NON_PUNISHMENT_COMMANDS[command] !== true
+  );
+}
 
 export interface AdminIdentityServiceOptions {
   linkService?: PlayerLinkService;
@@ -162,6 +178,20 @@ async function resolveIdentityWithCache(
         'IDENTITY_CONFLICT',
         `Discord ID ${discordId} conflicts with linked Discord ID ${link.discordId}`,
       );
+    }
+    if (usernameKey !== undefined && usernameMatches.length > 0) {
+      const linkedPlayFabId = link.playFabId;
+      const linkedDiscordId = link.discordId;
+      const usernameMatchesLink = usernameMatches.some(
+        (candidate) =>
+          candidate.playFabId === linkedPlayFabId && candidate.discordId === linkedDiscordId,
+      );
+      if (!usernameMatchesLink) {
+        throw new AdminIdentityError(
+          'IDENTITY_CONFLICT',
+          `Discord username "${username}" conflicts with the linked account`,
+        );
+      }
     }
   } else if (discordId === undefined && playFabId === undefined && usernameKey !== undefined) {
     if (usernameMatches.length === 0) return null;
@@ -450,6 +480,7 @@ export function createAdminIdentityService(
           aliases: { playFabIds: [], discordIds: [], adminKeys: [fallbackKey] },
           identities: [],
           matched: true,
+          fallbackCanonicalKey: fallbackKey,
         };
       }
       throw new AdminIdentityError(
@@ -465,6 +496,7 @@ export function createAdminIdentityService(
           aliases: { playFabIds: [], discordIds: [], adminKeys: [fallbackKey] },
           identities: [],
           matched: true,
+          fallbackCanonicalKey: fallbackKey,
         };
       }
       return {
@@ -502,6 +534,12 @@ export function createAdminIdentityService(
     if (input.scope) {
       const aliasFilter = filterFromAliases(input.scope.aliases);
       Object.assign(filter, aliasFilter);
+      if (input.scope.fallbackCanonicalKey !== undefined) {
+        const prefix = input.scope.fallbackCanonicalKey.split(':')[0];
+        if (prefix !== undefined && (ADMIN_SOURCES as readonly string[]).includes(prefix)) {
+          filter.adminSources = [prefix as AdminSource];
+        }
+      }
     }
     const serverId = normalizeServerFilter(input.serverId);
     if (serverId !== undefined) filter.serverId = serverId;
@@ -516,6 +554,9 @@ export function createAdminIdentityService(
     const punishmentBuckets = new Map<string, InternalAuditBucket>();
     const actionBuckets = new Map<string, InternalAuditBucket>();
     const identities = new Map<string, CanonicalAdminIdentity>();
+    const matchedPunishments: PunishmentRecord[] = [];
+    const matchedActions: AdminActionRecord[] = [];
+    const fallbackKey = input.scope?.fallbackCanonicalKey;
 
     for (const record of punishments) {
       const canonical = await canonicalizeRecordAdmin(
@@ -527,6 +568,8 @@ export function createAdminIdentityService(
         },
         cache,
       );
+      if (fallbackKey !== undefined && canonical.identity.canonicalKey !== fallbackKey) continue;
+      matchedPunishments.push(record);
       identities.set(canonical.identity.canonicalKey, canonical.identity);
       const command = normalizeCommand(record.type);
       const date = toUtcDateKey(record.date);
@@ -560,6 +603,8 @@ export function createAdminIdentityService(
         },
         cache,
       );
+      if (fallbackKey !== undefined && canonical.identity.canonicalKey !== fallbackKey) continue;
+      matchedActions.push(record);
       identities.set(canonical.identity.canonicalKey, canonical.identity);
       const command = normalizeCommand(record.command);
       const date = record.date;
@@ -583,8 +628,8 @@ export function createAdminIdentityService(
 
     return {
       filter,
-      punishments,
-      actions,
+      punishments: matchedPunishments,
+      actions: matchedActions,
       cache,
       punishmentBuckets,
       actionBuckets,
@@ -651,6 +696,17 @@ export function createAdminIdentityService(
       discordId !== undefined ? cache.lookupByDiscord(discordId) : Promise.resolve(null),
       usernameKey !== undefined ? cache.lookupByUsernameKey(usernameKey) : Promise.resolve([]),
     ]);
+
+    if (
+      byPlayFab &&
+      byDiscord &&
+      (byPlayFab.playFabId !== byDiscord.playFabId || byPlayFab.discordId !== byDiscord.discordId)
+    ) {
+      throw new AdminIdentityError(
+        'IDENTITY_CONFLICT',
+        'Provided Discord ID and PlayFab ID are linked to different accounts',
+      );
+    }
 
     const linksByPlayFab = new Map<string, PlayerLink>();
     if (byPlayFab) linksByPlayFab.set(byPlayFab.playFabId, byPlayFab);
@@ -816,6 +872,7 @@ export function createAdminIdentityService(
 
       const entries: AdminHistoryEntry[] = [];
       const seenRecordKeys = new Set<string>();
+      const punishmentBucketKeys = new Set<string>();
 
       for (const record of punishments) {
         const recordKeys = [`punishment:${record.id}`];
@@ -833,7 +890,11 @@ export function createAdminIdentityService(
         );
         const command = normalizeCommand(record.type);
         const date = record.date instanceof Date ? record.date : new Date(record.date);
+        const dateKey = toUtcDateKey(date);
         const source = record.admin.source;
+        punishmentBucketKeys.add(
+          `${canonical.identity.canonicalKey}\u0000${record.serverId}\u0000${command}\u0000${dateKey}`,
+        );
         entries.push({
           kind: 'punishment',
           id: record.id,
@@ -874,6 +935,10 @@ export function createAdminIdentityService(
         );
         const command = normalizeCommand(record.command);
         const date = parseUtcDateKey(record.date);
+        const actionBucketKey = `${canonical.identity.canonicalKey}\u0000${record.serverId}\u0000${command}\u0000${record.date}`;
+        // rebuildAdminActions mirrors punishment buckets into admin_actions; hide those
+        // derived rows when the canonical punishment records are present in this result.
+        if (punishmentBucketKeys.has(actionBucketKey)) continue;
         entries.push({
           kind: 'admin_action',
           id: record.id,
@@ -959,9 +1024,10 @@ export function createAdminIdentityService(
       }
 
       for (const [key, bucket] of data.actionBuckets) {
-        // admin_actions rows for punishment commands mirror PunishmentModel records; the
-        // punishment collection is canonical for those commands to avoid double counting.
-        if (PUNISHMENT_TYPE_SET.has(bucket.command)) continue;
+        // True punishment commands are canonical in PunishmentModel; admin_actions rows
+        // mirror them. Audited non-punishment actions (kill/rename/say/rcon) are canonical
+        // in admin_actions and win over any same-bucket punishment fallback.
+        if (isMirroredPunishmentCommand(bucket.command)) continue;
         combined.set(key, {
           ...bucket,
           sources: new Set(bucket.sources),
@@ -1052,7 +1118,7 @@ export function createAdminIdentityService(
         const punishmentBucket = data.punishmentBuckets.get(key);
         const actionBucket = data.actionBuckets.get(key);
         const command = punishmentBucket?.command ?? actionBucket?.command;
-        if (command === undefined || !PUNISHMENT_TYPE_SET.has(command)) continue;
+        if (command === undefined || !isMirroredPunishmentCommand(command)) continue;
         checked += 1;
         const expected = punishmentBucket?.count ?? 0;
         const actual = actionBucket?.count ?? 0;
@@ -1138,14 +1204,18 @@ export function createAdminIdentityService(
       };
 
       const finalEntries: AdminActionRecordInput[] = [];
-      for (const bucket of data.punishmentBuckets.values()) {
+      for (const [key, bucket] of data.punishmentBuckets) {
+        // Audited non-punishment actions preserved below take precedence over a same-bucket
+        // punishment fallback; mirrored punishment commands always rebuild from punishments.
+        if (!isMirroredPunishmentCommand(bucket.command) && data.actionBuckets.has(key)) continue;
         finalEntries.push(entryFromBucket(bucket));
       }
 
       let preservedNonPunishment = 0;
-      for (const [key, bucket] of data.actionBuckets) {
-        if (PUNISHMENT_TYPE_SET.has(bucket.command)) continue;
-        if (data.punishmentBuckets.has(key)) continue;
+      for (const bucket of data.actionBuckets.values()) {
+        // True punishment mirrors (and orphan rows for them) are rebuilt from PunishmentModel;
+        // audited non-punishment actions including kill/rename/say/rcon are preserved.
+        if (isMirroredPunishmentCommand(bucket.command)) continue;
         finalEntries.push(entryFromBucket(bucket));
         preservedNonPunishment += 1;
       }

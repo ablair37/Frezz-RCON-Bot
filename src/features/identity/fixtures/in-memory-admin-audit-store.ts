@@ -16,12 +16,20 @@ export interface InMemoryAdminAuditStore extends AdminAuditStore {
 function matchesPunishment(record: PunishmentRecord, filter: AdminRecordFilter): boolean {
   const playFabIds = filter.playFabIds ?? [];
   const discordIds = filter.discordIds ?? [];
-  if (playFabIds.length > 0 || discordIds.length > 0) {
+  const adminKeys = filter.adminKeys ?? [];
+  const adminSources = filter.adminSources ?? [];
+  if (
+    playFabIds.length > 0 ||
+    discordIds.length > 0 ||
+    adminKeys.length > 0 ||
+    adminSources.length > 0
+  ) {
     const playFabMatch =
       record.admin.playFabId !== undefined && playFabIds.includes(record.admin.playFabId);
     const discordMatch =
       record.admin.discordId !== undefined && discordIds.includes(record.admin.discordId);
-    if (!playFabMatch && !discordMatch) return false;
+    const sourceMatch = adminSources.includes(record.admin.source);
+    if (!playFabMatch && !discordMatch && !sourceMatch) return false;
   }
   if (filter.serverId !== undefined && record.serverId !== filter.serverId) return false;
   if (
@@ -39,7 +47,13 @@ function matchesAdminAction(record: AdminActionRecord, filter: AdminRecordFilter
   const playFabIds = filter.playFabIds ?? [];
   const discordIds = filter.discordIds ?? [];
   const adminKeys = filter.adminKeys ?? [];
-  if (playFabIds.length > 0 || discordIds.length > 0 || adminKeys.length > 0) {
+  const adminSources = filter.adminSources ?? [];
+  if (
+    playFabIds.length > 0 ||
+    discordIds.length > 0 ||
+    adminKeys.length > 0 ||
+    adminSources.length > 0
+  ) {
     const playFabMatch = record.playFabId !== undefined && playFabIds.includes(record.playFabId);
     const discordMatch = record.discordId !== undefined && discordIds.includes(record.discordId);
     const keyMatch = adminKeys.includes(record.adminKey);

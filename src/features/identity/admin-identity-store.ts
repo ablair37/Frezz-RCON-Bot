@@ -18,6 +18,15 @@ import {
 
 type LeanWithId<T> = T & { _id?: { toString(): string } };
 
+function hasAdminFilter(filter: AdminRecordFilter): boolean {
+  return (
+    (filter.playFabIds?.length ?? 0) > 0 ||
+    (filter.discordIds?.length ?? 0) > 0 ||
+    (filter.adminKeys?.length ?? 0) > 0 ||
+    (filter.adminSources?.length ?? 0) > 0
+  );
+}
+
 function buildAdminOr(
   filter: AdminRecordFilter,
   kind: 'punishment' | 'admin_action',
@@ -28,6 +37,13 @@ function buildAdminOr(
   }
   for (const discordId of filter.discordIds ?? []) {
     or.push(kind === 'punishment' ? { 'admin.discordId': discordId } : { discordId });
+  }
+  if (
+    kind === 'punishment' &&
+    filter.adminSources !== undefined &&
+    filter.adminSources.length > 0
+  ) {
+    or.push({ 'admin.source': { $in: [...filter.adminSources] } });
   }
   if (kind === 'admin_action') {
     for (const adminKey of filter.adminKeys ?? []) {
@@ -40,7 +56,13 @@ function buildAdminOr(
 function buildPunishmentMongoFilter(filter: AdminRecordFilter): Record<string, unknown> {
   const conditions: Record<string, unknown> = {};
   const or = buildAdminOr(filter, 'punishment');
-  if (or) conditions.$or = or;
+  if (or) {
+    conditions.$or = or;
+  } else if (hasAdminFilter(filter)) {
+    // PunishmentModel has no adminKey/adminSource-compatible match for this admin scope;
+    // never fall through to an unscoped punishments query.
+    conditions._id = { $in: [] };
+  }
   if (filter.serverId !== undefined) conditions.serverId = filter.serverId;
   if (filter.type !== undefined) conditions.type = normalizeCommand(filter.type);
   if (filter.from !== undefined || filter.to !== undefined) {
@@ -55,7 +77,11 @@ function buildPunishmentMongoFilter(filter: AdminRecordFilter): Record<string, u
 function buildAdminActionMongoFilter(filter: AdminRecordFilter): Record<string, unknown> {
   const conditions: Record<string, unknown> = {};
   const or = buildAdminOr(filter, 'admin_action');
-  if (or) conditions.$or = or;
+  if (or) {
+    conditions.$or = or;
+  } else if (hasAdminFilter(filter)) {
+    conditions._id = { $in: [] };
+  }
   if (filter.serverId !== undefined) conditions.serverId = filter.serverId;
   if (filter.type !== undefined) conditions.command = normalizeCommand(filter.type);
   if (filter.from !== undefined || filter.to !== undefined) {

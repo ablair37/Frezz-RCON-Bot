@@ -91,17 +91,14 @@ export function normalizeDateValue(
   label: string,
 ): Date | undefined {
   if (value === undefined) return undefined;
-  let parsed: Date;
-  if (typeof value === 'string' && UTC_DATE_KEY_REGEX.test(value.trim())) {
-    const key = value.trim();
-    parsed = new Date(label === 'to' ? `${key}T23:59:59.999Z` : `${key}T00:00:00.000Z`);
-  } else {
-    parsed = value instanceof Date ? new Date(value.getTime()) : new Date(value);
-  }
+  const parsed = value instanceof Date ? new Date(value.getTime()) : new Date(value);
   if (Number.isNaN(parsed.getTime())) {
     throw new AdminIdentityError('INVALID_DATE_RANGE', `${label} is not a valid date`);
   }
-  return parsed;
+  const dayStart = Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate());
+  // Both punishments (Date timestamps) and admin_actions (YYYY-MM-DD keys) use inclusive
+  // UTC day bounds so timestamp-bearing inputs cannot disagree across collections.
+  return label === 'to' ? new Date(dayStart + 24 * 60 * 60 * 1000 - 1) : new Date(dayStart);
 }
 
 export function validateDateRange(from: Date | undefined, to: Date | undefined): void {
@@ -119,7 +116,7 @@ export function parseUtcDateKey(value: string): Date {
     throw new AdminIdentityError('INVALID_DATE_RANGE', `Invalid UTC date key "${value}"`);
   }
   const parsed = new Date(`${value}T00:00:00.000Z`);
-  if (Number.isNaN(parsed.getTime())) {
+  if (Number.isNaN(parsed.getTime()) || toUtcDateKey(parsed) !== value) {
     throw new AdminIdentityError('INVALID_DATE_RANGE', `Invalid UTC date key "${value}"`);
   }
   return parsed;
@@ -297,6 +294,7 @@ export interface AdminRecordFilter {
   playFabIds?: readonly string[];
   discordIds?: readonly string[];
   adminKeys?: readonly string[];
+  adminSources?: readonly AdminSource[];
   serverId?: string;
   type?: string;
   from?: Date;
@@ -438,6 +436,7 @@ export interface ResolvedAdminSelector {
   aliases: AdminHistoryAliases;
   identities: CanonicalAdminIdentity[];
   matched: boolean;
+  fallbackCanonicalKey?: string;
 }
 
 export function normalizeServerFilter(serverId: string | undefined): string | undefined {
