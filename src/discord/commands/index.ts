@@ -1,6 +1,14 @@
+import { linkCommand } from './link.js';
 import { rconCommand } from './owner/index.js';
 import type { SlashCommand } from './types.js';
 
+export {
+  canManageAdminLinks,
+  createLinkCommand,
+  formatDiscordUserHandle,
+  linkCommand,
+  type LinkCommandOptions,
+} from './link.js';
 export {
   addServerOption,
   CommandRegistry,
@@ -17,4 +25,4 @@ export type {
 } from './types.js';
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
-export const commands: readonly SlashCommand[] = [rconCommand];
+export const commands: readonly SlashCommand[] = [linkCommand, rconCommand];
