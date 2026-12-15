@@ -152,6 +152,19 @@ export class ServerManager extends EventEmitter<ServerManagerEvents> {
     return server ? server.isLiveAdmin(playFabId) : null;
   }
 
+  /**
+   * Applies a verified RCON admin mutation to `serverId`'s live admin cache.
+   * Returns false when the server id is unknown.
+   */
+  setLiveAdmin(serverId: string, playFabId: string, isAdmin: boolean): boolean {
+    const server = this.servers.get(serverId);
+    if (!server) {
+      return false;
+    }
+    server.setLiveAdmin(playFabId, isAdmin);
+    return true;
+  }
+
   /** Sends an RCON command to a specific server. Rejects if the server ID is unknown. */
   send(serverId: string, command: string, options?: SendOptions): Promise<string> {
     const server = this.servers.get(serverId);

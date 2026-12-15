@@ -16,7 +16,7 @@ export interface AdminAction {
   adminName: string;
   playFabId?: string;
   discordId?: string;
-  /** Execution source when known (discord/ingame/console/automod/system). */
+  /** Original execution source when known (discord/ingame/console/automod/system). */
   source?: AdminSource;
   command: string;
   /** UTC day bucket in YYYY-MM-DD format. */
