@@ -9,6 +9,12 @@
         "receiveMentions": true
       },
       {
+        "name": "Head Admin",
+        "ids": ["100000000000000005"],
+        "commands": ["*"],
+        "receiveMentions": true
+      },
+      {
         "name": "Moderator",
         "ids": ["100000000000000003"],
         "commands": ["ban", "kick", "mute", "unban", "unmute", "warn", "history", "players"],
@@ -52,6 +58,51 @@
       { "at": 5, "action": "globalban", "durationMinutes": 0 }
     ]
   },
+  "banLimits": {
+    "enabled": true,
+    "maxBanDurationMinutes": 20160,
+    "maxMuteDurationMinutes": 20160,
+    "banDurationCapsMinutes": [15, 60, 1440, 4320, 20160],
+    "muteDurationCapsMinutes": [60, 60, 1440, 4320, 20160],
+    "allowPermanent": false,
+    "perTargetWindow": {
+      "maxBans": 3,
+      "maxMutes": 5,
+      "windowHours": 168
+    },
+    "perAdminWindow": {
+      "maxActions": 5,
+      "windowMinutes": 10,
+      "autoLockout": true,
+      "alertOnTrip": true
+    },
+    "overrides": [
+      {
+        "role": "Owner",
+        "bypassBanLimits": true
+      },
+      {
+        "role": "Head Admin",
+        "durationCap": true,
+        "permanent": true
+      },
+      {
+        "playfabId": "0123456789ABCDEF",
+        "servers": ["eu_1"],
+        "bypassBanLimits": true
+      }
+    ]
+  },
+  "globalPunishments": {
+    "perServerTimeoutMs": 5000,
+    "maxConcurrency": 5,
+    "retryQueue": {
+      "enabled": true,
+      "maxAttempts": 5,
+      "backoffMs": 60000,
+      "ttlHours": 24
+    }
+  },
   "servers": [
     {
       "id": "eu_1",
@@ -86,7 +137,17 @@
         "automod": "100000000000000017",
         "killstreak": "100000000000000018",
         "adminCalls": "100000000000000019",
-        "warns": "100000000000000020"
+        "warns": "100000000000000020",
+        "audit": "100000000000000021",
+        "overrides": "100000000000000022",
+        "escalation": "100000000000000023"
+      },
+      "banLimits": {
+        "enabled": true,
+        "perAdminWindow": {
+          "maxActions": 5,
+          "windowMinutes": 10
+        }
       },
       "ingameCommands": ["timeleft", "requestadmin", "killstreak", "votemap", "tp"]
     },

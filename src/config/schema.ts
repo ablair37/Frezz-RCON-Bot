@@ -9,6 +9,196 @@ import { snowflake } from './env.js';
 
 const positiveInt = z.number().int().positive();
 
+const playfabId = z
+  .string()
+  .regex(/^[A-Fa-f0-9]{14,16}$/, 'must be a 14-16 character hexadecimal PlayFab ID');
+
+const perTargetWindowSchema = z.strictObject({
+  /** Max bans per target player within `windowHours`; null/omitted = no ban count limit. */
+  maxBans: positiveInt.nullable().optional(),
+  /** Max mutes per target player within `windowHours`; null/omitted = no mute count limit. */
+  maxMutes: positiveInt.nullable().optional(),
+  windowHours: positiveInt.default(168),
+});
+
+const perTargetWindowOverrideSchema = z.strictObject({
+  maxBans: positiveInt.nullable().optional(),
+  maxMutes: positiveInt.nullable().optional(),
+  windowHours: positiveInt.optional(),
+});
+
+const perAdminWindowSchema = z.strictObject({
+  /** Max ban/mute actions a single admin may take within `windowMinutes`. */
+  maxActions: positiveInt.default(5),
+  windowMinutes: positiveInt.default(10),
+  /** Automatically block further ban/mute actions when the admin trips the rate limit. */
+  autoLockout: z.boolean().default(true),
+  /** Post an alert when tripped (targets server `logChannels.audit`, falling back to `overrides` then `punishments`). */
+  alertOnTrip: z.boolean().default(true),
+});
+
+const perAdminWindowOverrideSchema = z.strictObject({
+  maxActions: positiveInt.optional(),
+  windowMinutes: positiveInt.optional(),
+  autoLockout: z.boolean().optional(),
+  alertOnTrip: z.boolean().optional(),
+});
+
+const banLimitOverrideEntry = z
+  .strictObject({
+    /** Role name matching an entry in `discord.roles[]`. */
+    role: z.string().min(1).optional(),
+    /** Explicit Discord user ID granted this override. */
+    discordUserId: snowflake.optional(),
+    /** Explicit PlayFab ID for in-game/console admins. */
+    playfabId: playfabId.optional(),
+    /** Server IDs this override applies to; omit for every server. */
+    servers: z.array(z.string().min(1)).min(1).optional(),
+    /** Full bypass shorthand (true = bypass all ban limits). */
+    bypassBanLimits: z.boolean().default(false),
+    durationCap: z.boolean().default(false),
+    permanent: z.boolean().default(false),
+    perTargetWindow: z.boolean().default(false),
+    perAdminWindow: z.boolean().default(false),
+  })
+  .superRefine((entry, ctx) => {
+    if (!entry.role && !entry.discordUserId && !entry.playfabId) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'must specify at least one of role, discordUserId, or playfabId',
+      });
+    }
+    if (
+      !entry.bypassBanLimits &&
+      !entry.durationCap &&
+      !entry.permanent &&
+      !entry.perTargetWindow &&
+      !entry.perAdminWindow
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        message:
+          'must enable bypassBanLimits or at least one granular flag (durationCap, permanent, perTargetWindow, perAdminWindow)',
+      });
+    }
+  });
+
+function validateDurationCaps(
+  caps: readonly number[] | undefined,
+  maxCap: number | null | undefined,
+  field: 'banDurationCapsMinutes' | 'muteDurationCapsMinutes',
+  maxField: 'maxBanDurationMinutes' | 'maxMuteDurationMinutes',
+  ctx: z.RefinementCtx,
+): void {
+  if (!caps) return;
+  for (let i = 0; i < caps.length; i++) {
+    const step = caps[i]!;
+    if (i > 0 && step < caps[i - 1]!) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [field, i],
+        message: `must be greater than or equal to previous step (${caps[i - 1]})`,
+      });
+    }
+    if (maxCap !== undefined && maxCap !== null && step > maxCap) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [field, i],
+        message: `cannot exceed ${maxField} (${maxCap})`,
+      });
+    }
+  }
+}
+
+/**
+ * Ban-limit barriers and overrides for human admin actions (Discord and in-game/console).
+ * Automated `warns` and `automod` escalation ladders are bot policy and do not go through `banLimits`.
+ */
+const banLimitsSchema = z
+  .strictObject({
+    enabled: z.boolean().default(false),
+    /** Flat max ban duration in minutes (positive integer); null/omitted = unlimited. Permanent bans (0) are controlled by `allowPermanent`. */
+    maxBanDurationMinutes: positiveInt.nullable().optional(),
+    /** Flat max mute duration in minutes (positive integer); null/omitted = unlimited. Permanent mutes (0) are controlled by `allowPermanent`. */
+    maxMuteDurationMinutes: positiveInt.nullable().optional(),
+    /** Optional non-decreasing max ban durations in minutes by offense number (1st, 2nd, 3rd, ...). */
+    banDurationCapsMinutes: z.array(positiveInt).min(1).optional(),
+    /** Optional non-decreasing max mute durations in minutes by offense number (1st, 2nd, 3rd, ...). */
+    muteDurationCapsMinutes: z.array(positiveInt).min(1).optional(),
+    /** Whether permanent (0-minute) bans and mutes are allowed without an override. */
+    allowPermanent: z.boolean().default(false),
+    perTargetWindow: perTargetWindowSchema.prefault({}),
+    perAdminWindow: perAdminWindowSchema.prefault({}),
+    /** Single canonical list of role, Discord user, and PlayFab admin overrides. */
+    overrides: z.array(banLimitOverrideEntry).default([]),
+  })
+  .superRefine((limits, ctx) => {
+    validateDurationCaps(
+      limits.banDurationCapsMinutes,
+      limits.maxBanDurationMinutes,
+      'banDurationCapsMinutes',
+      'maxBanDurationMinutes',
+      ctx,
+    );
+    validateDurationCaps(
+      limits.muteDurationCapsMinutes,
+      limits.maxMuteDurationMinutes,
+      'muteDurationCapsMinutes',
+      'maxMuteDurationMinutes',
+      ctx,
+    );
+  })
+  .prefault({});
+
+const serverBanLimitsSchema = z
+  .strictObject({
+    enabled: z.boolean().optional(),
+    maxBanDurationMinutes: positiveInt.nullable().optional(),
+    maxMuteDurationMinutes: positiveInt.nullable().optional(),
+    banDurationCapsMinutes: z.array(positiveInt).min(1).optional(),
+    muteDurationCapsMinutes: z.array(positiveInt).min(1).optional(),
+    allowPermanent: z.boolean().optional(),
+    perTargetWindow: perTargetWindowOverrideSchema.optional(),
+    perAdminWindow: perAdminWindowOverrideSchema.optional(),
+  })
+  .superRefine((limits, ctx) => {
+    validateDurationCaps(
+      limits.banDurationCapsMinutes,
+      limits.maxBanDurationMinutes,
+      'banDurationCapsMinutes',
+      'maxBanDurationMinutes',
+      ctx,
+    );
+    validateDurationCaps(
+      limits.muteDurationCapsMinutes,
+      limits.maxMuteDurationMinutes,
+      'muteDurationCapsMinutes',
+      'maxMuteDurationMinutes',
+      ctx,
+    );
+  });
+
+const globalPunishmentsSchema = z
+  .strictObject({
+    /**
+     * Overall per-server timeout budget (ms) for a global punishment operation (which may send
+     * multiple RCON commands, e.g. lift temp ban + apply new ban). Individual RCON commands still
+     * honour `servers[].rcon.commandTimeoutMs`.
+     */
+    perServerTimeoutMs: positiveInt.default(5000),
+    /** Max servers targeted concurrently during global fan-out. */
+    maxConcurrency: positiveInt.default(5),
+    retryQueue: z
+      .strictObject({
+        enabled: z.boolean().default(true),
+        maxAttempts: positiveInt.default(5),
+        backoffMs: positiveInt.default(60_000),
+        ttlHours: positiveInt.default(24),
+      })
+      .prefault({}),
+  })
+  .prefault({});
+
 /** Escalation step for AutoMod and warns: what happens when a player reaches `at` infractions. */
 const thresholdStep = z
   .strictObject({
@@ -142,8 +332,14 @@ const serverSchema = z.strictObject({
       killstreak: snowflake.optional(),
       adminCalls: snowflake.optional(),
       warns: snowflake.optional(),
+      audit: snowflake.optional(),
+      overrides: snowflake.optional(),
+      escalation: snowflake.optional(),
     })
     .prefault({}),
+
+  /** Optional per-server overrides for global `banLimits`. */
+  banLimits: serverBanLimitsSchema.optional(),
 
   /** In-game commands enabled on this server; empty means none. */
   ingameCommands: z.array(z.string().min(1)).default([]),
@@ -181,6 +377,8 @@ export const configSchema = z
         thresholds: thresholdLadder.default([]),
       })
       .prefault({}),
+    banLimits: banLimitsSchema,
+    globalPunishments: globalPunishmentsSchema,
     servers: z.array(serverSchema).min(1, 'must list at least one server'),
   })
   .superRefine((config, ctx) => {
@@ -204,7 +402,16 @@ export const configSchema = z
       ids.add(server.id);
       names.add(server.name);
     });
+    const roleNames = new Set<string>();
     config.discord.roles.forEach((r, roleIndex) => {
+      if (roleNames.has(r.name)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['discord', 'roles', roleIndex, 'name'],
+          message: `duplicate role name "${r.name}"`,
+        });
+      }
+      roleNames.add(r.name);
       r.servers?.forEach((id, i) => {
         if (!ids.has(id)) {
           ctx.addIssue({
@@ -215,8 +422,30 @@ export const configSchema = z
         }
       });
     });
+    config.banLimits.overrides.forEach((override, overrideIndex) => {
+      if (override.role !== undefined && !roleNames.has(override.role)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['banLimits', 'overrides', overrideIndex, 'role'],
+          message: `unknown role name "${override.role}"`,
+        });
+      }
+      override.servers?.forEach((id, i) => {
+        if (!ids.has(id)) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['banLimits', 'overrides', overrideIndex, 'servers', i],
+            message: `unknown server id "${id}"`,
+          });
+        }
+      });
+    });
   });
 
 export type FileConfig = z.infer<typeof configSchema>;
 export type ServerFileConfig = FileConfig['servers'][number];
 export type ThresholdStep = z.infer<typeof thresholdStep>;
+export type BanLimitsConfig = FileConfig['banLimits'];
+export type ServerBanLimitsConfig = NonNullable<ServerFileConfig['banLimits']>;
+export type BanLimitOverrideConfig = BanLimitsConfig['overrides'][number];
+export type GlobalPunishmentsConfig = FileConfig['globalPunishments'];
