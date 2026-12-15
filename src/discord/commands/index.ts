@@ -2,6 +2,7 @@ import { addAdminCommand } from './addadmin.js';
 import { createWarnCommands } from '../../features/warns/commands.js';
 import { whitelistCommand } from '../../features/whitelist/command.js';
 import { killstreaksCommand } from './killstreaks.js';
+import { adminActionsCommand } from '../../features/stats/index.js';
 import { adminsCommand } from './admins.js';
 import { globalAddAdminCommand } from './globaladdadmin.js';
 import { globalRemoveAdminCommand } from './globalremoveadmin.js';
@@ -80,6 +81,7 @@ export const commands: readonly SlashCommand[] = [
   killstreaksCommand,
   whitelistCommand,
   ...historyCommands,
+  adminActionsCommand,
   adminsCommand,
   addAdminCommand,
   removeAdminCommand,
