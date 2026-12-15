@@ -323,17 +323,22 @@ export class AdminGuard {
    * Records an approved/bot-issued admin-list mutation before the corresponding RCON command.
    * The matching observed diff is applied to the expected snapshot without alerting or rollback.
    */
-  authorizeAdminChange(serverId: string, change: AuthorizedAdminChange): void {
+  authorizeAdminChange(serverId: string, change: AuthorizedAdminChange): () => void {
     const state = this.servers.get(serverId);
-    if (!state || !state.resolved.enabled) return;
+    if (!state || !state.resolved.enabled) return () => undefined;
     const expiresAt = this.now() + this.pendingTtlMs;
     this.prunePending(state, this.now());
-    state.pendingMutations.push({
+    const mutation: PendingMutation = {
       action: change.action,
       adminId: normalizePlayerId(change.adminId),
       expiresAt,
       seq: ++this.eventSeq,
-    });
+    };
+    state.pendingMutations.push(mutation);
+    // A failed command must not leave an approval that could suppress a later real change.
+    return () => {
+      state.pendingMutations = state.pendingMutations.filter((entry) => entry !== mutation);
+    };
   }
 
   /** Records a bot-issued punishment broadcast so it is not mistaken for a non-admin action. */

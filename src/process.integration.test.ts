@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 const directories: string[] = [];
 const fixture = fileURLToPath(new URL('./fixtures/process-lifecycle.ts', import.meta.url));
 const entry = fileURLToPath(new URL('./index.ts', import.meta.url));
+const startupFixture = fileURLToPath(new URL('./fixtures/process-startup.ts', import.meta.url));
 
 afterEach(async () => {
   await Promise.all(
@@ -99,7 +100,7 @@ async function logs(cwd: string): Promise<string> {
 describe('real process lifecycle', { timeout: 15_000 }, () => {
   it('starts and drains both console and file logs on natural exit', async () => {
     const cwd = await configuredWorkspace();
-    const result = await run(cwd, entry);
+    const result = await run(cwd, startupFixture);
     expect(result.code, result.stderr).toBe(0);
     expect(result.stderr).toBe('');
     expect(result.stdout).toContain('Frezz started');
@@ -108,7 +109,17 @@ describe('real process lifecycle', { timeout: 15_000 }, () => {
       expect(result.stdout).not.toContain(secret);
     }
     expect(result.stdout).toContain('Shutdown complete');
+    expect(result.stdout).toContain('Application cleanup finished');
     expect(await logs(cwd)).toBe(result.stdout);
+  });
+
+  it('cleans up the application after startup failure', async () => {
+    const cwd = await configuredWorkspace();
+    const result = await run(cwd, startupFixture, 'fail');
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain('Application cleanup finished');
+    expect(result.stdout).toContain('Shutdown complete');
+    expect(result.stdout).not.toContain('Frezz started');
   });
 
   it.each(['SIGINT', 'SIGTERM'])('flushes asynchronous service cleanup on %s', async (signal) => {
