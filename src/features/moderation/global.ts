@@ -60,7 +60,8 @@ export interface GlobalServerManagerLike {
 /** The `PunishmentService` surface used here; `PunishmentService` satisfies it. */
 export interface GlobalPunishmentRecorder {
   recordPunishment(input: RecordPunishmentInput): Promise<RecordPunishmentResult>;
-  registerExpectedEcho(input: ExpectedEchoInput): void;
+  /** Returns an idempotent cancel function (as `PunishmentService` does). */
+  registerExpectedEcho(input: ExpectedEchoInput): (() => void) | void;
 }
 
 /**
@@ -491,8 +492,9 @@ export class GlobalPunishmentService {
     }
     // The caller already reported a timeout for this server: never send a late, unaudited command.
     if (attempt.expired) throw new TimeoutError(this.perServerTimeoutMs, false);
+    let cancelEcho: (() => void) | undefined;
     try {
-      this.recorder.registerExpectedEcho({
+      const cancel = this.recorder.registerExpectedEcho({
         serverId: server.id,
         type: job.echoType,
         targetId: job.playFabId,
@@ -500,6 +502,7 @@ export class GlobalPunishmentService {
         // (src/rcon/fixtures/mordhau-lines.ts), so the echo must match that, not the issuer.
         admin: RCON_ECHO_ADMIN,
       });
+      if (typeof cancel === 'function') cancelEcho = cancel;
     } catch (error) {
       this.logger.warn(
         { event: 'global_echo_register_failed', serverId: server.id, errorName: nameOf(error) },
@@ -508,9 +511,18 @@ export class GlobalPunishmentService {
     }
     attempt.dispatched = true;
     // No `timeoutMs` override: the per-server deadline only stops waiting (see `withDeadline`).
-    const reply = await this.manager.send(server.id, command);
+    let reply: string;
+    try {
+      reply = await this.manager.send(server.id, command);
+    } catch (error) {
+      // A command timeout is uncertain (it may still apply), so its echo stays registered;
+      // any other send error means nothing was applied, so a later real broadcast is logged.
+      if (!(error instanceof RconTimeoutError)) cancelEcho?.();
+      throw error;
+    }
     const text = typeof reply === 'string' ? reply : '';
     if (isPunishmentFailureResponse(text)) {
+      cancelEcho?.();
       return {
         ...base,
         outcome: 'failed',

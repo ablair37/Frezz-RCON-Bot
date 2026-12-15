@@ -806,6 +806,42 @@ describe('echo suppression against real RCON broadcasts', () => {
     expect(store.rows).toHaveLength(2);
   });
 
+  it('cancels the expected echo when a server definitely rejected the command', async () => {
+    const store = new MemoryModerationStore();
+    const recorder = new PunishmentService({ store, clock: { now: () => NOW } });
+    const service = new GlobalPunishmentService({
+      config,
+      manager: {
+        send: (serverId) =>
+          serverId === 'eu2'
+            ? Promise.resolve('Could not ban player')
+            : serverId === 'na2'
+              ? Promise.reject(new Error('Server "na2" is not started'))
+              : Promise.resolve(OK),
+      },
+      recorder,
+      activeLookup: { activeUntil: () => Promise.resolve(null) },
+      now: () => NOW,
+    });
+    await service.apply({
+      type: 'globalban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      durationMinutes: 5,
+      admin: ADMIN,
+    });
+    await expect(
+      recorder.handlePunishmentBroadcast('eu1', rconBroadcast('banned')),
+    ).resolves.toEqual({
+      suppressed: true,
+    });
+    // A later, unrelated RCON ban on a server that rejected ours must still be logged.
+    for (const serverId of ['eu2', 'na2']) {
+      const result = await recorder.handlePunishmentBroadcast(serverId, rconBroadcast('banned'));
+      expect(result.suppressed, serverId).toBe(false);
+    }
+  });
+
   it('suppresses the RCON echo of a synced unban on the other servers', async () => {
     const store = new MemoryModerationStore();
     const recorder = new PunishmentService({ store, clock: { now: () => NOW } });
