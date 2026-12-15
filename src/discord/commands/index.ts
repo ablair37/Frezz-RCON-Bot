@@ -1,5 +1,20 @@
+import {
+  chatlogCommand,
+  infoCommand,
+  pingCommand,
+  playersCommand,
+  serverCommand,
+} from './info/index.js';
+import { linkCommand } from './link.js';
 import type { SlashCommand } from './types.js';
 
+export {
+  canManageAdminLinks,
+  createLinkCommand,
+  formatDiscordUserHandle,
+  linkCommand,
+  type LinkCommandOptions,
+} from './link.js';
 export {
   addOptionalServerOption,
   addServerOption,
@@ -8,7 +23,15 @@ export {
   SERVER_OPTION,
 } from './registry.js';
 export { createKillstreaksCommand, type KillstreaksCommandSource } from './killstreaks.js';
+export * from './info/index.js';
 export type { AutocompleteContext, CommandContext, SlashCommand } from './types.js';
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
-export const commands: readonly SlashCommand[] = [];
+export const commands: readonly SlashCommand[] = [
+  linkCommand,
+  playersCommand,
+  serverCommand,
+  chatlogCommand,
+  infoCommand,
+  pingCommand,
+];
