@@ -339,7 +339,9 @@ export class AdminActivityTracker {
       if (session.serverId !== serverId) continue;
       const online = server.getOnlinePlayer(session.playFabId) !== undefined;
       const stillAdmin = manager.isLiveAdmin(serverId, session.playFabId);
-      if (!online || !stillAdmin) {
+      // `null` means the admin list is unknown (e.g. reconnect refresh in flight):
+      // do not end an online admin's session on an unknown list.
+      if (!online || stillAdmin === false) {
         const result = await this.endSession({
           serverId,
           playFabId: session.playFabId,
@@ -352,7 +354,7 @@ export class AdminActivityTracker {
     if (server.config.saveAdminActivity !== false) {
       for (const player of server.getOnlinePlayers()) {
         const playFabId = requirePlayFabId(player.playFabId);
-        if (!manager.isLiveAdmin(serverId, playFabId)) continue;
+        if (manager.isLiveAdmin(serverId, playFabId) !== true) continue;
         if (this.active.has(sessionKey(serverId, playFabId))) continue;
         const result = await this.startSession({
           serverId,
@@ -414,7 +416,7 @@ export class AdminActivityTracker {
     const onLogin = (payload: ServerLoginEvent): void => {
       const server = manager.getServer(payload.serverId);
       if (!server || !hasActivityEnabled(server)) return;
-      if (!manager.isLiveAdmin(payload.serverId, payload.player.playFabId)) return;
+      if (manager.isLiveAdmin(payload.serverId, payload.player.playFabId) !== true) return;
       const adminName = payload.player.name || payload.event.name || undefined;
       void this.startSession({
         serverId: payload.serverId,

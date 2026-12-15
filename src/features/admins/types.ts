@@ -65,7 +65,8 @@ export interface AdminManagerPort {
   getServer(serverId: string): AdminServerConnectionLike | undefined;
   getAllServers(): readonly AdminServerConnectionLike[];
   setLiveAdmin(serverId: string, playFabId: string, isAdmin: boolean): boolean;
-  isLiveAdmin(serverId: string, playFabId: string): boolean;
+  /** `null` means the server is unknown, disconnected, or its admin list is not yet known. */
+  isLiveAdmin(serverId: string, playFabId: string): boolean | null;
 }
 
 export interface AdminMutationInput {
