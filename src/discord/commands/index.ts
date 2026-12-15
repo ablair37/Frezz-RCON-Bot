@@ -1,5 +1,13 @@
+import { linkCommand } from './link.js';
 import type { SlashCommand } from './types.js';
 
+export {
+  canManageAdminLinks,
+  createLinkCommand,
+  formatDiscordUserHandle,
+  linkCommand,
+  type LinkCommandOptions,
+} from './link.js';
 export {
   addServerOption,
   CommandRegistry,
@@ -9,4 +17,4 @@ export {
 export type { AutocompleteContext, CommandContext, SlashCommand } from './types.js';
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
-export const commands: readonly SlashCommand[] = [];
+export const commands: readonly SlashCommand[] = [linkCommand];
