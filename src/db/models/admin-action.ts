@@ -22,6 +22,14 @@ export interface AdminAction {
   /** UTC day bucket in YYYY-MM-DD format. */
   date: string;
   count: number;
+  /** Most recent raw input/command for audited one-off commands such as `/rcon`. */
+  lastCommand?: string;
+  /** Timestamp of the most recent audited invocation. */
+  lastTimestamp?: Date;
+  /** Whether the most recent audited invocation succeeded. */
+  lastSuccess?: boolean;
+  /** Error/denial reason from the most recent audited invocation, if it failed. */
+  lastError?: string;
 }
 
 const adminActionSchema = new Schema<AdminAction>(
@@ -52,6 +60,10 @@ const adminActionSchema = new Schema<AdminAction>(
       default: 0,
       min: [0, 'count cannot be negative'],
     },
+    lastCommand: { type: String, trim: true },
+    lastTimestamp: { type: Date },
+    lastSuccess: { type: Boolean },
+    lastError: { type: String, trim: true },
   },
   {
     collection: 'admin_actions',

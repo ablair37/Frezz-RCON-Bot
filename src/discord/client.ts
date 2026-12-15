@@ -2,6 +2,7 @@ import { Client, Events, GatewayIntentBits, REST } from 'discord.js';
 import type { Logger } from 'pino';
 import type { AppConfig } from '../config/index.js';
 import { CommandRegistry, registerGuildCommands } from './commands/registry.js';
+import { createDiscordChannelAuditSink, setDefaultRconAuditSink } from './commands/owner/index.js';
 import type { SlashCommand } from './commands/types.js';
 import { createInteractionHandler } from './router.js';
 
@@ -24,6 +25,10 @@ export function createDiscordBot(options: DiscordBotOptions): DiscordBot {
   const { config } = options;
   const logger = options.logger.child({ service: 'discord' });
   const registry = new CommandRegistry(options.commands);
+  const rest = new REST().setToken(config.env.DISCORD_TOKEN);
+  // Production composition wiring: audit entries from owner commands (e.g. /rcon) post to each
+  // server's configured `logChannels.audit` channel through the Discord REST API.
+  setDefaultRconAuditSink(createDiscordChannelAuditSink(rest));
   const client = new Client({
     intents: [GatewayIntentBits.Guilds],
     // No @everyone, role or user pings unless a message opts in explicitly.
@@ -45,7 +50,6 @@ export function createDiscordBot(options: DiscordBotOptions): DiscordBot {
     client,
     registry,
     async start() {
-      const rest = new REST().setToken(config.env.DISCORD_TOKEN);
       const count = await registerGuildCommands(
         rest,
         config.env.DISCORD_APP_ID,
