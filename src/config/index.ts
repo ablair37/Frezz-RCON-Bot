@@ -1,7 +1,11 @@
 export { envSchema, rconPasswordEnvName, snowflake, type Env } from './env.js';
 export {
   configSchema,
+  type BanLimitOverrideConfig,
+  type BanLimitsConfig,
   type FileConfig,
+  type GlobalPunishmentsConfig,
+  type ServerBanLimitsConfig,
   type ServerFileConfig,
   type ThresholdStep,
 } from './schema.js';

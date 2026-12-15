@@ -48,6 +48,29 @@ describe('parseConfig', () => {
     expect(server?.mapVote.enabled).toBe(false);
     expect(server?.killstreaks).toEqual({ enabled: false, countBotKills: false });
     expect(server?.logChannels).toEqual({});
+    expect(server?.banLimits).toBeUndefined();
+    expect(config.banLimits).toEqual({
+      enabled: false,
+      allowPermanent: false,
+      perTargetWindow: { windowHours: 168 },
+      perAdminWindow: {
+        maxActions: 5,
+        windowMinutes: 10,
+        autoLockout: true,
+        alertOnTrip: true,
+      },
+      overrides: [],
+    });
+    expect(config.globalPunishments).toEqual({
+      perServerTimeoutMs: 5000,
+      maxConcurrency: 5,
+      retryQueue: {
+        enabled: true,
+        maxAttempts: 5,
+        backoffMs: 60_000,
+        ttlHours: 24,
+      },
+    });
   });
 
   it('accepts config.example.json', () => {
@@ -56,6 +79,14 @@ describe('parseConfig', () => {
 
     expect(config.servers.map((s) => s.id)).toEqual(['eu_1', 'na_1']);
     expect(config.automod.thresholds.map((s) => s.at)).toEqual([1, 3, 5, 8]);
+    expect(config.banLimits.enabled).toBe(true);
+    expect(config.banLimits.banDurationCapsMinutes).toEqual([15, 60, 1440, 4320, 20160]);
+    expect(config.banLimits.muteDurationCapsMinutes).toEqual([60, 60, 1440, 4320, 20160]);
+    expect(config.banLimits.overrides).toHaveLength(2);
+    expect(config.globalPunishments.retryQueue.maxAttempts).toBe(5);
+    expect(config.servers[0]?.logChannels.audit).toBe('100000000000000021');
+    expect(config.servers[0]?.logChannels.overrides).toBe('100000000000000022');
+    expect(config.servers[0]?.logChannels.escalation).toBe('100000000000000023');
   });
 
   it('reports every missing or placeholder secret at once', () => {
@@ -190,6 +221,148 @@ describe('parseConfig', () => {
     expect(problemsFor({ ...minimalConfig(), timezone: 'Mars/Olympus' })).toEqual([
       'config.json timezone: must be an IANA time zone such as "UTC" or "America/New_York"',
     ]);
+  });
+
+  it('accepts per-server banLimits overrides, role bypasses, and explicit overrides', () => {
+    const raw = minimalConfig();
+    raw.discord = {
+      guildId: '100000000000000001',
+      roles: [
+        {
+          name: 'Owner',
+          ids: ['100000000000000002'],
+          commands: ['*'],
+          bypassBanLimits: true,
+        },
+        {
+          name: 'Head Admin',
+          ids: ['100000000000000003'],
+          commands: ['*'],
+          bypassBanLimits: { durationCap: true, permanent: true },
+        },
+      ],
+    };
+    raw.banLimits = {
+      enabled: true,
+      maxBanDurationMinutes: null,
+      maxMuteDurationMinutes: 0,
+      banDurationCapsMinutes: [15, 60, 1440, 4320, 20160],
+      muteDurationCapsMinutes: [60, 60, 1440, 4320, 20160],
+      allowPermanent: true,
+      perTargetWindow: { maxBans: 3, maxMutes: null, windowHours: 72 },
+      perAdminWindow: { maxActions: 8, windowMinutes: 15, autoLockout: false, alertOnTrip: true },
+      overrides: [
+        { role: 'Head Admin', durationCap: true, permanent: true },
+        { discordUserId: '100000000000000099', bypassBanLimits: true, servers: ['eu_1'] },
+        { playfabId: 'A1B2C3D4E5F60708', perAdminWindow: true },
+      ],
+    };
+    raw.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        banLimits: {
+          enabled: false,
+          maxBanDurationMinutes: 60,
+          perTargetWindow: { maxBans: 2 },
+          perAdminWindow: { maxActions: 3 },
+        },
+        logChannels: {
+          audit: '100000000000000030',
+          overrides: '100000000000000031',
+          escalation: '100000000000000032',
+        },
+      },
+    ];
+
+    const config = parseConfig(raw, validEnv);
+    expect(config.discord.roles[0]?.bypassBanLimits).toBe(true);
+    expect(config.discord.roles[1]?.bypassBanLimits).toEqual({
+      all: false,
+      durationCap: true,
+      permanent: true,
+      perTargetWindow: false,
+      perAdminWindow: false,
+    });
+    expect(config.banLimits.maxBanDurationMinutes).toBeNull();
+    expect(config.banLimits.maxMuteDurationMinutes).toBe(0);
+    expect(config.banLimits.perTargetWindow).toEqual({
+      maxBans: 3,
+      maxMutes: null,
+      windowHours: 72,
+    });
+    expect(config.servers[0]?.banLimits).toEqual({
+      enabled: false,
+      maxBanDurationMinutes: 60,
+      perTargetWindow: { maxBans: 2 },
+      perAdminWindow: { maxActions: 3 },
+    });
+  });
+
+  it('rejects negative or zero values in banLimits and globalPunishments', () => {
+    const raw = minimalConfig();
+    raw.banLimits = {
+      maxBanDurationMinutes: -1,
+      maxMuteDurationMinutes: -5,
+      banDurationCapsMinutes: [0],
+      muteDurationCapsMinutes: [],
+      perTargetWindow: { maxBans: 0, maxMutes: -2, windowHours: 0 },
+      perAdminWindow: { maxActions: 0, windowMinutes: -1 },
+    };
+    raw.globalPunishments = {
+      perServerTimeoutMs: 0,
+      maxConcurrency: -1,
+      retryQueue: { maxAttempts: 0, backoffMs: -10, ttlHours: 0 },
+    };
+
+    const problems = problemsFor(raw);
+    expect(problems).toHaveLength(14);
+    expect(problems.some((p) => p.startsWith('config.json banLimits.maxBanDurationMinutes:'))).toBe(
+      true,
+    );
+    expect(
+      problems.some((p) => p.startsWith('config.json banLimits.banDurationCapsMinutes[0]:')),
+    ).toBe(true);
+    expect(
+      problems.some((p) => p.startsWith('config.json banLimits.perTargetWindow.maxBans:')),
+    ).toBe(true);
+    expect(
+      problems.some((p) => p.startsWith('config.json banLimits.perAdminWindow.maxActions:')),
+    ).toBe(true);
+    expect(
+      problems.some((p) => p.startsWith('config.json globalPunishments.perServerTimeoutMs:')),
+    ).toBe(true);
+    expect(
+      problems.some((p) => p.startsWith('config.json globalPunishments.retryQueue.ttlHours:')),
+    ).toBe(true);
+  });
+
+  it('rejects unknown role names, unknown server ids, and malformed banLimits overrides', () => {
+    const raw = minimalConfig();
+    raw.discord = {
+      guildId: '100000000000000001',
+      roles: [{ name: 'Moderator', ids: ['100000000000000002'] }],
+    };
+    raw.banLimits = {
+      overrides: [
+        { role: 'Ghost Role', servers: ['missing_srv'], bypassBanLimits: true },
+        { playfabId: 'not-hex', durationCap: true },
+        { bypassBanLimits: true },
+        { role: 'Moderator' },
+      ],
+    };
+
+    const problems = problemsFor(raw);
+    expect(problems).toEqual(
+      expect.arrayContaining([
+        'config.json banLimits.overrides[0].role: unknown role name "Ghost Role"',
+        'config.json banLimits.overrides[0].servers[0]: unknown server id "missing_srv"',
+        'config.json banLimits.overrides[1].playfabId: must be a 16-character hexadecimal PlayFab ID',
+        'config.json banLimits.overrides[2]: must specify at least one of role, discordUserId, or playfabId',
+        'config.json banLimits.overrides[3]: must enable bypassBanLimits or at least one granular flag (durationCap, permanent, perTargetWindow, perAdminWindow)',
+      ]),
+    );
   });
 });
 
