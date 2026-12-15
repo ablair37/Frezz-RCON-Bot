@@ -65,6 +65,8 @@ export type InGameCommandHandler = (context: InGameCommandContext) => void | Pro
 export interface InGameCommandDefinition {
   name: string;
   aliases?: readonly string[];
+  /** Free-form text: skip shell tokenization and expose the literal message as parsed.raw. */
+  rawArgs?: boolean;
   /** Require the caller to be in the live adminlist. Default: false. */
   adminOnly?: boolean;
   /** Optional per-server allow-list; when omitted, config `ingameCommands` alone decides. */
@@ -141,7 +143,7 @@ export class InGameCommandRouter {
     this.prefix = options.config.ingamePrefix;
     this.manager = options.manager;
     this.logger = options.logger;
-    this.now = options.now ?? Date.now;
+    this.now = options.now ?? (() => performance.now());
 
     for (const server of options.config.servers) {
       this.servers.set(server.id, {
@@ -279,7 +281,14 @@ export class InGameCommandRouter {
 
     let parsed: ParsedArguments;
     try {
-      parsed = parseCommandArguments(rawArgs);
+      parsed = definition.rawArgs
+        ? {
+            raw: rawArgs,
+            tokens: rawArgs ? [rawArgs] : [],
+            positional: rawArgs ? [rawArgs] : [],
+            options: {},
+          }
+        : parseCommandArguments(rawArgs);
     } catch (err) {
       if (err instanceof ArgumentParseError) {
         await reply(`Invalid arguments: ${err.message}`);

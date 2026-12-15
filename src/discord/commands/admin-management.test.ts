@@ -206,9 +206,13 @@ describe('admin management slash command registration', () => {
     expect(commands.map((command) => command.data.name).sort()).toEqual([
       'addadmin',
       'admins',
+      'banned',
       'chatlog',
+      'deletehistory',
+      'deletepunishment',
       'globaladdadmin',
       'globalremoveadmin',
+      'history',
       'info',
       'link',
       'ping',

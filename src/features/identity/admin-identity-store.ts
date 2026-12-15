@@ -1,4 +1,4 @@
-import mongoose from 'mongoose';
+import mongoose, { type ClientSession } from 'mongoose';
 import {
   AdminActionModel,
   PunishmentModel,
@@ -7,6 +7,7 @@ import {
   type Punishment,
 } from '../../db/index.js';
 import {
+  copyAdminActionMetadata,
   normalizeCommand,
   toUtcDateKey,
   type AdminActionRecord,
@@ -136,15 +137,27 @@ function toAdminActionRecord(doc: LeanWithId<AdminAction>): AdminActionRecord {
     command: doc.command,
     date: doc.date,
     count: doc.count,
+    ...copyAdminActionMetadata(doc),
   };
 }
 
-export function createMongooseAdminAuditStore(): AdminAuditStore {
+export function createMongooseAdminAuditStore(session?: ClientSession): AdminAuditStore {
+  const runInTransaction = <T>(operation: (store: AdminAuditStore) => Promise<T>): Promise<T> =>
+    mongoose.connection.transaction(
+      (activeSession) => operation(createMongooseAdminAuditStore(activeSession)),
+      {
+        readConcern: { level: 'snapshot' },
+        writeConcern: { w: 'majority' },
+        readPreference: 'primary',
+      },
+    );
   return {
+    ...(session ? { inTransaction: true } : { runInTransaction }),
     async findPunishments(filter: AdminRecordFilter): Promise<PunishmentRecord[]> {
       const query = PunishmentModel.find(
         buildPunishmentMongoFilter(filter) as mongoose.QueryFilter<Punishment>,
       ).sort({ date: -1, _id: -1 });
+      if (session) query.session(session);
       if (filter.limit !== undefined && filter.limit > 0) {
         query.limit(filter.limit);
       }
@@ -156,6 +169,7 @@ export function createMongooseAdminAuditStore(): AdminAuditStore {
       const query = AdminActionModel.find(
         buildAdminActionMongoFilter(filter) as mongoose.QueryFilter<AdminAction>,
       ).sort({ date: -1, _id: -1 });
+      if (session) query.session(session);
       if (filter.limit !== undefined && filter.limit > 0) {
         query.limit(filter.limit);
       }
@@ -167,10 +181,11 @@ export function createMongooseAdminAuditStore(): AdminAuditStore {
       filter: AdminRecordFilter;
       entries: readonly AdminActionRecordInput[];
     }): Promise<{ deleted: number; inserted: number }> {
+      if (!session) return runInTransaction((store) => store.replaceAdminActions(input));
       const deleteFilter = buildAdminActionMongoFilter(
         input.filter,
       ) as mongoose.QueryFilter<AdminAction>;
-      const result = await AdminActionModel.deleteMany(deleteFilter);
+      const result = await AdminActionModel.deleteMany(deleteFilter, { session });
       const deleted = result.deletedCount ?? 0;
       if (input.entries.length > 0) {
         await AdminActionModel.insertMany(
@@ -184,7 +199,9 @@ export function createMongooseAdminAuditStore(): AdminAuditStore {
             command: entry.command,
             date: entry.date,
             count: entry.count,
+            ...copyAdminActionMetadata(entry),
           })),
+          { session, ordered: true },
         );
       }
       return { deleted, inserted: input.entries.length };

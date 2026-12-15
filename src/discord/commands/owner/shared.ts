@@ -431,6 +431,7 @@ export function buildAdminActionAuditUpdate(entry: RconAuditEntry): AdminActionA
 export function createAdminActionRconAuditStore(): RconAuditStore {
   return {
     async record(entry) {
+      if (entry.outcome !== 'success' && entry.outcome !== 'error') return;
       if (!isDatabaseConnected()) {
         throw new Error('Database is not connected');
       }
@@ -452,12 +453,12 @@ export interface RconAuditDispatcherDeps {
 /** Starts sink and store delivery without awaiting; failures are logged, never thrown. */
 export function dispatchRconAudit(entry: RconAuditEntry, deps: RconAuditDispatcherDeps): void {
   const { sink, store, logger } = deps;
+  // Retain every attempt locally even when channel delivery is rate-limited or fails.
+  logger.info({ audit: entry }, 'RCON command audited');
   if (sink) {
     invokeAudit(() => sink(entry), logger, 'RCON audit sink');
-  } else {
-    logger.info({ audit: entry }, 'RCON command audited');
   }
-  if (store) {
+  if (store && (entry.outcome === 'success' || entry.outcome === 'error')) {
     invokeAudit(() => store.record(entry), logger, 'RCON audit store');
   }
 }

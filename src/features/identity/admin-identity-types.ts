@@ -265,7 +265,26 @@ export interface PunishmentRecord {
   legacyId?: string;
 }
 
-export interface AdminActionRecord {
+export interface AdminActionMetadata {
+  lastCommand?: string;
+  lastTimestamp?: Date;
+  lastSuccess?: boolean;
+  lastError?: string;
+}
+
+/** Copy one invocation as a unit; in particular, preserve false and empty values. */
+export function copyAdminActionMetadata(record: AdminActionMetadata): AdminActionMetadata {
+  return {
+    ...(record.lastCommand !== undefined ? { lastCommand: record.lastCommand } : {}),
+    ...(record.lastTimestamp !== undefined
+      ? { lastTimestamp: new Date(record.lastTimestamp.getTime()) }
+      : {}),
+    ...(record.lastSuccess !== undefined ? { lastSuccess: record.lastSuccess } : {}),
+    ...(record.lastError !== undefined ? { lastError: record.lastError } : {}),
+  };
+}
+
+export interface AdminActionRecord extends AdminActionMetadata {
   id: string;
   serverId: string;
   adminKey: string;
@@ -278,7 +297,7 @@ export interface AdminActionRecord {
   count: number;
 }
 
-export interface AdminActionRecordInput {
+export interface AdminActionRecordInput extends AdminActionMetadata {
   serverId: string;
   adminKey: string;
   adminName: string;
@@ -303,6 +322,10 @@ export interface AdminRecordFilter {
 }
 
 export interface AdminAuditStore {
+  /** Mongo forbids parallel operations within a transaction's session. */
+  inTransaction?: boolean;
+  /** Run a whole read/compute/replace cycle on one snapshot; callback may be retried. */
+  runInTransaction?<T>(operation: (store: AdminAuditStore) => Promise<T>): Promise<T>;
   findPunishments(filter: AdminRecordFilter): Promise<PunishmentRecord[]>;
   findAdminActions(filter: AdminRecordFilter): Promise<AdminActionRecord[]>;
   replaceAdminActions(input: {
