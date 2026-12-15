@@ -1,4 +1,8 @@
-export { createAdminActionsCommand, type StatsCommandOptions } from './commands.js';
+export {
+  adminActionsCommand,
+  createAdminActionsCommand,
+  type StatsCommandOptions,
+} from './commands.js';
 export {
   buildStatsDataset,
   queryStats,

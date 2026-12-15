@@ -205,6 +205,7 @@ describe('admin management slash command registration', () => {
     const registry = new CommandRegistry(commands);
     expect(commands.map((command) => command.data.name).sort()).toEqual([
       'addadmin',
+      'adminactions',
       'admins',
       'banned',
       'chatlog',

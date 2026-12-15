@@ -5,6 +5,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AppConfig } from '../../config/index.js';
 import type { CommandContext } from '../../discord/commands/types.js';
 import { canUseCommand } from '../../discord/permissions.js';
+import { commands } from '../../discord/commands/index.js';
+import { CommandRegistry } from '../../discord/commands/registry.js';
 import {
   createAdminIdentityService,
   createPlayerLinkService,
@@ -268,6 +270,12 @@ async function commandHarness() {
   return { command, ctx, values, replies, aggregate, rebuild, confirm };
 }
 describe('adminactions command', () => {
+  it('is registered in the application command list', () => {
+    const registered = new CommandRegistry(commands).get('adminactions');
+    expect(registered).toBeDefined();
+    expect(registered?.data.name).toBe('adminactions');
+    expect(registered?.access).toBe('restricted');
+  });
   it('requires an unscoped configured admin command grant and stays ephemeral', async () => {
     const { command } = await commandHarness();
     expect(command).toMatchObject({ access: 'restricted', visibility: 'ephemeral' });

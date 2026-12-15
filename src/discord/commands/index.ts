@@ -1,4 +1,5 @@
 import { addAdminCommand } from './addadmin.js';
+import { adminActionsCommand } from '../../features/stats/index.js';
 import { adminsCommand } from './admins.js';
 import { globalAddAdminCommand } from './globaladdadmin.js';
 import { globalRemoveAdminCommand } from './globalremoveadmin.js';
@@ -69,6 +70,7 @@ export type {
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
 export const commands: readonly SlashCommand[] = [
   ...historyCommands,
+  adminActionsCommand,
   adminsCommand,
   addAdminCommand,
   removeAdminCommand,

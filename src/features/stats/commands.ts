@@ -250,3 +250,5 @@ export function createAdminActionsCommand(options: StatsCommandOptions = {}): Sl
     },
   };
 }
+
+export const adminActionsCommand = createAdminActionsCommand();
