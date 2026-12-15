@@ -1043,6 +1043,32 @@ describe('ServerManager', () => {
     await manager.stop();
   });
 
+  it('applies verified admin cache mutations through ServerManager.setLiveAdmin', async () => {
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1' })],
+      refreshIntervalMs: 0,
+      clientFactory: (opts) =>
+        new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'adminlist') return '';
+          return 'OK';
+        }),
+    });
+
+    await manager.start();
+    await flushMicrotasks();
+
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBe(false);
+    expect(manager.setLiveAdmin('eu_1', PLAYFAB_ADMIN_1.toLowerCase(), true)).toBe(true);
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBe(true);
+    expect(manager.getServer('eu_1')!.getAdmins().has(PLAYFAB_ADMIN_1)).toBe(true);
+    expect(manager.setLiveAdmin('eu_1', PLAYFAB_ADMIN_1, false)).toBe(true);
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBe(false);
+    expect(manager.setLiveAdmin('unknown', PLAYFAB_ADMIN_1, true)).toBe(false);
+
+    await manager.stop();
+  });
+
   it('re-exports Mordhau parser helpers from src/rcon/index.ts', () => {
     expect(typeof parseBroadcast).toBe('function');
     expect(typeof parsePlayerList).toBe('function');

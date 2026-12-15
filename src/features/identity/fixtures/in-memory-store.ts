@@ -11,10 +11,12 @@ function duplicateKeyError(message = 'E11000 duplicate key error'): Error & { co
  * Deterministic in-memory implementation of {@link PlayerLinkStore} with unique index checks
  * and atomic single-use code consumption semantics mirroring MongoDB.
  */
-export function createInMemoryPlayerLinkStore(): PlayerLinkStore & {
+export interface InMemoryPlayerLinkStore extends PlayerLinkStore {
   links: Map<string, PlayerLink>;
   codes: Map<string, LinkCode>;
-} {
+}
+
+export function createInMemoryPlayerLinkStore(): InMemoryPlayerLinkStore {
   const links = new Map<string, PlayerLink>(); // keyed by playFabId
   const codes = new Map<string, LinkCode>(); // keyed by code
 

@@ -226,6 +226,20 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     return this.admins.has(normalizePlayerId(playFabId));
   }
 
+  /**
+   * Applies a verified RCON `addadmin`/`removeadmin` result to the live admin cache.
+   * Callers must invoke this only after the RCON response confirms success; a failed
+   * command must leave the cache untouched.
+   */
+  setLiveAdmin(playFabId: string, isAdmin: boolean): void {
+    const normalized = normalizePlayerId(playFabId);
+    if (isAdmin) {
+      this.admins.add(normalized);
+    } else {
+      this.admins.delete(normalized);
+    }
+  }
+
   /** Sends an RCON command directly to this server's client. */
   send(command: string, options?: SendOptions): Promise<string> {
     if (this.stopping || !this.started) {

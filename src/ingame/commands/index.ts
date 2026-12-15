@@ -2,6 +2,7 @@ import type { InGameCommandManager, InGameCommandRouter } from '../router.js';
 import { createRequestAdminCommand, type RequestAdminOptions } from './requestadmin.js';
 import { createTimeleftCommand } from './timeleft.js';
 
+export { registerKillstreakCommands, type KillstreakCommandRegistrar } from './killstreaks.js';
 export { createTimeleftCommand } from './timeleft.js';
 export {
   createRequestAdminCommand,

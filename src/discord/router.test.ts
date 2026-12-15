@@ -2,7 +2,7 @@ import { MessageFlags, SlashCommandBuilder, type Interaction } from 'discord.js'
 import { pino } from 'pino';
 import { describe, expect, it, vi } from 'vitest';
 import type { AppConfig } from '../config/index.js';
-import { addServerOption, CommandRegistry } from './commands/registry.js';
+import { addOptionalServerOption, addServerOption, CommandRegistry } from './commands/registry.js';
 import type { CommandContext, SlashCommand } from './commands/types.js';
 import { createInteractionHandler, MESSAGES } from './router.js';
 
@@ -91,6 +91,44 @@ function run(commands: SlashCommand[], interaction: object) {
 const ok = async (ctx: CommandContext) => ctx.reply('kicked');
 
 describe('slash commands', () => {
+  it('allows an omitted optional server without firing the rejection audit hook', async () => {
+    const execute = vi.fn(ok);
+    const onRejected = vi.fn(async () => {});
+    const interaction = {
+      ...chatInput(),
+      options: {
+        getString: (_name: string, required?: boolean) => {
+          if (required) throw new Error('Optional server was requested as required');
+          return null;
+        },
+      },
+    };
+    const data = addOptionalServerOption(
+      new SlashCommandBuilder().setName('kick').setDescription('Optional server test'),
+    ).toJSON();
+    await run([{ data, serverOption: true, execute, onRejected }], interaction);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(execute.mock.calls[0]?.[0].server).toBeUndefined();
+    expect(onRejected).not.toHaveBeenCalled();
+  });
+
+  it('audits an invalid selection even when the server option is optional', async () => {
+    const execute = vi.fn(ok);
+    const onRejected = vi.fn(async () => {});
+    const interaction = chatInput({ server: 'missing_server' });
+    const data = addOptionalServerOption(
+      new SlashCommandBuilder().setName('kick').setDescription('Optional server test'),
+    ).toJSON();
+    await run([{ data, serverOption: true, execute, onRejected }], interaction);
+    expect(execute).not.toHaveBeenCalled();
+    expect(onRejected).toHaveBeenCalledWith(
+      expect.objectContaining({ reason: 'unknown_server', requestedServerId: 'missing_server' }),
+    );
+    expect(interaction.reply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: MESSAGES.unknownServer }),
+    );
+  });
+
   it('defers ephemerally, runs the command and passes the server', async () => {
     const execute = vi.fn(ok);
     const interaction = chatInput({ server: 'eu_1' });
