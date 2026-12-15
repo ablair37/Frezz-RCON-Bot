@@ -84,11 +84,13 @@ async function handleCommand(
 
   let server: ServerConfig | undefined;
   if (command.serverOption) {
-    const serverId = interaction.options.getString(SERVER_OPTION, true);
-    server = config.servers.find((s) => s.id === serverId);
-    if (!server) {
-      await ephemeral(interaction, MESSAGES.unknownServer);
-      return;
+    const serverId = interaction.options.getString(SERVER_OPTION);
+    if (serverId !== null) {
+      server = config.servers.find((s) => s.id === serverId);
+      if (!server) {
+        await ephemeral(interaction, MESSAGES.unknownServer);
+        return;
+      }
     }
   }
 

@@ -35,6 +35,7 @@ export {
   type SaySender,
   type ThrottledSayOptions,
 } from './say.js';
+export { registerKillstreakCommands, type KillstreakCommandRegistrar } from './commands/index.js';
 export {
   DEFAULT_BUCKET_BURST,
   DEFAULT_BUCKET_REFILL_INTERVAL_MS,
