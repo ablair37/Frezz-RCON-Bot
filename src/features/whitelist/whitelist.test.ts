@@ -36,6 +36,7 @@ class FakeManager extends EventEmitter implements WhitelistManager {
   readonly events: string[] = [];
   readonly online = new Map<string, OnlinePlayer[]>();
   readonly admins = new Map<string, Set<string>>();
+  readonly unknownAdmins = new Set<string>();
   sendHandler: SendHandler = () => Promise.resolve('OK');
   refreshHandler: (serverId: string) => Promise<void> = () => Promise.resolve();
 
@@ -56,7 +57,8 @@ class FakeManager extends EventEmitter implements WhitelistManager {
     return this.online.get(serverId) ?? [];
   }
 
-  isLiveAdmin(serverId: string, playFabId: string): boolean {
+  isLiveAdmin(serverId: string, playFabId: string): boolean | null {
+    if (this.unknownAdmins.has(serverId)) return null;
     return this.admins.get(serverId)?.has(playFabId.toUpperCase()) ?? false;
   }
 }
@@ -391,6 +393,24 @@ describe('WhitelistService login enforcement', () => {
     ]);
   });
 
+  it('does not kick when the live admin status is unknown on login', async () => {
+    const h = makeHarness({
+      servers: [{ id: EU, name: 'EU #1', whitelist: { enabled: true, kickOnlineOnEnable: false } }],
+    });
+    await h.service.addPlayer(EU, PF_A);
+    h.manager.unknownAdmins.add(EU);
+
+    await expect(h.service.handleLogin(loginEvent(EU, PF_B))).resolves.toEqual({
+      action: 'admin-unknown',
+      playFabId: PF_B,
+    });
+    await expect(h.service.handleLogin(loginEvent(EU, PF_A))).resolves.toEqual({
+      action: 'whitelisted',
+      playFabId: PF_A,
+    });
+    expect(h.manager.sent).toEqual([]);
+  });
+
   it('does nothing on logout events, disabled servers, or invalid IDs', async () => {
     const h = makeHarness();
     await expect(h.service.handleLogin(loginEvent(EU, PF_B, 'out'))).resolves.toEqual({
@@ -587,11 +607,45 @@ describe('WhitelistService enable-time online enforcement', () => {
     ]);
   });
 
+  it('skips kicks and reports unknown live admin status during online enforcement', async () => {
+    const h = makeHarness();
+    h.manager.online.set(EU, [onlinePlayer(PF_B)]);
+    h.manager.unknownAdmins.add(EU);
+
+    const result = await h.service.enableServer(EU);
+
+    expect(result.whitelist.enabled).toBe(true);
+    expect(result.enforcement).toEqual({
+      serverId: EU,
+      checked: 1,
+      kicked: [],
+      failed: [{ playFabId: PF_B, error: 'admin status unknown' }],
+    });
+    expect(h.manager.sent).toEqual([]);
+  });
+
   it('logs and continues when refreshing the live playerlist fails', async () => {
     const h = makeHarness();
     h.manager.online.set(EU, [onlinePlayer(PF_B)]);
     h.manager.refreshHandler = () => Promise.reject(new Error('refresh failed'));
     const result = await h.service.enableServer(EU);
     expect(result.enforcement?.kicked).toEqual([PF_B]);
+  });
+
+  it('does not kick when admin status becomes unknown after a refresh failure', async () => {
+    const h = makeHarness();
+    h.manager.online.set(EU, [onlinePlayer(PF_B)]);
+    h.manager.refreshHandler = () => {
+      h.manager.unknownAdmins.add(EU);
+      return Promise.reject(new Error('refresh failed'));
+    };
+    const result = await h.service.enableServer(EU);
+    expect(result.enforcement).toEqual({
+      serverId: EU,
+      checked: 1,
+      kicked: [],
+      failed: [{ playFabId: PF_B, error: 'admin status unknown' }],
+    });
+    expect(h.manager.sent).toEqual([]);
   });
 });

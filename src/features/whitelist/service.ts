@@ -39,7 +39,8 @@ export interface WhitelistServerConfig {
  */
 export interface WhitelistManager {
   getOnlinePlayers(serverId: string): readonly OnlinePlayer[];
-  isLiveAdmin(serverId: string, playFabId: string): boolean;
+  /** `null` means the live admin list is unknown; callers must not kick on `null`. */
+  isLiveAdmin(serverId: string, playFabId: string): boolean | null;
   send(serverId: string, command: string): Promise<string>;
   refreshServer?(serverId: string): Promise<void>;
   on(event: 'login', listener: (payload: ServerLoginEvent) => void): unknown;
@@ -300,7 +301,16 @@ export class WhitelistService {
         continue;
       }
       if (whitelisted.has(id)) continue;
-      if (this.manager.isLiveAdmin(serverId, id)) continue;
+      const adminStatus = this.manager.isLiveAdmin(serverId, id);
+      if (adminStatus === true) continue;
+      if (adminStatus === null) {
+        this.logger?.warn(
+          { serverId, playFabId: id },
+          'Skipped whitelist kick because live admin status is unknown',
+        );
+        failed.push({ playFabId: id, error: 'admin status unknown' });
+        continue;
+      }
       try {
         await this.sendKick(serverId, id);
         kicked.push(id);
@@ -354,11 +364,19 @@ export class WhitelistService {
     }
 
     try {
-      if (this.manager.isLiveAdmin(serverId, playFabId)) {
-        return { action: 'admin', playFabId };
-      }
       if (state.players.some((entry) => entry.playFabId === playFabId)) {
         return { action: 'whitelisted', playFabId };
+      }
+      const adminStatus = this.manager.isLiveAdmin(serverId, playFabId);
+      if (adminStatus === true) {
+        return { action: 'admin', playFabId };
+      }
+      if (adminStatus === null) {
+        this.logger?.warn(
+          { serverId, playFabId },
+          'Whitelist skipped login kick because live admin status is unknown',
+        );
+        return { action: 'admin-unknown', playFabId };
       }
       await this.sendKick(serverId, playFabId);
       this.logger?.info({ serverId, playFabId }, 'Kicked non-whitelisted player on login');

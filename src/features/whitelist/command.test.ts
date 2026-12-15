@@ -33,7 +33,7 @@ class FakeManager extends EventEmitter implements WhitelistManager {
     return this.online.get(serverId) ?? [];
   }
 
-  isLiveAdmin(): boolean {
+  isLiveAdmin(): boolean | null {
     return false;
   }
 }

@@ -69,6 +69,7 @@ export type LoginCheckResult =
   | { action: 'disabled' }
   | { action: 'whitelisted'; playFabId: string }
   | { action: 'admin'; playFabId: string }
+  | { action: 'admin-unknown'; playFabId: string }
   | { action: 'kicked'; playFabId: string }
   | { action: 'failed'; playFabId: string; error: string };
 
