@@ -16,6 +16,12 @@ export interface WarnCommandOptions {
   confirm?: typeof confirm;
 }
 
+let defaultOptions: WarnCommandOptions | undefined;
+/** Install the shared runtime service and player source after command registration. */
+export function setDefaultWarnCommandOptions(options: WarnCommandOptions | undefined): void {
+  defaultOptions = options;
+}
+
 function execute(options: WarnCommandOptions, operation: WarnOperation, input: WarnInput) {
   return operation === 'warn'
     ? options.service.warn(input)
@@ -25,7 +31,7 @@ function execute(options: WarnCommandOptions, operation: WarnOperation, input: W
 }
 
 /** The existing Discord router supplies guild, role, server and ephemeral-defer checks. */
-export function createWarnCommands(options: WarnCommandOptions): SlashCommand[] {
+export function createWarnCommands(injected?: WarnCommandOptions): SlashCommand[] {
   return (['warn', 'unwarn', 'resetwarnings'] as const).map((operation) => {
     const builder = new SlashCommandBuilder()
       .setName(operation)
@@ -55,6 +61,11 @@ export function createWarnCommands(options: WarnCommandOptions): SlashCommand[] 
       serverOption: true,
       async execute(ctx) {
         try {
+          const options = injected ?? defaultOptions;
+          if (!options) {
+            await ctx.reply('Warning management is not available.');
+            return;
+          }
           if (!ctx.server) {
             await ctx.reply('Select a valid server.');
             return;
@@ -121,14 +132,16 @@ export function createWarnCommands(options: WarnCommandOptions): SlashCommand[] 
       autocomplete: (ctx) =>
         playerChoices(
           String(ctx.interaction.options.getFocused()),
-          ctx.servers.flatMap((server) => [...options.players(server.id)]),
+          ctx.servers.flatMap((server) => [
+            ...((injected ?? defaultOptions)?.players(server.id) ?? []),
+          ]),
         ),
     };
   });
 }
 
 /** In-game targets must resolve exactly; ambiguous/fuzzy names require an exact ID. */
-export function createInGameWarnCommands(options: WarnCommandOptions): InGameCommandDefinition[] {
+export function createInGameWarnCommands(injected?: WarnCommandOptions): InGameCommandDefinition[] {
   return (['warn', 'unwarn'] as const).map((operation) => ({
     name: operation,
     adminOnly: true,
@@ -138,6 +151,11 @@ export function createInGameWarnCommands(options: WarnCommandOptions): InGameCom
         return;
       }
       try {
+        const options = injected ?? defaultOptions;
+        if (!options) {
+          await ctx.reply('Warning management is not available.');
+          return;
+        }
         const query = ctx.parsed.positional.join(' ').trim();
         const reason = ctx.parsed.options.reason ?? ctx.parsed.options.r;
         if (!query || reason === true) {
@@ -171,7 +189,7 @@ export function createInGameWarnCommands(options: WarnCommandOptions): InGameCom
 
 export function registerInGameWarnCommands(
   router: Pick<InGameCommandRouter, 'register'>,
-  options: WarnCommandOptions,
+  options?: WarnCommandOptions,
 ): void {
   for (const command of createInGameWarnCommands(options)) router.register(command);
 }

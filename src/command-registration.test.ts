@@ -11,6 +11,7 @@ import type { InGameCommandDefinition } from './ingame/router.js';
 // This maps exported factories to their public commands, not a second command registry.
 // Discovery below makes a newly added factory fail until it is wired and represented here.
 const discordFactories: Record<string, string[]> = {
+  createWarnCommands: ['warn', 'unwarn', 'resetwarnings'],
   createAddAdminCommand: ['addadmin'],
   createAdminsCommand: ['admins'],
   createRemoveAdminCommand: ['removeadmin'],
@@ -29,6 +30,8 @@ const discordFactories: Record<string, string[]> = {
   createPingCommand: ['ping'],
 };
 const ingameFactories: Record<string, string[]> = {
+  createInGameWarnCommands: ['warn', 'unwarn'],
+  registerInGameWarnCommands: ['warn', 'unwarn'],
   createInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
   registerInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
   createTimeleftCommand: ['timeleft'],
@@ -37,6 +40,8 @@ const ingameFactories: Record<string, string[]> = {
   registerKillstreakCommands: ['killstreak', 'topkillstreak'],
   registerUtilityCommands: ['timeleft', 'requestadmin'],
   registerDefaultInGameCommands: [
+    'warn',
+    'unwarn',
     'timeleft',
     'requestadmin',
     'link',

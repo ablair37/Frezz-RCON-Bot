@@ -9,6 +9,7 @@ export {
   createWarnCommands,
   createInGameWarnCommands,
   registerInGameWarnCommands,
+  setDefaultWarnCommandOptions,
   type WarnCommandOptions,
 } from './commands.js';
 export { createRconWarnExecutor, safeWarnRconText, type WarnExecutorOptions } from './executor.js';

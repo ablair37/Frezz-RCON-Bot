@@ -220,7 +220,10 @@ describe('admin management slash command registration', () => {
       'players',
       'rcon',
       'removeadmin',
+      'resetwarnings',
       'server',
+      'unwarn',
+      'warn',
       'whitelist',
     ]);
     expect(registry.get('addadmin')?.serverOption).toBe(true);

@@ -1,14 +1,20 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CommandContext } from '../../discord/commands/types.js';
 import { CommandRegistry } from '../../discord/commands/registry.js';
 import type { InGameCommandContext } from '../../ingame/router.js';
 import { parseCommandArguments } from '../../ingame/parser.js';
-import { createInGameWarnCommands, createWarnCommands } from './commands.js';
+import {
+  createInGameWarnCommands,
+  createWarnCommands,
+  setDefaultWarnCommandOptions,
+} from './commands.js';
+import { commands } from '../../discord/commands/index.js';
 import { WarnService } from './service.js';
 import { InMemoryWarnStore } from './store.js';
 
 const player = { id: '8DB047B901A3A6D0', name: 'Player @everyone' };
 const adminId = '100000000000000001';
+afterEach(() => setDefaultWarnCommandOptions(undefined));
 function setup() {
   const store = new InMemoryWarnStore();
   const service = new WarnService({
@@ -58,6 +64,28 @@ function ingameContext(args = `${player.id} --reason "Spam reason"`, isAdmin = t
 }
 
 describe('warning command adapters', () => {
+  it('resolves shared runtime services after registration and clears them on shutdown', async () => {
+    const discord = new CommandRegistry(commands).get('warn')!;
+    const ingame = createInGameWarnCommands()[0]!;
+    const dc = discordContext();
+    const ig = ingameContext();
+    await discord.execute(dc.ctx);
+    await ingame.handler(ig.ctx);
+    expect(dc.reply).toHaveBeenLastCalledWith('Warning management is not available.');
+    expect(ig.reply).toHaveBeenLastCalledWith('Warning management is not available.');
+    const { service, store } = setup();
+    setDefaultWarnCommandOptions({ service, players: () => [player] });
+    await discord.execute(dc.ctx);
+    await ingame.handler(ig.ctx);
+    expect(store.rows).toHaveLength(2);
+    expect(store.rows.map((row) => row.admin?.source)).toEqual(['discord', 'ingame']);
+    setDefaultWarnCommandOptions(undefined);
+    await discord.execute(dc.ctx);
+    await ingame.handler(ig.ctx);
+    expect(store.rows).toHaveLength(2);
+    expect(dc.reply).toHaveBeenLastCalledWith('Warning management is not available.');
+    expect(ig.reply).toHaveBeenLastCalledWith('Warning management is not available.');
+  });
   it('provides restricted ephemeral Discord commands with server choices and reason input', () => {
     const { discord } = setup();
     expect(discord.map((command) => command.data.name)).toEqual([
