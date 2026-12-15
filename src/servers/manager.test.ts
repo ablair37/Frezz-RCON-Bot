@@ -37,6 +37,19 @@ const PLAYFAB_ADMIN_2 = '8877665544332211';
 
 type CommandResponder = (command: string, options?: SendOptions) => string | Promise<string>;
 
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+}
+
+function makeDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 class FakeRconClient extends EventEmitter<RconClientEvents> implements RconClientLike {
   state: RconClientState = 'disconnected';
   readonly sentCommands: string[] = [];
@@ -822,6 +835,210 @@ describe('ServerManager', () => {
     expect(logouts).toHaveLength(1);
     expect(logouts[0]?.player?.playFabId).toBe(PLAYFAB_B);
     expect(manager.findOnlinePlayer(PLAYFAB_B)).toBeNull();
+
+    await manager.stop();
+  });
+
+  it('clears players on disconnect, returns null from isLiveAdmin until adminlist refreshes, and diffs retained admins on reconnect', async () => {
+    const clients = new Map<string, FakeRconClient>();
+    const diffs: ServerAdminListDiffEvent[] = [];
+    let adminlistDeferred: Deferred<string> | null = null;
+    let deferNextAdminlist = false;
+
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1' })],
+      refreshIntervalMs: 0,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'info') return 'Map: Contraband\nGameMode: Duel';
+          if (cmd === 'playerlist') return `${PLAYFAB_A}, Alice, 30 ms, Team 1`;
+          if (cmd === 'adminlist') {
+            if (deferNextAdminlist) {
+              deferNextAdminlist = false;
+              adminlistDeferred = makeDeferred<string>();
+              return adminlistDeferred.promise;
+            }
+            return `${PLAYFAB_ADMIN_1}\n`;
+          }
+          return 'OK';
+        });
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+
+    manager.on('adminListDiff', (e) => diffs.push(e));
+
+    await manager.start();
+    await flushMicrotasks();
+
+    const fake = clients.get('eu_1')!;
+    const server = manager.getServer('eu_1')!;
+
+    // Initially connected with players and known admin list.
+    expect(manager.getOnlinePlayers('eu_1')).toHaveLength(1);
+    expect(server.getState().adminsKnown).toBe(true);
+    expect(server.getState().adminsRefreshedAt).toBeInstanceOf(Date);
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBe(true);
+
+    // Disconnect: stale players are cleared and lookups return nothing; admins retained for diff but marked unknown.
+    fake.simulateDisconnect('outage');
+    await flushMicrotasks();
+
+    expect(manager.getOnlinePlayers('eu_1')).toEqual([]);
+    expect(server.getOnlinePlayer(PLAYFAB_A)).toBeUndefined();
+    expect(manager.findOnlinePlayer(PLAYFAB_A)).toBeNull();
+    expect(manager.findOnlinePlayerAll(PLAYFAB_A)).toEqual([]);
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBeNull();
+    expect(server.getState().adminsKnown).toBe(false);
+    expect(server.getState().adminsRefreshedAt).toBeNull();
+    expect(server.getState().players.size).toBe(0);
+    // Old admin set kept only for reconnect diffing.
+    expect(server.getState().admins.has(PLAYFAB_ADMIN_1)).toBe(true);
+    expect(server.getAdmins().has(PLAYFAB_ADMIN_1)).toBe(true);
+
+    // Reconnect: while adminlist refresh is still in flight, isLiveAdmin must return null (not false).
+    deferNextAdminlist = true;
+    fake.simulateAuthenticated();
+    await flushMicrotasks();
+
+    expect(server.getState().connected).toBe(true);
+    expect(server.getState().adminsKnown).toBe(false);
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBeNull();
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_2)).toBeNull();
+
+    // Complete the deferred adminlist with a changed admin set -> known + diff emitted.
+    adminlistDeferred!.resolve(`${PLAYFAB_ADMIN_2}\n`);
+    await flushMicrotasks();
+
+    expect(server.getState().adminsKnown).toBe(true);
+    expect(server.getState().adminsRefreshedAt).toBeInstanceOf(Date);
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_2)).toBe(true);
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBe(false);
+    expect(diffs).toHaveLength(1);
+    expect(diffs[0]).toMatchObject({
+      serverId: 'eu_1',
+      added: [PLAYFAB_ADMIN_2],
+      removed: [PLAYFAB_ADMIN_1],
+    });
+
+    // Connection comes back with fresh players.
+    expect(manager.getOnlinePlayers('eu_1')).toHaveLength(1);
+    expect(manager.findOnlinePlayer(PLAYFAB_A)?.player.name).toBe('Alice');
+
+    await manager.stop();
+  });
+
+  it('returns null from ServerManager.isLiveAdmin for unknown server IDs', () => {
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1' })],
+      refreshIntervalMs: 0,
+    });
+    expect(manager.isLiveAdmin('missing', PLAYFAB_ADMIN_1)).toBeNull();
+  });
+
+  it('queues one follow-up refresh when matchstate changes during an in-flight refresh', async () => {
+    const clients = new Map<string, FakeRconClient>();
+    let infoCall = 0;
+    let deferredInfo: Deferred<string> | null = null;
+
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1' })],
+      refreshIntervalMs: 0,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'info') {
+            infoCall += 1;
+            if (infoCall === 1) return 'Map: Contraband';
+            if (infoCall === 2) {
+              deferredInfo = makeDeferred<string>();
+              return deferredInfo.promise;
+            }
+            return 'Map: Camp';
+          }
+          if (cmd === 'playerlist') return '';
+          if (cmd === 'adminlist') return '';
+          return 'OK';
+        });
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+
+    await manager.start();
+    await flushMicrotasks();
+
+    const fake = clients.get('eu_1')!;
+    const server = manager.getServer('eu_1')!;
+    expect(server.getState().map).toBe('Contraband');
+    expect(infoCall).toBe(1);
+
+    // Start a refresh whose `info` response is held open.
+    const inFlight = server.refreshState();
+    expect(infoCall).toBe(2);
+
+    // Two matchstate broadcasts while refresh is in flight queue only one follow-up refresh.
+    fake.simulateBroadcast('MatchState: In progress');
+    fake.simulateBroadcast('MatchState: Waiting to start');
+
+    // Complete the in-flight refresh with old map; queued follow-up must run immediately after.
+    deferredInfo!.resolve('Map: Contraband');
+    await inFlight;
+
+    expect(infoCall).toBe(3);
+    expect(server.getState().map).toBe('Camp');
+
+    await manager.stop();
+  });
+
+  it('retries failed listen subscriptions on the next periodic tick until all channels are subscribed', async () => {
+    const clients = new Map<string, FakeRconClient>();
+    const errors: ServerErrorEvent[] = [];
+    let killfeedListenSucceeds = false;
+
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1' })],
+      refreshIntervalMs: 10_000,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts, (cmd) => {
+          if (cmd === 'listen killfeed') {
+            return killfeedListenSucceeds ? 'Listening' : 'Unknown command: listen killfeed';
+          }
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'alive') return 'Alive';
+          if (cmd === 'info') return 'Map: Contraband';
+          if (cmd === 'playerlist') return '';
+          if (cmd === 'adminlist') return '';
+          return 'OK';
+        });
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+
+    manager.on('error', (e) => errors.push(e));
+
+    await manager.start();
+    await flushMicrotasks();
+
+    const fake = clients.get('eu_1')!;
+    const server = manager.getServer('eu_1')!;
+    expect(server.getState().subscribedChannels.size).toBe(LISTEN_CHANNELS.length - 1);
+    expect(server.getState().subscribedChannels.has('killfeed')).toBe(false);
+    expect(errors.some((e) => e.context === 'listen:killfeed')).toBe(true);
+
+    // Next periodic tick should retry only the missing channel.
+    killfeedListenSucceeds = true;
+    fake.sentCommands.length = 0;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+
+    expect(fake.sentCommands).toContain('listen killfeed');
+    expect(fake.sentCommands.filter((c) => c.startsWith('listen '))).toEqual(['listen killfeed']);
+    expect(server.getState().subscribedChannels.size).toBe(LISTEN_CHANNELS.length);
+    expect(server.getState().subscribedChannels.has('killfeed')).toBe(true);
 
     await manager.stop();
   });

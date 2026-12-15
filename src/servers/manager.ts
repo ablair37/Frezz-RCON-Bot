@@ -142,9 +142,14 @@ export class ServerManager extends EventEmitter<ServerManagerEvents> {
     return matches;
   }
 
-  /** Checks whether `playFabId` is in the live admin list of `serverId`. */
-  isLiveAdmin(serverId: string, playFabId: string): boolean {
-    return this.servers.get(serverId)?.isLiveAdmin(playFabId) ?? false;
+  /**
+   * Checks whether `playFabId` is in the live admin list of `serverId`.
+   * Returns `null` when the server is unknown, disconnected, or its admin list has not
+   * yet been refreshed on the current connection.
+   */
+  isLiveAdmin(serverId: string, playFabId: string): boolean | null {
+    const server = this.servers.get(serverId);
+    return server ? server.isLiveAdmin(playFabId) : null;
   }
 
   /** Sends an RCON command to a specific server. Rejects if the server ID is unknown. */
