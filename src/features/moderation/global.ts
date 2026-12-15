@@ -1,0 +1,503 @@
+import type { PunishmentType } from '../../db/models/index.js';
+import { PunishmentModel } from '../../db/models/index.js';
+import type { SendOptions } from '../../rcon/index.js';
+import type {
+  AdminInput,
+  ExpectedEchoInput,
+  ModerationLogger,
+  RecordPunishmentInput,
+  RecordPunishmentResult,
+} from './types.js';
+import { normalizePlayFabId } from './validation.js';
+
+/** Server id used for punishment rows that apply to every server. */
+export const GLOBAL_SERVER_ID = 'GLOBAL';
+
+export type GlobalPunishmentType = 'globalban' | 'globalmute' | 'globalunban' | 'globalunmute';
+export type ServerAction = 'ban' | 'mute' | 'unban' | 'unmute';
+
+const SERVER_ACTION: Record<GlobalPunishmentType, ServerAction> = {
+  globalban: 'ban',
+  globalmute: 'mute',
+  globalunban: 'unban',
+  globalunmute: 'unmute',
+};
+
+const GLOBAL_TYPE: Record<ServerAction, GlobalPunishmentType> = {
+  ban: 'globalban',
+  mute: 'globalmute',
+  unban: 'globalunban',
+  unmute: 'globalunmute',
+};
+
+/** The per-server config this feature reads (a `ServerConfig` satisfies it). */
+export interface GlobalServerConfig {
+  id: string;
+  name: string;
+  ignoreGlobalPunishments?: boolean;
+  rcon?: { commandTimeoutMs?: number };
+}
+
+export interface GlobalPunishmentConfig {
+  servers: readonly GlobalServerConfig[];
+  syncServerPunishments?: boolean;
+  globalPunishments?: { perServerTimeoutMs?: number; maxConcurrency?: number };
+}
+
+/** The `ServerManager` surface used here; `ServerManager` satisfies it. */
+export interface GlobalServerManagerLike {
+  send(serverId: string, command: string, options?: SendOptions): Promise<string>;
+  getServerState?(serverId: string): { connected: boolean } | undefined;
+}
+
+/** The `PunishmentService` surface used here; `PunishmentService` satisfies it. */
+export interface GlobalPunishmentRecorder {
+  recordPunishment(input: RecordPunishmentInput): Promise<RecordPunishmentResult>;
+  registerExpectedEcho(input: ExpectedEchoInput): void;
+}
+
+/** When the player's current ban/mute on a server ends: a date, `'permanent'`, or null (none). */
+export type ActiveUntil = Date | 'permanent' | null;
+
+/** Finds the player's current ban or mute on a server (counting GLOBAL rows). */
+export interface ActivePunishmentLookup {
+  activeUntil(playFabId: string, serverId: string, kind: 'ban' | 'mute'): Promise<ActiveUntil>;
+}
+
+export type ServerOutcome = 'ok' | 'failed' | 'timeout' | 'skipped';
+export type SkipReason = 'ignores_global' | 'disconnected' | 'longer_existing' | 'source_server';
+
+export interface ServerResult {
+  serverId: string;
+  serverName: string;
+  outcome: ServerOutcome;
+  skipReason?: SkipReason;
+  /** Server reply or error text (trimmed, at most 300 characters). */
+  detail?: string;
+}
+
+export interface GlobalResult {
+  type: GlobalPunishmentType;
+  playFabId: string;
+  results: ServerResult[];
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  /** Whether the single GLOBAL punishment row was written (only when at least one server succeeded). */
+  recorded: boolean;
+}
+
+export interface GlobalPunishmentInput {
+  type: GlobalPunishmentType;
+  playFabId: string;
+  playerName?: string | null;
+  /** Minutes; 0 = permanent. Required for bans and mutes. */
+  durationMinutes?: number;
+  reason?: string | null;
+  admin: AdminInput;
+}
+
+export interface SyncInput {
+  /** The server where the punishment already happened (and was already recorded). */
+  sourceServerId: string;
+  action: ServerAction;
+  playFabId: string;
+  durationMinutes?: number;
+  reason?: string | null;
+  admin: AdminInput;
+}
+
+export interface GlobalPunishmentServiceOptions {
+  config: GlobalPunishmentConfig;
+  manager: GlobalServerManagerLike;
+  recorder: GlobalPunishmentRecorder;
+  /** When set, bans and mutes never replace a longer one already active on a server. */
+  activeLookup?: ActivePunishmentLookup;
+  logger?: ModerationLogger;
+  now?: () => number;
+}
+
+export const DEFAULT_PER_SERVER_TIMEOUT_MS = 5000;
+export const DEFAULT_MAX_CONCURRENCY = 5;
+const MAX_REASON_LENGTH = 200;
+const MAX_DETAIL_LENGTH = 300;
+
+const FAILURE_RE =
+  /\b(unknown\s+command|invalid|failed|failure|error|not\s+connected|not\s+authenticated|denied|not\s+found|no\s+such|no\s+player|not\s+banned|not\s+muted|already)\b/i;
+const SUCCESS_RE = /processed\s+successfully/i;
+
+/** True when an RCON reply says the punishment did not happen. Empty and "processed successfully" are success. */
+export function isPunishmentFailureResponse(response: string): boolean {
+  const trimmed = response.replace(/\0+$/g, '').trim();
+  if (!trimmed || SUCCESS_RE.test(trimmed)) return false;
+  return FAILURE_RE.test(trimmed);
+}
+
+/** One-line RCON-safe text. */
+export function sanitizeRconText(value: string | null | undefined, maxLength: number): string {
+  let cleaned = '';
+  for (const char of value ?? '') {
+    const code = char.codePointAt(0) ?? 0;
+    cleaned += code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f) ? ' ' : char;
+  }
+  return cleaned.replace(/\s+/g, ' ').trim().slice(0, maxLength).trim();
+}
+
+/** Builds the per-server RCON command. Duration must already be validated. */
+export function buildServerCommand(
+  action: ServerAction,
+  playFabId: string,
+  durationMinutes: number | undefined,
+  reason: string,
+): string {
+  switch (action) {
+    case 'ban': {
+      const base = `ban ${playFabId} ${durationMinutes ?? 0}`;
+      return reason ? `${base} ${reason}` : base;
+    }
+    case 'mute':
+      return `mute ${playFabId} ${durationMinutes ?? 0}`;
+    case 'unban':
+      return `unban ${playFabId}`;
+    case 'unmute':
+      return `unmute ${playFabId}`;
+  }
+}
+
+/** True when `existing` lasts longer than a new punishment ending at `newEnd`. */
+export function outlasts(existing: ActiveUntil, newEnd: ActiveUntil): boolean {
+  if (existing === null) return false;
+  if (existing === 'permanent') return newEnd !== 'permanent';
+  if (newEnd === 'permanent' || newEnd === null) return false;
+  return existing.getTime() > newEnd.getTime();
+}
+
+class TimeoutError extends Error {
+  constructor(ms: number) {
+    super(`timed out after ${ms}ms`);
+    this.name = 'TimeoutError';
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new TimeoutError(ms)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+async function mapLimited<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function detailOf(text: string): string {
+  return text.replace(/\0+$/g, '').replace(/\s+/g, ' ').trim().slice(0, MAX_DETAIL_LENGTH);
+}
+
+const noopLogger: ModerationLogger = { warn: () => undefined, error: () => undefined };
+
+/**
+ * Global bans/mutes/unbans/unmutes and `syncServerPunishments` propagation.
+ *
+ * - Fans out to every server in parallel (at most `maxConcurrency` at once), each bounded by
+ *   `perServerTimeoutMs`, so one hung server never stalls the rest.
+ * - Skips servers with `ignoreGlobalPunishments` and servers that are not connected (reported as
+ *   skipped, so a retry queue can pick them up later).
+ * - Never lifts an existing punishment first, so a failed apply can't lose a temporary ban; with
+ *   an `activeLookup`, a ban or mute is not sent where a longer one is already active.
+ * - Checks every RCON reply and reports a result per server. One GLOBAL row is recorded when at
+ *   least one server applied it.
+ */
+export class GlobalPunishmentService {
+  private readonly config: GlobalPunishmentConfig;
+  private readonly manager: GlobalServerManagerLike;
+  private readonly recorder: GlobalPunishmentRecorder;
+  private readonly activeLookup: ActivePunishmentLookup | undefined;
+  private readonly logger: ModerationLogger;
+  private readonly now: () => number;
+  private readonly perServerTimeoutMs: number;
+  private readonly maxConcurrency: number;
+
+  constructor(options: GlobalPunishmentServiceOptions) {
+    this.config = options.config;
+    this.manager = options.manager;
+    this.recorder = options.recorder;
+    this.activeLookup = options.activeLookup;
+    this.logger = options.logger ?? noopLogger;
+    this.now = options.now ?? (() => Date.now());
+    this.perServerTimeoutMs =
+      options.config.globalPunishments?.perServerTimeoutMs ?? DEFAULT_PER_SERVER_TIMEOUT_MS;
+    this.maxConcurrency =
+      options.config.globalPunishments?.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
+  }
+
+  /** Applies a global punishment on every eligible server and records it once as GLOBAL. */
+  async apply(input: GlobalPunishmentInput): Promise<GlobalResult> {
+    const action = SERVER_ACTION[input.type];
+    const playFabId = normalizePlayFabId(input.playFabId, 'playFabId');
+    const duration = this.validateDuration(action, input.durationMinutes);
+    const reason = sanitizeRconText(input.reason, MAX_REASON_LENGTH);
+
+    const results = await this.fanOut({
+      action,
+      echoType: input.type,
+      playFabId,
+      durationMinutes: duration,
+      reason,
+      admin: input.admin,
+      exclude: null,
+    });
+    const summary = summarize(input.type, playFabId, results);
+
+    if (summary.succeeded > 0) {
+      try {
+        await this.recorder.recordPunishment({
+          playerId: playFabId,
+          playerName: input.playerName ?? null,
+          serverId: GLOBAL_SERVER_ID,
+          serverName: 'All servers',
+          type: input.type,
+          ...(duration !== undefined ? { durationMinutes: duration } : {}),
+          ...(reason ? { reason } : {}),
+          admin: input.admin,
+          date: new Date(this.now()),
+        });
+        summary.recorded = true;
+      } catch (error) {
+        this.logger.error(
+          { event: 'global_punishment_record_failed', type: input.type, errorName: nameOf(error) },
+          'Global punishment applied but could not be recorded',
+        );
+      }
+    }
+    return summary;
+  }
+
+  /**
+   * `syncServerPunishments`: copies a punishment made on one server to the others. The source
+   * punishment is already recorded, so nothing new is recorded here. Does nothing (returns null)
+   * when sync is off.
+   */
+  async syncFromServer(input: SyncInput): Promise<GlobalResult | null> {
+    if (!this.config.syncServerPunishments) return null;
+    const playFabId = normalizePlayFabId(input.playFabId, 'playFabId');
+    const duration = this.validateDuration(input.action, input.durationMinutes);
+    const results = await this.fanOut({
+      action: input.action,
+      echoType: GLOBAL_TYPE[input.action],
+      playFabId,
+      durationMinutes: duration,
+      reason: sanitizeRconText(input.reason, MAX_REASON_LENGTH),
+      admin: input.admin,
+      exclude: input.sourceServerId,
+    });
+    return summarize(GLOBAL_TYPE[input.action], playFabId, results);
+  }
+
+  private validateDuration(action: ServerAction, value: number | undefined): number | undefined {
+    if (action === 'unban' || action === 'unmute') return undefined;
+    const duration = value ?? 0;
+    if (!Number.isInteger(duration) || duration < 0) {
+      throw new RangeError('durationMinutes must be a whole number of minutes, 0 or more');
+    }
+    return duration;
+  }
+
+  private async fanOut(job: {
+    action: ServerAction;
+    echoType: GlobalPunishmentType;
+    playFabId: string;
+    durationMinutes: number | undefined;
+    reason: string;
+    admin: AdminInput;
+    exclude: string | null;
+  }): Promise<ServerResult[]> {
+    const command = buildServerCommand(job.action, job.playFabId, job.durationMinutes, job.reason);
+    const newEnd: ActiveUntil =
+      job.durationMinutes === undefined
+        ? null
+        : job.durationMinutes === 0
+          ? 'permanent'
+          : new Date(this.now() + job.durationMinutes * 60_000);
+
+    return mapLimited(this.config.servers, this.maxConcurrency, async (server) => {
+      const base = { serverId: server.id, serverName: server.name };
+      if (server.id === job.exclude) {
+        return { ...base, outcome: 'skipped', skipReason: 'source_server' } as const;
+      }
+      if (server.ignoreGlobalPunishments) {
+        return { ...base, outcome: 'skipped', skipReason: 'ignores_global' } as const;
+      }
+      if (this.manager.getServerState?.(server.id)?.connected === false) {
+        return { ...base, outcome: 'skipped', skipReason: 'disconnected' } as const;
+      }
+      try {
+        return await withTimeout(
+          this.applyOnServer(server, job, command, newEnd),
+          this.perServerTimeoutMs,
+        );
+      } catch (error) {
+        if (error instanceof TimeoutError) {
+          return { ...base, outcome: 'timeout', detail: error.message } as const;
+        }
+        return { ...base, outcome: 'failed', detail: detailOf(messageOf(error)) } as const;
+      }
+    });
+  }
+
+  private async applyOnServer(
+    server: GlobalServerConfig,
+    job: {
+      action: ServerAction;
+      echoType: GlobalPunishmentType;
+      playFabId: string;
+      admin: AdminInput;
+    },
+    command: string,
+    newEnd: ActiveUntil,
+  ): Promise<ServerResult> {
+    const base = { serverId: server.id, serverName: server.name };
+    if (this.activeLookup && (job.action === 'ban' || job.action === 'mute')) {
+      const existing = await this.activeLookup.activeUntil(job.playFabId, server.id, job.action);
+      if (outlasts(existing, newEnd)) {
+        return { ...base, outcome: 'skipped', skipReason: 'longer_existing' };
+      }
+    }
+    try {
+      this.recorder.registerExpectedEcho({
+        serverId: server.id,
+        type: job.echoType,
+        targetId: job.playFabId,
+        admin: job.admin,
+      });
+    } catch (error) {
+      this.logger.warn(
+        { event: 'global_echo_register_failed', serverId: server.id, errorName: nameOf(error) },
+        'Could not register expected echo; the server broadcast may be logged separately',
+      );
+    }
+    const timeoutMs = Math.min(
+      server.rcon?.commandTimeoutMs ?? this.perServerTimeoutMs,
+      this.perServerTimeoutMs,
+    );
+    const reply = await this.manager.send(server.id, command, { timeoutMs });
+    const text = typeof reply === 'string' ? reply : '';
+    if (isPunishmentFailureResponse(text)) {
+      return { ...base, outcome: 'failed', detail: detailOf(text) };
+    }
+    const detail = detailOf(text);
+    return { ...base, outcome: 'ok', ...(detail ? { detail } : {}) };
+  }
+}
+
+function summarize(
+  type: GlobalPunishmentType,
+  playFabId: string,
+  results: ServerResult[],
+): GlobalResult {
+  return {
+    type,
+    playFabId,
+    results,
+    succeeded: results.filter((r) => r.outcome === 'ok').length,
+    failed: results.filter((r) => r.outcome === 'failed' || r.outcome === 'timeout').length,
+    skipped: results.filter((r) => r.outcome === 'skipped').length,
+    recorded: false,
+  };
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message || error.name : String(error);
+}
+
+function nameOf(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/** Plain-text per-server report, e.g. for a Discord reply. */
+export function formatGlobalResult(result: GlobalResult): string {
+  const verb: Record<GlobalPunishmentType, string> = {
+    globalban: 'Global ban',
+    globalmute: 'Global mute',
+    globalunban: 'Global unban',
+    globalunmute: 'Global unmute',
+  };
+  const skip: Record<SkipReason, string> = {
+    ignores_global: 'skipped (ignores global punishments)',
+    disconnected: 'skipped (not connected)',
+    longer_existing: 'skipped (a longer one is already active)',
+    source_server: 'skipped (source server)',
+  };
+  const lines = [
+    `${verb[result.type]} of ${result.playFabId}: ${result.succeeded} applied, ${result.failed} failed, ${result.skipped} skipped.`,
+  ];
+  for (const r of result.results) {
+    const status =
+      r.outcome === 'ok'
+        ? 'applied'
+        : r.outcome === 'skipped'
+          ? skip[r.skipReason ?? 'disconnected']
+          : r.outcome === 'timeout'
+            ? 'timed out'
+            : `failed${r.detail ? `: ${r.detail}` : ''}`;
+    lines.push(`- ${r.serverName}: ${status}`);
+  }
+  if (result.succeeded > 0 && !result.recorded) {
+    lines.push('Warning: applied, but the punishment log could not be written.');
+  }
+  return lines.join('\n');
+}
+
+type ActiveRow = { type: PunishmentType; date: Date; durationMinutes?: number };
+
+/**
+ * `ActivePunishmentLookup` backed by the `punishments` collection: the newest ban/unban (or
+ * mute/unmute) row for the player on that server or GLOBAL decides what is active.
+ */
+export class MongoActivePunishmentLookup implements ActivePunishmentLookup {
+  constructor(private readonly now: () => number = () => Date.now()) {}
+
+  async activeUntil(
+    playFabId: string,
+    serverId: string,
+    kind: 'ban' | 'mute',
+  ): Promise<ActiveUntil> {
+    const types: PunishmentType[] =
+      kind === 'ban'
+        ? ['ban', 'globalban', 'unban', 'globalunban']
+        : ['mute', 'globalmute', 'unmute', 'globalunmute'];
+    const row = (await PunishmentModel.findOne({
+      playFabId: playFabId.trim().toUpperCase(),
+      serverId: { $in: [serverId, GLOBAL_SERVER_ID] },
+      type: { $in: types },
+    })
+      .sort({ date: -1 })
+      .lean()
+      .exec()) as ActiveRow | null;
+    return activeUntilFromRow(row, this.now());
+  }
+}
+
+/** What a newest ban/unban (or mute/unmute) row means at time `now`. */
+export function activeUntilFromRow(row: ActiveRow | null, now: number): ActiveUntil {
+  if (!row) return null;
+  if (row.type.startsWith('un') || row.type.startsWith('globalun')) return null;
+  const duration = row.durationMinutes;
+  if (duration === undefined || duration === 0) return 'permanent';
+  const end = new Date(new Date(row.date).getTime() + duration * 60_000);
+  return end.getTime() > now ? end : null;
+}
