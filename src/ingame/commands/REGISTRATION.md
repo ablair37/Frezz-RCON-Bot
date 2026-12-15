@@ -20,6 +20,8 @@ This installs `timeleft`, `requestadmin` (and its aliases), `killstreak`, `topki
 
 `src/command-registration.test.ts` discovers exported command factories and registrars across `src`, including arrow functions and feature folders. Each must map to commands in the actual default registries, or have a documented internal-only exception. `registerGuildCommands` is the sole exception: it publishes an already-built registry. When adding a feature factory, register it and update that coverage map in the same PR. Its in-game adapter must be called from `registerDefaultInGameCommands`, not only from tests.
 
-Map-vote, teleport, warns, and global-punishment factories in pending PRs #75/#77/#83/#84 are not copied into this branch. Their authors must add default registration and coverage when integrating those features. This branch covers factories available on its main baseline; it does not claim those pending features are already reachable.
+Warning commands are registered as `/warn`, `/unwarn`, `/resetwarnings`, `!warn`, and `!unwarn`. Composition installs the shared warning service and player source using `setDefaultWarnCommandOptions({ service, players })` from `features/warns`, and clears it with `undefined` during shutdown. In-game registration also accepts an explicit `warns` option. Without a configured service, commands reply that warning management is unavailable and perform no mutations. Runtime construction remains part of #108.
+
+Map-vote, teleport, and global-punishment factories in pending PRs #75/#77/#84 are not copied into this branch. Their authors must add default registration and coverage when integrating those features.
 
 Reference: original `ablair37/RCON-BOT-` `src/structures/RCONCommandContext.ts`, Discord `general/killstreaks.ts`, RCON `general/timeleft.ts`, and the Discord/RCON command audits. Public utility behavior and restricted whitelist management are preserved; unavailable services reply instead of hanging.

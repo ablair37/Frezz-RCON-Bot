@@ -1,4 +1,5 @@
 import { addAdminCommand } from './addadmin.js';
+import { createWarnCommands } from '../../features/warns/commands.js';
 import { whitelistCommand } from '../../features/whitelist/command.js';
 import { killstreaksCommand } from './killstreaks.js';
 import { adminsCommand } from './admins.js';
@@ -75,6 +76,7 @@ export type {
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
 export const commands: readonly SlashCommand[] = [
+  ...createWarnCommands(),
   killstreaksCommand,
   whitelistCommand,
   ...historyCommands,
