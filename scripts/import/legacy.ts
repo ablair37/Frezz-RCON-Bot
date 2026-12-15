@@ -323,6 +323,9 @@ export function normalizeServerId(value: string): string {
   if (!trimmed) {
     return '';
   }
+  if (trimmed.toLowerCase() === 'global') {
+    return 'GLOBAL';
+  }
   if (/^[a-z0-9_]+$/.test(trimmed)) {
     return trimmed;
   }

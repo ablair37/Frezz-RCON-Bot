@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import type { Connection } from 'mongoose';
+import { describe, expect, it, vi } from 'vitest';
 import {
   AdminActionModel,
   AdminActivityModel,
@@ -33,6 +34,7 @@ import {
   mapStatsJson,
   mapTeleportLocationsJson,
   mapWhitelistJson,
+  normalizeServerId,
   parseLegacyAdmin,
   parseLegacyDate,
 } from './legacy.js';
@@ -46,6 +48,7 @@ import {
   type LegacyJsonFile,
   type TargetCollection,
 } from './importer.js';
+import { createMongoTarget, targetConnectionOptions } from './mongo.js';
 
 const PLAYFAB = '8DB047B901A3A6D0';
 const PLAYFAB_2 = '909275ECE8FEDDB';
@@ -272,6 +275,15 @@ describe('legacy logs mapping', () => {
       ok: false,
       reason: 'invalid_date',
     });
+  });
+
+  it('keeps the canonical GLOBAL server id and normalizes normal server names', () => {
+    const globalUpper = mapLegacyLog(legacyLog({ server: 'GLOBAL' }));
+    expect(globalUpper.ok && globalUpper.value.serverId).toBe('GLOBAL');
+    const globalLower = mapLegacyLog(legacyLog({ server: 'global' }));
+    expect(globalLower.ok && globalLower.value.serverId).toBe('GLOBAL');
+    expect(normalizeServerId('GLOBAL')).toBe('GLOBAL');
+    expect(normalizeServerId('EU 1')).toBe('eu_1');
   });
 
   it('accepts epoch seconds/milliseconds and string dates, and normalizes platform ids', () => {
@@ -937,6 +949,47 @@ describe('runImport orchestration, idempotency, and dry-run', () => {
       invalid: 1,
       reasons: { invalid_admins: 1 },
     });
+  });
+});
+
+describe('Mongo target dry-run safety', () => {
+  it('disables autoCreate/autoIndex for dry-run connections and enables them live', () => {
+    expect(targetConnectionOptions(true)).toEqual({ autoCreate: false, autoIndex: false });
+    expect(targetConnectionOptions(false)).toEqual({ autoCreate: true, autoIndex: true });
+  });
+
+  it('uses read-only raw collections in dry-run without compiling models or running DDL', async () => {
+    const findOne = vi.fn().mockResolvedValue(null);
+    const collection = vi.fn(() => ({ findOne }));
+    const model = vi.fn(() => {
+      throw new Error('model compilation must not run in dry-run');
+    });
+    // Minimal structural fake: dry-run must touch collection() only, never model()/init().
+    const fakeConnection = { collection, model } as unknown as Connection;
+
+    const target = await createMongoTarget(fakeConnection, { dryRun: true });
+    expect(model).not.toHaveBeenCalled();
+    expect(collection).toHaveBeenCalledTimes(7);
+    await expect(target.punishments.exists({ legacyId: 'x' })).resolves.toBe(false);
+    expect(findOne).toHaveBeenCalledWith({ legacyId: 'x' }, { projection: { _id: 1 } });
+    await expect(target.punishments.upsert({ legacyId: 'x' }, {} as Punishment)).rejects.toThrow(
+      /read-only/,
+    );
+  });
+
+  it('initializes all live models so unique indexes exist before upserts', async () => {
+    const init = vi.fn().mockResolvedValue(undefined);
+    const model = vi.fn(() => ({
+      init,
+      exists: vi.fn(),
+      updateOne: vi.fn(),
+    }));
+    // Minimal structural fake: live target compilation must await init() for every model.
+    const fakeConnection = { models: {}, model } as unknown as Connection;
+
+    await createMongoTarget(fakeConnection, { dryRun: false });
+    expect(model).toHaveBeenCalledTimes(7);
+    expect(init).toHaveBeenCalledTimes(7);
   });
 });
 

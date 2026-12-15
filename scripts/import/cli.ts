@@ -4,6 +4,7 @@ import {
   createImportSource,
   createMongoTarget,
   connectMongo,
+  targetConnectionOptions,
   type CliImportSource,
 } from './mongo.js';
 import { runImport } from './importer.js';
@@ -304,8 +305,12 @@ export async function runCli(
       dbName: options.sourceDb,
       jsonDir: options.sourceDir,
     });
-    targetConnection = await connectMongo(options.targetMongoUri, options.targetDb);
-    const target = createMongoTarget(targetConnection);
+    targetConnection = await connectMongo(
+      options.targetMongoUri,
+      options.targetDb,
+      targetConnectionOptions(options.dryRun),
+    );
+    const target = await createMongoTarget(targetConnection, { dryRun: options.dryRun });
     const summary = await runImport(source, target, {
       dryRun: options.dryRun,
       includeMongo: Boolean(options.sourceMongoUri),

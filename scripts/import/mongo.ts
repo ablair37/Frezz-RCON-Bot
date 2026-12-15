@@ -34,7 +34,20 @@ function isEnoent(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT';
 }
 
-export async function connectMongo(uri: string, dbName?: string): Promise<Connection> {
+export interface MongoConnectionOptions {
+  autoCreate?: boolean;
+  autoIndex?: boolean;
+}
+
+export function targetConnectionOptions(dryRun: boolean): MongoConnectionOptions {
+  return { autoCreate: !dryRun, autoIndex: !dryRun };
+}
+
+export async function connectMongo(
+  uri: string,
+  dbName?: string,
+  options: MongoConnectionOptions = {},
+): Promise<Connection> {
   const trimmed = uri.trim();
   if (!trimmed.startsWith('mongodb://') && !trimmed.startsWith('mongodb+srv://')) {
     throw new Error('MongoDB URI must start with "mongodb://" or "mongodb+srv://"');
@@ -42,6 +55,8 @@ export async function connectMongo(uri: string, dbName?: string): Promise<Connec
   const connection = mongoose.createConnection(trimmed, {
     dbName: dbName?.trim() || undefined,
     serverSelectionTimeoutMS: 10_000,
+    autoCreate: options.autoCreate,
+    autoIndex: options.autoIndex,
   });
   await connection.asPromise();
   return connection;
@@ -53,7 +68,10 @@ export async function createImportSource(options: {
   jsonDir?: string;
 }): Promise<CliImportSource> {
   const connection = options.mongoUri
-    ? await connectMongo(options.mongoUri, options.dbName)
+    ? await connectMongo(options.mongoUri, options.dbName, {
+        autoCreate: false,
+        autoIndex: false,
+      })
     : undefined;
   const jsonDir = options.jsonDir?.trim() || undefined;
 
@@ -103,8 +121,7 @@ function bindModel<T>(connection: Connection, model: Model<T>): Model<T> {
   return connection.model<T>(model.modelName, model.schema);
 }
 
-function createTargetCollection<T>(connection: Connection, model: Model<T>): TargetCollection<T> {
-  const bound = bindModel(connection, model);
+function createModelTargetCollection<T>(bound: Model<T>): TargetCollection<T> {
   return {
     async exists(filter: Filter): Promise<boolean> {
       const found = await bound.exists(filter as QueryFilter<T>);
@@ -123,14 +140,65 @@ function createTargetCollection<T>(connection: Connection, model: Model<T>): Tar
   };
 }
 
-export function createMongoTarget(connection: Connection): ImportTarget {
+function createReadOnlyTargetCollection<T>(
+  connection: Connection,
+  model: Model<T>,
+): TargetCollection<T> {
+  const collection = connection.collection(model.collection.name);
   return {
-    punishments: createTargetCollection(connection, PunishmentModel),
-    warns: createTargetCollection(connection, WarnModel),
-    infractions: createTargetCollection(connection, InfractionModel),
-    whitelists: createTargetCollection(connection, WhitelistModel),
-    teleports: createTargetCollection(connection, TeleportModel),
-    adminActivities: createTargetCollection(connection, AdminActivityModel),
-    adminActions: createTargetCollection(connection, AdminActionModel),
+    async exists(filter: Filter): Promise<boolean> {
+      const found = await collection.findOne(filter, { projection: { _id: 1 } });
+      return found !== null;
+    },
+    upsert(): Promise<UpsertOutcome> {
+      return Promise.reject(new Error('Dry-run target is read-only; writes are disabled'));
+    },
+  };
+}
+
+export async function createMongoTarget(
+  connection: Connection,
+  options: { dryRun?: boolean } = {},
+): Promise<ImportTarget> {
+  if (options.dryRun) {
+    // Raw driver collections avoid compiling Mongoose models and running model init/DDL.
+    return {
+      punishments: createReadOnlyTargetCollection(connection, PunishmentModel),
+      warns: createReadOnlyTargetCollection(connection, WarnModel),
+      infractions: createReadOnlyTargetCollection(connection, InfractionModel),
+      whitelists: createReadOnlyTargetCollection(connection, WhitelistModel),
+      teleports: createReadOnlyTargetCollection(connection, TeleportModel),
+      adminActivities: createReadOnlyTargetCollection(connection, AdminActivityModel),
+      adminActions: createReadOnlyTargetCollection(connection, AdminActionModel),
+    };
+  }
+
+  const punishments = bindModel(connection, PunishmentModel);
+  const warns = bindModel(connection, WarnModel);
+  const infractions = bindModel(connection, InfractionModel);
+  const whitelists = bindModel(connection, WhitelistModel);
+  const teleports = bindModel(connection, TeleportModel);
+  const adminActivities = bindModel(connection, AdminActivityModel);
+  const adminActions = bindModel(connection, AdminActionModel);
+
+  // Ensure collections and unique indexes exist before the first upsert.
+  await Promise.all([
+    punishments.init(),
+    warns.init(),
+    infractions.init(),
+    whitelists.init(),
+    teleports.init(),
+    adminActivities.init(),
+    adminActions.init(),
+  ]);
+
+  return {
+    punishments: createModelTargetCollection(punishments),
+    warns: createModelTargetCollection(warns),
+    infractions: createModelTargetCollection(infractions),
+    whitelists: createModelTargetCollection(whitelists),
+    teleports: createModelTargetCollection(teleports),
+    adminActivities: createModelTargetCollection(adminActivities),
+    adminActions: createModelTargetCollection(adminActions),
   };
 }
