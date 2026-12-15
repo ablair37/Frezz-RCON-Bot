@@ -53,6 +53,16 @@ whole replication operation. Do not recursively re-admit each destination.
 A direct console action has already happened when its broadcast arrives: policy
 can stop subsequent bot replication, but cannot undo/prevent that original action.
 
+`GlobalPunishmentService` (`global.ts`) is the dispatcher for both cases. Wrap
+each logical operation in exactly one `policy.execute` with
+`serverIds: service.policyServerIds()` (global) or
+`service.policyServerIds(sourceServerId)` (sync, includes the source), and call
+`service.apply(...)` / `service.syncFromServer(...)` inside it with
+`idempotencyKey: admission.id`. `apply` writes the single GLOBAL row with that
+key, so a retry of the same operation never writes a second row. Both methods
+reject a missing key before any RCON command is sent. Unban/unmute are not
+policy-limited; give them a command-generated UUID instead.
+
 The application entrypoint currently does not compose live services. This module
 exports the policy, command adapter and webhook poster for that composition;
 it does not start Discord/RCON/Mongo or retrofit unmerged command branches on import.

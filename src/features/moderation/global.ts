@@ -118,6 +118,13 @@ export interface GlobalPunishmentInput {
   durationMinutes?: number;
   reason?: string | null;
   admin: AdminInput;
+  /**
+   * Stable key for this one logical global operation; it becomes the GLOBAL row's
+   * `idempotencyKey`, so a retry never writes a second row. For globalban/globalmute pass the
+   * `admission.id` from the single `ModerationPolicy.execute` that wraps this call (POLICY.md);
+   * for globalunban/globalunmute pass a command-generated UUID. Never take it from user text.
+   */
+  idempotencyKey: string;
 }
 
 export interface SyncInput {
@@ -128,6 +135,12 @@ export interface SyncInput {
   durationMinutes?: number;
   reason?: string | null;
   admin: AdminInput;
+  /**
+   * The key of the one policy admission (or command-generated UUID for unban/unmute) covering
+   * the whole replication. Nothing new is recorded by a sync; the key ties the fan-out to its
+   * admission in logs and is required so no caller can skip the policy boundary by accident.
+   */
+  idempotencyKey: string;
 }
 
 export interface GlobalPunishmentServiceOptions {
@@ -287,12 +300,34 @@ export class GlobalPunishmentService {
       options.config.globalPunishments?.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
   }
 
-  /** Applies a global punishment on every eligible server and records it once as GLOBAL. */
+  /**
+   * Every destination of a global (or, with `sourceServerId`, synchronized) operation, for the
+   * single `ModerationPolicy` admission that must wrap the whole fan-out (`serverIds`). Includes
+   * the source server for a sync, as POLICY.md requires; excludes servers that ignore global
+   * punishments. Connection state is not considered: a disconnected server is still a target.
+   */
+  policyServerIds(sourceServerId?: string): string[] {
+    const ids = this.config.servers
+      .filter((server) => !server.ignoreGlobalPunishments || server.id === sourceServerId)
+      .map((server) => server.id);
+    if (sourceServerId && !ids.includes(sourceServerId)) ids.unshift(sourceServerId);
+    return ids;
+  }
+
+  /**
+   * Applies a global punishment on every eligible server and records it once as GLOBAL.
+   *
+   * Policy boundary: for globalban/globalmute, call this inside ONE
+   * `policy.execute({ serverIds: service.policyServerIds(), type, ... }, (admission) =>
+   * service.apply({ ..., idempotencyKey: admission.id }))`. One admission covers the whole
+   * logical operation; never admit each destination separately.
+   */
   async apply(input: GlobalPunishmentInput): Promise<GlobalResult> {
     const action = SERVER_ACTION[input.type];
     const playFabId = normalizePlayFabId(input.playFabId, 'playFabId');
     const duration = this.validateDuration(action, input.durationMinutes);
     validateAdmin(input.admin);
+    const idempotencyKey = requireIdempotencyKey(input.idempotencyKey);
     const reason = sanitizeRconText(input.reason, MAX_REASON_LENGTH);
 
     const results = await this.fanOut({
@@ -319,6 +354,7 @@ export class GlobalPunishmentService {
           ...(reason ? { reason } : {}),
           admin: input.admin,
           date: new Date(this.now()),
+          idempotencyKey,
         });
         summary.recorded = true;
       } catch (error) {
@@ -335,12 +371,17 @@ export class GlobalPunishmentService {
    * `syncServerPunishments`: copies a punishment made on one server to the others. The source
    * punishment is already recorded, so nothing new is recorded here. Does nothing (returns null)
    * when sync is off.
+   *
+   * Policy boundary: one admission for the whole replication, using the originating human
+   * identity and `serverIds: service.policyServerIds(sourceServerId)`; pass its id as
+   * `idempotencyKey`. Do not re-admit each destination.
    */
   async syncFromServer(input: SyncInput): Promise<GlobalResult | null> {
     if (!this.config.syncServerPunishments) return null;
     const playFabId = normalizePlayFabId(input.playFabId, 'playFabId');
     const duration = this.validateDuration(input.action, input.durationMinutes);
     validateAdmin(input.admin);
+    requireIdempotencyKey(input.idempotencyKey);
     const results = await this.fanOut({
       action: input.action,
       echoType: GLOBAL_TYPE[input.action],
@@ -493,6 +534,16 @@ function validateAdmin(admin: AdminInput): void {
   if ((source === 'ingame' || source === 'console') && !parsed.playFabId) {
     throw new PunishmentValidationError(`${source}-sourced admin identity requires playFabId`);
   }
+}
+
+function requireIdempotencyKey(value: unknown): string {
+  const key = typeof value === 'string' ? value.trim() : '';
+  if (!key) {
+    throw new PunishmentValidationError(
+      'idempotencyKey is required (the policy admission id for this global operation)',
+    );
+  }
+  return key;
 }
 
 function summarize(

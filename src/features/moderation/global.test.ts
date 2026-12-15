@@ -10,15 +10,20 @@ import {
   type ActivePunishmentLookup,
   type GlobalPunishmentConfig,
   type GlobalPunishmentRecorder,
+  type GlobalPunishmentInput,
   type GlobalServerManagerLike,
+  type SyncInput,
 } from './global.js';
 import { RconTimeoutError, type SendOptions } from '../../rcon/index.js';
+import { ModerationPolicy } from './policy.js';
+import type { ModerationPolicyStore, PolicyAuditEvent } from './policy-types.js';
 import type { RecordPunishmentInput } from './types.js';
 
 const PLAYER = 'aabbccddeeff0011';
 const ID = PLAYER.toUpperCase();
 const NOW = Date.parse('2026-12-15T12:00:00Z');
 const OK = 'Command processed successfully';
+const KEY = '6f1c2a52-8d0e-4c1b-9a43-0b7d2f9e5a10';
 const ADMIN = { source: 'discord' as const, discordId: '123456789012345678', name: 'Mod' };
 
 const config: GlobalPunishmentConfig = {
@@ -80,6 +85,7 @@ describe('GlobalPunishmentService.apply', () => {
     const t = setup();
     const result = await t.service.apply({
       type: 'globalban',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 1440,
       reason: 'cheating\nfor real',
@@ -113,6 +119,7 @@ describe('GlobalPunishmentService.apply', () => {
     });
     const result = await t.service.apply({
       type: 'globalmute',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 0,
       admin: ADMIN,
@@ -144,7 +151,12 @@ describe('GlobalPunishmentService.apply', () => {
         return OK;
       },
     });
-    await t.service.apply({ type: 'globalunban', playFabId: PLAYER, admin: ADMIN });
+    await t.service.apply({
+      type: 'globalunban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      admin: ADMIN,
+    });
     expect(peak).toBe(2);
     expect(t.sent).toHaveLength(4);
     expect(t.sent[0]?.command).toBe(`unban ${ID}`);
@@ -160,6 +172,7 @@ describe('GlobalPunishmentService.apply', () => {
     const t = setup({ activeLookup: lookup });
     const result = await t.service.apply({
       type: 'globalban',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 60,
       admin: ADMIN,
@@ -186,6 +199,7 @@ describe('GlobalPunishmentService.apply', () => {
     });
     const result = await t.service.apply({
       type: 'globalban',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 5,
       admin: ADMIN,
@@ -200,10 +214,22 @@ describe('GlobalPunishmentService.apply', () => {
   it('rejects bad durations and ids before sending anything', async () => {
     const t = setup();
     await expect(
-      t.service.apply({ type: 'globalban', playFabId: PLAYER, durationMinutes: -1, admin: ADMIN }),
+      t.service.apply({
+        type: 'globalban',
+        idempotencyKey: KEY,
+        playFabId: PLAYER,
+        durationMinutes: -1,
+        admin: ADMIN,
+      }),
     ).rejects.toThrow(RangeError);
     await expect(
-      t.service.apply({ type: 'globalban', playFabId: 'nope', durationMinutes: 1, admin: ADMIN }),
+      t.service.apply({
+        type: 'globalban',
+        idempotencyKey: KEY,
+        playFabId: 'nope',
+        durationMinutes: 1,
+        admin: ADMIN,
+      }),
     ).rejects.toThrow();
     expect(t.sent).toEqual([]);
   });
@@ -211,15 +237,16 @@ describe('GlobalPunishmentService.apply', () => {
   it('rejects a missing ban/mute duration instead of sending a permanent one', async () => {
     const t = setup();
     await expect(
-      t.service.apply({ type: 'globalban', playFabId: PLAYER, admin: ADMIN }),
+      t.service.apply({ type: 'globalban', idempotencyKey: KEY, playFabId: PLAYER, admin: ADMIN }),
     ).rejects.toThrow(/durationMinutes/);
     await expect(
-      t.service.apply({ type: 'globalmute', playFabId: PLAYER, admin: ADMIN }),
+      t.service.apply({ type: 'globalmute', idempotencyKey: KEY, playFabId: PLAYER, admin: ADMIN }),
     ).rejects.toThrow(/durationMinutes/);
     await expect(
       t.service.syncFromServer({
         sourceServerId: 'eu1',
         action: 'ban',
+        idempotencyKey: KEY,
         playFabId: PLAYER,
         admin: ADMIN,
       }),
@@ -236,12 +263,19 @@ describe('GlobalPunishmentService.apply', () => {
       {},
     ]) {
       await expect(
-        t.service.apply({ type: 'globalban', playFabId: PLAYER, durationMinutes: 5, admin }),
+        t.service.apply({
+          type: 'globalban',
+          idempotencyKey: KEY,
+          playFabId: PLAYER,
+          durationMinutes: 5,
+          admin,
+        }),
       ).rejects.toThrow();
       await expect(
         t.service.syncFromServer({
           sourceServerId: 'eu1',
           action: 'ban',
+          idempotencyKey: KEY,
           playFabId: PLAYER,
           durationMinutes: 5,
           admin,
@@ -259,6 +293,7 @@ describe('GlobalPunishmentService.apply', () => {
     const t = setup({ activeLookup: lookup });
     const result = await t.service.apply({
       type: 'globalban',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 60,
       admin: ADMIN,
@@ -279,6 +314,7 @@ describe('GlobalPunishmentService.apply', () => {
     });
     const result = await t.service.apply({
       type: 'globalban',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 5,
       admin: ADMIN,
@@ -301,6 +337,7 @@ describe('GlobalPunishmentService.apply', () => {
     });
     await t.service.apply({
       type: 'globalban',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 5,
       admin: ADMIN,
@@ -323,6 +360,7 @@ describe('GlobalPunishmentService.apply', () => {
     });
     const result = await t.service.apply({
       type: 'globalban',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 5,
       admin: ADMIN,
@@ -345,6 +383,7 @@ describe('GlobalPunishmentService.apply', () => {
     const t = setup({ reply: (serverId) => Promise.resolve(replies[serverId] ?? OK) });
     const result = await t.service.apply({
       type: 'globalban',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 5,
       admin: ADMIN,
@@ -358,10 +397,125 @@ describe('GlobalPunishmentService.apply', () => {
     expect(t.records).toEqual([]);
   });
 
+  it('records the GLOBAL row with the caller-supplied idempotency key (policy admission id)', async () => {
+    const t = setup();
+    const input = {
+      type: 'globalban' as const,
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      durationMinutes: 5,
+      admin: ADMIN,
+    };
+    await t.service.apply(input);
+    await t.service.apply(input); // a retry of the same logical operation
+    expect(t.records.map((r) => r.idempotencyKey)).toEqual([KEY, KEY]);
+  });
+
+  it('lists every policy destination before fan-out (one admission per logical operation)', () => {
+    const t = setup();
+    expect(t.service.policyServerIds()).toEqual(['eu1', 'eu2', 'na2']);
+    // A sync includes its source, even one that ignores global punishments.
+    expect(t.service.policyServerIds('eu1')).toEqual(['eu1', 'eu2', 'na2']);
+    expect(t.service.policyServerIds('na1')).toEqual(['eu1', 'eu2', 'na1', 'na2']);
+  });
+
+  it('runs inside one ModerationPolicy admission and records with admission.id', async () => {
+    const events: PolicyAuditEvent[] = [];
+    const store: ModerationPolicyStore = {
+      transact: (work) =>
+        work({
+          countPunishments: () => Promise.resolve(0),
+          countAdminActions: () => Promise.resolve(0),
+          append: (event) => {
+            events.push(event);
+            return Promise.resolve();
+          },
+        }),
+      pendingNotifications: () => Promise.resolve([]),
+      recordDelivery: () => Promise.resolve(),
+    };
+    const policy = new ModerationPolicy({
+      limits: {
+        enabled: true,
+        allowPermanent: false,
+        maxBanDurationMinutes: 1440,
+        maxMuteDurationMinutes: 1440,
+        perTargetWindow: { windowHours: 24 },
+        perAdminWindow: { maxActions: 5, windowMinutes: 10, autoLockout: true, alertOnTrip: true },
+        overrides: [],
+      },
+      roles: [],
+      servers: config.servers.map((s) => ({ id: s.id })),
+      identities: {
+        resolveIdentity: () =>
+          Promise.resolve({
+            canonicalKey: `discord:${ADMIN.discordId}`,
+            discordId: ADMIN.discordId,
+            displayName: 'Mod',
+          }),
+      },
+      getRoleIds: () => Promise.resolve([]),
+      postAudit: () => Promise.resolve(),
+      store,
+      now: () => NOW,
+    });
+    const t = setup();
+    const outcome = await policy.execute(
+      {
+        serverIds: t.service.policyServerIds(),
+        type: 'globalban',
+        playFabId: ID,
+        durationMinutes: 60,
+        actor: { source: 'discord', discordId: ADMIN.discordId, name: 'Mod' },
+      },
+      (admission) =>
+        t.service.apply({
+          type: 'globalban',
+          idempotencyKey: admission.id,
+          playFabId: PLAYER,
+          durationMinutes: 60,
+          admin: ADMIN,
+        }),
+    );
+    expect(outcome.allowed).toBe(true);
+    if (!outcome.allowed) return;
+    expect(events).toHaveLength(1); // one admission for the whole fan-out
+    expect(t.sent).toHaveLength(3);
+    expect(t.records).toHaveLength(1);
+    expect(t.records[0]?.idempotencyKey).toBe(outcome.admission.id);
+  });
+
+  it('rejects a missing or blank idempotency key before sending anything', async () => {
+    const t = setup();
+    for (const idempotencyKey of [undefined, '', '   ']) {
+      await expect(
+        t.service.apply({
+          type: 'globalban',
+          playFabId: PLAYER,
+          durationMinutes: 5,
+          admin: ADMIN,
+          idempotencyKey,
+        } as unknown as GlobalPunishmentInput),
+      ).rejects.toThrow(/idempotencyKey/);
+      await expect(
+        t.service.syncFromServer({
+          sourceServerId: 'eu1',
+          action: 'ban',
+          playFabId: PLAYER,
+          durationMinutes: 5,
+          admin: ADMIN,
+          idempotencyKey,
+        } as unknown as SyncInput),
+      ).rejects.toThrow(/idempotencyKey/);
+    }
+    expect(t.sent).toEqual([]);
+  });
+
   it('reports applied-but-not-recorded', async () => {
     const t = setup({ recordFails: true });
     const result = await t.service.apply({
       type: 'globalban',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 5,
       admin: ADMIN,
@@ -377,6 +531,7 @@ describe('GlobalPunishmentService.syncFromServer', () => {
     const result = await t.service.syncFromServer({
       sourceServerId: 'eu1',
       action: 'ban',
+      idempotencyKey: KEY,
       playFabId: PLAYER,
       durationMinutes: 30,
       reason: 'spam',
@@ -396,6 +551,7 @@ describe('GlobalPunishmentService.syncFromServer', () => {
       await t.service.syncFromServer({
         sourceServerId: 'eu1',
         action: 'mute',
+        idempotencyKey: KEY,
         playFabId: PLAYER,
         durationMinutes: 5,
         admin: ADMIN,
