@@ -13,6 +13,10 @@ export const DEFAULT_MAX_SAY_LENGTH = 200;
 export const DEFAULT_SAY_BURST = 3;
 export const DEFAULT_SAY_REFILL_INTERVAL_MS = 1000;
 
+// Match error prefixes, not words embedded in a successful acknowledgement or echoed chat.
+const SAY_FAILURE_RESPONSE =
+  /^(?:unknown\s+command|invalid\s+command|not\s+connected|not\s+authenticated|permission\s+denied|access\s+denied|error|failed|failure|unauthorized|forbidden)\b/i;
+
 export interface SaySender {
   send(serverId: string, command: string): Promise<string>;
 }
@@ -109,7 +113,11 @@ export class ThrottledSay {
 
     const command = `say ${cleaned}`;
     try {
-      await this.sender.send(serverId, command);
+      const response = await this.sender.send(serverId, command);
+      const acknowledgement = response.replace(/\0+$/g, '').trim();
+      if (SAY_FAILURE_RESPONSE.test(acknowledgement)) {
+        throw new Error(`RCON rejected say: ${acknowledgement.slice(0, 300)}`);
+      }
       return { sent: true, message: cleaned, command };
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
