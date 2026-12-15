@@ -263,6 +263,21 @@ const timezone = z.string().refine((tz) => {
   }
 }, 'must be an IANA time zone such as "UTC" or "America/New_York"');
 
+const nonNegativeInt = z.number().int().nonnegative();
+
+const adminGuardServerSchema = z.strictObject({
+  /** Explicit role IDs to ping; omit to use `discord.roles[].receiveMentions`. */
+  pingRoles: z.array(snowflake).default([]),
+  /** Suppress duplicate non-admin punishment alerts within this window (ms). */
+  punishmentDebounceMs: nonNegativeInt.default(5000),
+  /** Grace window after a server connects before flagging non-admin punishments (ms). */
+  punishmentGraceMs: nonNegativeInt.default(2000),
+  /** Admin IDs or names ignored as server/bot console identities. */
+  ignoredPunishmentAdmins: z.array(z.string().min(1)).default(['RCON']),
+  /** Minimum interval between rollback attempts per server (ms). */
+  rollbackCooldownMs: nonNegativeInt.default(5000),
+});
+
 const serverSchema = z.strictObject({
   /** Stable id: lowercase letters, digits and underscores. Also names the RCON password env var. */
   id: z.string().regex(/^[a-z0-9_]+$/, 'must be lowercase letters, digits or underscores'),
@@ -275,6 +290,8 @@ const serverSchema = z.strictObject({
 
   ignoreGlobalPunishments: z.boolean().default(false),
   adminListSaving: z.boolean().default(false),
+  /** Optional tuning for the admin-list guard; absent means defaults in `src/features/adminguard/`. */
+  adminGuard: adminGuardServerSchema.optional(),
   saveAdminActivity: z.boolean().default(true),
   teleportSystem: z.boolean().default(false),
   automod: z.boolean().default(false),

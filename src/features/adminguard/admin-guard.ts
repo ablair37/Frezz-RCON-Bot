@@ -1,0 +1,802 @@
+import type { Logger } from 'pino';
+import type { PunishmentAction } from '../../rcon/index.js';
+import {
+  normalizePlayerId,
+  type ServerAdminListDiffEvent,
+  type ServerLiveState,
+  type ServerPunishmentEvent,
+  type ServerStateChangeEvent,
+} from '../../servers/index.js';
+import { buildRoleMentions } from './format.js';
+import type {
+  AdminGuardAlert,
+  AdminGuardConfig,
+  AdminGuardManager,
+  AdminGuardOptions,
+  AdminGuardRollbackReport,
+  AdminGuardRollbackSkipReason,
+  AdminGuardServerConfig,
+  AuthorizedAdminChange,
+  BotPunishment,
+} from './types.js';
+
+const DEFAULT_PUNISHMENT_DEBOUNCE_MS = 5_000;
+const DEFAULT_PUNISHMENT_GRACE_MS = 2_000;
+const DEFAULT_ROLLBACK_COOLDOWN_MS = 5_000;
+const DEFAULT_PENDING_TTL_MS = 60_000;
+const DEFAULT_IGNORED_PUNISHMENT_ADMINS = ['RCON'];
+
+const PLAYFAB_ID_RE = /^[0-9A-F]{14,16}$/;
+const STEAM_ID64_MIN = 76561197960265728n;
+const STEAM_ID64_MAX = 76561202255233023n;
+
+/** Detects error replies from RCON commands used for rollback. */
+const RCON_FAILURE_RE =
+  /\b(unknown\s+command|invalid|failed|failure|error|not\s+connected|not\s+authenticated|permission\s+denied|access\s+denied|denied|not\s+found|no\s+such|not\s+an?\s+admin|not\s+banned|not\s+muted|forbidden|unauthorized)\b/i;
+
+export function isAdminGuardCommandFailureResponse(response: string): boolean {
+  const trimmed = response.replace(/\0+$/g, '').trim();
+  return trimmed.length === 0 || RCON_FAILURE_RE.test(trimmed);
+}
+
+/**
+ * Validates a PlayFab/Steam identifier before it is interpolated into an RCON command.
+ * Accepts the same ID forms as `parseAdminList` and rejects whitespace/control characters.
+ */
+export function isValidAdminGuardId(id: string): boolean {
+  const normalized = normalizePlayerId(id);
+  if (PLAYFAB_ID_RE.test(normalized)) {
+    return true;
+  }
+  if (/^7656\d{13}$/.test(normalized)) {
+    const value = BigInt(normalized);
+    return value >= STEAM_ID64_MIN && value <= STEAM_ID64_MAX;
+  }
+  return false;
+}
+
+interface ResolvedServer {
+  config: AdminGuardServerConfig;
+  enabled: boolean;
+  rollbackEnabled: boolean;
+  pingRoleIds: readonly string[];
+  channelId: string | null;
+  debounceMs: number;
+  graceMs: number;
+  ignoredAdmins: ReadonlySet<string>;
+  rollbackCooldownMs: number;
+}
+
+interface PendingMutation {
+  action: 'add' | 'remove';
+  adminId: string;
+  expiresAt: number;
+  /** Monotonic order so a pending note only suppresses events emitted after it. */
+  seq: number;
+}
+
+interface PendingPunishment {
+  action: PunishmentAction;
+  targetId: string;
+  expiresAt: number;
+  seq: number;
+}
+
+interface ServerState {
+  resolved: ResolvedServer;
+  connectedAtMs: number | null;
+  /** Authoritative admin list expected on the server; null until a baseline is known. */
+  expected: Set<string> | null;
+  pendingMutations: PendingMutation[];
+  pendingPunishments: PendingPunishment[];
+  lastPunishmentAlerts: Map<string, number>;
+  lastRollbackAtMs: number | null;
+}
+
+function skippedReport(
+  enabled: boolean,
+  skippedReason: AdminGuardRollbackSkipReason,
+  errors: readonly string[] = [],
+): AdminGuardRollbackReport {
+  return {
+    enabled,
+    attempted: false,
+    succeeded: false,
+    skippedReason,
+    commands: [],
+    errors,
+  };
+}
+
+function normalizeIdSet(ids: Iterable<string>): Set<string> {
+  const normalized = new Set<string>();
+  for (const id of ids) {
+    normalized.add(normalizePlayerId(id));
+  }
+  return normalized;
+}
+
+function sameIdSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const id of a) {
+    if (!b.has(id)) return false;
+  }
+  return true;
+}
+
+function derivePingRoleIds(
+  serverId: string,
+  config: AdminGuardConfig,
+  override: Readonly<Record<string, readonly string[]>> | undefined,
+): string[] {
+  const explicit = override?.[serverId];
+  if (explicit !== undefined) {
+    return [...explicit];
+  }
+  const serverSettings = config.servers.find((s) => s.id === serverId)?.adminGuard;
+  if (serverSettings?.pingRoles && serverSettings.pingRoles.length > 0) {
+    return [...serverSettings.pingRoles];
+  }
+  const roleIds = new Set<string>();
+  for (const role of config.discord?.roles ?? []) {
+    if (!role.receiveMentions) continue;
+    if (role.servers && !role.servers.includes(serverId)) continue;
+    for (const id of role.ids) roleIds.add(id);
+  }
+  return [...roleIds];
+}
+
+/**
+ * Watches a `ServerManager` for unauthorized admin-list mutations and punishment broadcasts
+ * issued by non-admins. Alerts are delivered through an injected sink; optional rollback
+ * re-applies the expected admin list or lifts unauthorized bans/mutes via RCON.
+ *
+ * Isolation: all state, queues, rate limits, and rollback failures are scoped per server and
+ * caught so a failure on one server never affects another or crashes the event loop.
+ */
+export class AdminGuard {
+  private readonly manager: AdminGuardManager;
+  private readonly alertSink: AdminGuardOptions['alertSink'];
+  private readonly logger: Logger | undefined;
+  private readonly now: () => number;
+  private readonly pendingTtlMs: number;
+  private readonly servers = new Map<string, ServerState>();
+  private readonly queues = new Map<string, Promise<void>>();
+
+  private running = false;
+  private runId = 0;
+  private eventSeq = 0;
+
+  private readonly onAdminListDiffBound = (payload: ServerAdminListDiffEvent): void => {
+    const state = this.servers.get(payload.serverId);
+    if (!state || !state.resolved.enabled) return;
+    const seq = ++this.eventSeq;
+    this.enqueue(payload.serverId, async () => {
+      await this.processAdminListDiff(payload, seq);
+    });
+  };
+
+  private readonly onPunishmentBound = (payload: ServerPunishmentEvent): void => {
+    const state = this.servers.get(payload.serverId);
+    if (!state || !state.resolved.enabled) return;
+    const seq = ++this.eventSeq;
+    this.enqueue(payload.serverId, async () => {
+      await this.processPunishment(payload, seq);
+    });
+  };
+
+  private readonly onStateChangeBound = (payload: ServerStateChangeEvent): void => {
+    const state = this.servers.get(payload.serverId);
+    if (!state || !state.resolved.enabled) return;
+    if (payload.connected) {
+      state.connectedAtMs = this.now();
+      // On reconnect the live snapshot may already carry the previous session's baseline.
+      if (state.expected === null && payload.state.admins.size > 0) {
+        state.expected = normalizeIdSet(payload.state.admins);
+      }
+    } else {
+      state.connectedAtMs = null;
+    }
+  };
+
+  constructor(options: AdminGuardOptions) {
+    this.manager = options.manager;
+    this.alertSink = options.alertSink;
+    this.logger = options.logger?.child({ component: 'AdminGuard' });
+    this.now = options.timers?.now ?? (() => Date.now());
+    this.pendingTtlMs = options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS;
+
+    const rollbackEnabled = options.config.adminListSaving?.rollbackAdmins === true;
+
+    for (const server of options.config.servers) {
+      const settings = server.adminGuard;
+      const ignored = new Set<string>(
+        (settings?.ignoredPunishmentAdmins ?? DEFAULT_IGNORED_PUNISHMENT_ADMINS).map((entry) =>
+          entry.toLowerCase(),
+        ),
+      );
+      this.servers.set(server.id, {
+        resolved: {
+          config: server,
+          enabled: server.adminListSaving === true,
+          rollbackEnabled,
+          pingRoleIds: derivePingRoleIds(server.id, options.config, options.pingRoleIds),
+          channelId: server.logChannels?.audit ?? server.logChannels?.punishments ?? null,
+          debounceMs: settings?.punishmentDebounceMs ?? DEFAULT_PUNISHMENT_DEBOUNCE_MS,
+          graceMs: settings?.punishmentGraceMs ?? DEFAULT_PUNISHMENT_GRACE_MS,
+          ignoredAdmins: ignored,
+          rollbackCooldownMs: settings?.rollbackCooldownMs ?? DEFAULT_ROLLBACK_COOLDOWN_MS,
+        },
+        connectedAtMs: null,
+        expected: null,
+        pendingMutations: [],
+        pendingPunishments: [],
+        lastPunishmentAlerts: new Map(),
+        lastRollbackAtMs: null,
+      });
+    }
+  }
+
+  /** Attaches event listeners. Idempotent. */
+  start(): void {
+    if (this.running) {
+      return;
+    }
+    this.running = true;
+    this.runId += 1;
+
+    const now = this.now();
+    for (const [serverId, state] of this.servers) {
+      if (!state.resolved.enabled) continue;
+      const live = this.manager.getServerState(serverId);
+      if (live?.connected) {
+        state.connectedAtMs = live.lastConnectedAt?.getTime() ?? now;
+        if (live.admins.size > 0) {
+          state.expected = normalizeIdSet(live.admins);
+        }
+      }
+    }
+
+    this.manager.on('adminListDiff', this.onAdminListDiffBound);
+    this.manager.on('punishment', this.onPunishmentBound);
+    this.manager.on('stateChange', this.onStateChangeBound);
+  }
+
+  /** Detaches listeners and stops processing queued/new events. Idempotent. */
+  stop(): void {
+    if (!this.running) {
+      return;
+    }
+    this.running = false;
+    this.runId += 1;
+    this.queues.clear();
+    this.manager.off('adminListDiff', this.onAdminListDiffBound);
+    this.manager.off('punishment', this.onPunishmentBound);
+    this.manager.off('stateChange', this.onStateChangeBound);
+  }
+
+  /**
+   * Records an approved/bot-issued admin-list mutation before the corresponding RCON command.
+   * The matching observed diff is applied to the expected snapshot without alerting or rollback.
+   */
+  authorizeAdminChange(serverId: string, change: AuthorizedAdminChange): void {
+    const state = this.servers.get(serverId);
+    if (!state || !state.resolved.enabled) return;
+    const expiresAt = this.now() + this.pendingTtlMs;
+    this.prunePending(state, this.now());
+    state.pendingMutations.push({
+      action: change.action,
+      adminId: normalizePlayerId(change.adminId),
+      expiresAt,
+      seq: ++this.eventSeq,
+    });
+  }
+
+  /** Records a bot-issued punishment broadcast so it is not mistaken for a non-admin action. */
+  noteBotPunishment(serverId: string, punishment: BotPunishment): void {
+    const state = this.servers.get(serverId);
+    if (!state || !state.resolved.enabled) return;
+    const now = this.now();
+    this.prunePending(state, now);
+    state.pendingPunishments.push({
+      action: punishment.action,
+      targetId: normalizePlayerId(punishment.targetId),
+      expiresAt: now + this.pendingTtlMs,
+      seq: ++this.eventSeq,
+    });
+  }
+
+  /** Explicitly replaces the expected admin-list snapshot (for approved state changes). */
+  setExpectedAdminList(serverId: string, admins: Iterable<string>): void {
+    const state = this.servers.get(serverId);
+    if (!state) return;
+    state.expected = normalizeIdSet(admins);
+  }
+
+  /** Returns a copy of the expected admin-list snapshot, or undefined before a baseline exists. */
+  getExpectedAdminList(serverId: string): ReadonlySet<string> | undefined {
+    const state = this.servers.get(serverId);
+    if (!state || state.expected === null) return undefined;
+    return new Set(state.expected);
+  }
+
+  private enqueue(serverId: string, task: () => Promise<void>): void {
+    if (!this.running) return;
+    const id = this.runId;
+    const previous = this.queues.get(serverId) ?? Promise.resolve();
+    const next = previous
+      .then(async () => {
+        if (!this.running || this.runId !== id) return;
+        try {
+          await task();
+        } catch (error) {
+          this.logger?.error({ err: error, serverId }, 'AdminGuard handler failed');
+        }
+      })
+      .catch((error: unknown) => {
+        this.logger?.error({ err: error, serverId }, 'AdminGuard queue failed');
+      })
+      .finally(() => {
+        if (this.queues.get(serverId) === next) {
+          this.queues.delete(serverId);
+        }
+      });
+    this.queues.set(serverId, next);
+  }
+
+  private prunePending(state: ServerState, now: number): void {
+    state.pendingMutations = state.pendingMutations.filter((entry) => entry.expiresAt > now);
+    state.pendingPunishments = state.pendingPunishments.filter((entry) => entry.expiresAt > now);
+  }
+
+  private consumePendingMutation(
+    state: ServerState,
+    action: 'add' | 'remove',
+    adminId: string,
+    now: number,
+    eventSeq: number,
+  ): boolean {
+    const index = state.pendingMutations.findIndex(
+      (entry) =>
+        entry.action === action &&
+        entry.adminId === adminId &&
+        entry.expiresAt > now &&
+        entry.seq < eventSeq,
+    );
+    if (index === -1) return false;
+    state.pendingMutations.splice(index, 1);
+    return true;
+  }
+
+  private consumePendingPunishment(
+    state: ServerState,
+    action: PunishmentAction,
+    targetId: string,
+    now: number,
+    eventSeq: number,
+  ): boolean {
+    const index = state.pendingPunishments.findIndex(
+      (entry) =>
+        entry.action === action &&
+        entry.targetId === targetId &&
+        entry.expiresAt > now &&
+        entry.seq < eventSeq,
+    );
+    if (index === -1) return false;
+    state.pendingPunishments.splice(index, 1);
+    return true;
+  }
+
+  private async processAdminListDiff(
+    payload: ServerAdminListDiffEvent,
+    eventSeq: number,
+  ): Promise<void> {
+    const state = this.servers.get(payload.serverId);
+    if (!state) return;
+    const now = this.now();
+    this.prunePending(state, now);
+
+    if (state.expected === null) {
+      state.expected = normalizeIdSet(payload.previous);
+    }
+    const expected = state.expected;
+
+    const added = payload.added.map(normalizePlayerId);
+    const removed = payload.removed.map(normalizePlayerId);
+    const unauthorizedAdded: string[] = [];
+    const unauthorizedRemoved: string[] = [];
+
+    for (const id of added) {
+      if (expected.has(id)) {
+        this.consumePendingMutation(state, 'add', id, now, eventSeq);
+        continue;
+      }
+      if (this.consumePendingMutation(state, 'add', id, now, eventSeq)) {
+        expected.add(id);
+        continue;
+      }
+      unauthorizedAdded.push(id);
+    }
+
+    for (const id of removed) {
+      if (!expected.has(id)) {
+        this.consumePendingMutation(state, 'remove', id, now, eventSeq);
+        continue;
+      }
+      if (this.consumePendingMutation(state, 'remove', id, now, eventSeq)) {
+        expected.delete(id);
+        continue;
+      }
+      unauthorizedRemoved.push(id);
+    }
+
+    if (unauthorizedAdded.length === 0 && unauthorizedRemoved.length === 0) {
+      return;
+    }
+
+    const rollbacks = await this.attemptAdminListRollback(
+      state,
+      payload,
+      unauthorizedAdded,
+      unauthorizedRemoved,
+      now,
+    );
+
+    const base = {
+      serverId: payload.serverId,
+      serverName: state.resolved.config.name,
+      timestamp: new Date(now).toISOString(),
+      targetId: null,
+      targetName: null,
+      durationMinutes: null,
+      reason: null,
+      raw: null,
+      pingRoleIds: state.resolved.pingRoleIds,
+      mentions: buildRoleMentions(state.resolved.pingRoleIds),
+      channelId: state.resolved.channelId,
+    };
+
+    for (const id of unauthorizedAdded) {
+      const rollback = rollbacks.get(id) ?? skippedReport(false, 'ambiguous_state');
+      await this.sendAlert({
+        ...base,
+        kind: 'unauthorized_admin_add',
+        adminId: id,
+        adminName: null,
+        action: 'admin_add',
+        rollback,
+      });
+    }
+    for (const id of unauthorizedRemoved) {
+      const rollback = rollbacks.get(id) ?? skippedReport(false, 'ambiguous_state');
+      await this.sendAlert({
+        ...base,
+        kind: 'unauthorized_admin_remove',
+        adminId: id,
+        adminName: null,
+        action: 'admin_remove',
+        rollback,
+      });
+    }
+  }
+
+  private async attemptAdminListRollback(
+    state: ServerState,
+    payload: ServerAdminListDiffEvent,
+    unauthorizedAdded: readonly string[],
+    unauthorizedRemoved: readonly string[],
+    now: number,
+  ): Promise<Map<string, AdminGuardRollbackReport>> {
+    const reports = new Map<string, AdminGuardRollbackReport>();
+    const enabled = state.resolved.rollbackEnabled;
+
+    const fillSkipped = (report: AdminGuardRollbackReport): void => {
+      for (const id of [...unauthorizedAdded, ...unauthorizedRemoved]) {
+        reports.set(id, report);
+      }
+    };
+
+    if (!enabled) {
+      fillSkipped(skippedReport(false, 'disabled'));
+      return reports;
+    }
+
+    const live = this.manager.getServerState(payload.serverId);
+    if (!live?.connected) {
+      fillSkipped(skippedReport(true, 'not_connected'));
+      return reports;
+    }
+
+    const liveAdmins = normalizeIdSet(live.admins);
+    const observed = normalizeIdSet(payload.current);
+    if (!sameIdSet(liveAdmins, observed)) {
+      fillSkipped(skippedReport(true, 'ambiguous_state', ['live admin list changed since diff']));
+      return reports;
+    }
+
+    if (
+      state.resolved.rollbackCooldownMs > 0 &&
+      state.lastRollbackAtMs !== null &&
+      now - state.lastRollbackAtMs < state.resolved.rollbackCooldownMs
+    ) {
+      fillSkipped(skippedReport(true, 'rate_limited'));
+      return reports;
+    }
+
+    state.lastRollbackAtMs = now;
+
+    const targets: { id: string; command: string; unauthorized: 'add' | 'remove' }[] = [
+      ...unauthorizedAdded.map((id) => ({
+        id,
+        command: `removeadmin ${id}`,
+        unauthorized: 'add' as const,
+      })),
+      ...unauthorizedRemoved.map((id) => ({
+        id,
+        command: `addadmin ${id}`,
+        unauthorized: 'remove' as const,
+      })),
+    ];
+
+    for (const target of targets) {
+      if (!isValidAdminGuardId(target.id)) {
+        reports.set(
+          target.id,
+          skippedReport(true, 'ambiguous_state', [`invalid admin ID "${target.id}"`]),
+        );
+        continue;
+      }
+      try {
+        const response = await this.manager.send(payload.serverId, target.command);
+        if (isAdminGuardCommandFailureResponse(response)) {
+          const error = `RCON rejected ${target.command}: ${response.trim() || 'empty response'}`;
+          this.logger?.error(
+            { serverId: payload.serverId, command: target.command, response },
+            'Admin list rollback command failed',
+          );
+          reports.set(target.id, {
+            enabled: true,
+            attempted: true,
+            succeeded: false,
+            skippedReason: null,
+            commands: [target.command],
+            errors: [error],
+          });
+        } else {
+          reports.set(target.id, {
+            enabled: true,
+            attempted: true,
+            succeeded: true,
+            skippedReason: null,
+            commands: [target.command],
+            errors: [],
+          });
+        }
+      } catch (error) {
+        const message = `RCON command failed: ${error instanceof Error ? error.message : String(error)}`;
+        this.logger?.error(
+          { err: error, serverId: payload.serverId, command: target.command },
+          'Admin list rollback command threw',
+        );
+        reports.set(target.id, {
+          enabled: true,
+          attempted: true,
+          succeeded: false,
+          skippedReason: null,
+          commands: [target.command],
+          errors: [message],
+        });
+      }
+    }
+
+    return reports;
+  }
+
+  private async processPunishment(payload: ServerPunishmentEvent, eventSeq: number): Promise<void> {
+    const state = this.servers.get(payload.serverId);
+    if (!state) return;
+    const live = this.manager.getServerState(payload.serverId);
+    if (!live) return;
+
+    const now = this.now();
+    this.prunePending(state, now);
+
+    const event = payload.event;
+    const adminId = normalizePlayerId(event.adminId);
+    const adminName = event.adminName;
+    const targetId = normalizePlayerId(event.targetId);
+
+    if (this.consumePendingPunishment(state, event.action, targetId, now, eventSeq)) {
+      return;
+    }
+
+    const loweredId = adminId.toLowerCase();
+    const loweredName = adminName.toLowerCase();
+    if (
+      state.resolved.ignoredAdmins.has(loweredId) ||
+      state.resolved.ignoredAdmins.has(loweredName)
+    ) {
+      return;
+    }
+
+    const liveAdmins = normalizeIdSet(live.admins);
+    const isAdmin = liveAdmins.has(adminId) || this.manager.isLiveAdmin(payload.serverId, adminId);
+    if (isAdmin) {
+      return;
+    }
+
+    if (
+      state.resolved.graceMs > 0 &&
+      state.connectedAtMs !== null &&
+      now - state.connectedAtMs < state.resolved.graceMs
+    ) {
+      return;
+    }
+
+    const debounceKey = `${adminId}|${event.action}|${targetId}`;
+    const lastAlertAt = state.lastPunishmentAlerts.get(debounceKey);
+    if (lastAlertAt !== undefined && now - lastAlertAt < state.resolved.debounceMs) {
+      return;
+    }
+    state.lastPunishmentAlerts.set(debounceKey, now);
+    if (state.lastPunishmentAlerts.size > 500) {
+      for (const [key, at] of state.lastPunishmentAlerts) {
+        if (now - at >= state.resolved.debounceMs) {
+          state.lastPunishmentAlerts.delete(key);
+        }
+      }
+    }
+
+    // A baseline is required before automatic punishment rollback; lazy-init from the live
+    // admin list once the connect grace window has passed.
+    if (state.expected === null && live.connected) {
+      state.expected = normalizeIdSet(live.admins);
+    }
+
+    const rollback = await this.attemptPunishmentRollback(
+      state,
+      live,
+      adminId,
+      targetId,
+      event.action,
+      now,
+    );
+
+    await this.sendAlert({
+      kind: 'unauthorized_punishment',
+      serverId: payload.serverId,
+      serverName: state.resolved.config.name,
+      adminId,
+      adminName,
+      action: event.action,
+      timestamp: new Date(now).toISOString(),
+      targetId,
+      targetName: event.targetName,
+      durationMinutes: event.durationMinutes,
+      reason: event.reason,
+      raw: event.raw,
+      pingRoleIds: state.resolved.pingRoleIds,
+      mentions: buildRoleMentions(state.resolved.pingRoleIds),
+      channelId: state.resolved.channelId,
+      rollback,
+    });
+  }
+
+  private async attemptPunishmentRollback(
+    state: ServerState,
+    live: ServerLiveState,
+    adminId: string,
+    targetId: string,
+    action: PunishmentAction,
+    now: number,
+  ): Promise<AdminGuardRollbackReport> {
+    const enabled = state.resolved.rollbackEnabled;
+    if (!enabled) {
+      return skippedReport(false, 'disabled');
+    }
+    if (action !== 'ban' && action !== 'mute') {
+      return skippedReport(true, 'unsupported_action');
+    }
+    if (!live.connected) {
+      return skippedReport(true, 'not_connected');
+    }
+    if (state.expected === null) {
+      return skippedReport(true, 'ambiguous_state');
+    }
+    if (!isValidAdminGuardId(targetId)) {
+      return skippedReport(true, 'ambiguous_state', [`invalid target ID "${targetId}"`]);
+    }
+    if (!sameIdSet(normalizeIdSet(live.admins), state.expected)) {
+      // Live admin list has diverged from the trusted baseline; do not auto-lift punishments.
+      return skippedReport(true, 'ambiguous_state', ['live admin list is out of sync']);
+    }
+    if (
+      state.resolved.rollbackCooldownMs > 0 &&
+      state.lastRollbackAtMs !== null &&
+      now - state.lastRollbackAtMs < state.resolved.rollbackCooldownMs
+    ) {
+      return skippedReport(true, 'rate_limited');
+    }
+
+    // Re-check right before sending in case the admin list changed while queued.
+    const liveAdmins = normalizeIdSet(live.admins);
+    if (liveAdmins.has(adminId) || this.manager.isLiveAdmin(live.serverId, adminId)) {
+      return skippedReport(true, 'ambiguous_state', ['offending admin is now an admin']);
+    }
+
+    state.lastRollbackAtMs = now;
+    const command = action === 'ban' ? `unban ${targetId}` : `unmute ${targetId}`;
+    const echoAction: PunishmentAction = action === 'ban' ? 'unban' : 'unmute';
+    // Any event captured after this point (including a broadcast that arrives while the
+    // rollback command is in flight) gets a higher sequence and is suppressed.
+    const pendingEcho: PendingPunishment = {
+      action: echoAction,
+      targetId,
+      expiresAt: now + this.pendingTtlMs,
+      seq: this.eventSeq,
+    };
+    state.pendingPunishments.push(pendingEcho);
+
+    try {
+      const response = await this.manager.send(live.serverId, command);
+      if (isAdminGuardCommandFailureResponse(response)) {
+        this.removePendingEcho(state, pendingEcho);
+        const error = `RCON rejected ${command}: ${response.trim() || 'empty response'}`;
+        this.logger?.error(
+          { serverId: live.serverId, command, response },
+          'Punishment rollback command failed',
+        );
+        return {
+          enabled: true,
+          attempted: true,
+          succeeded: false,
+          skippedReason: null,
+          commands: [command],
+          errors: [error],
+        };
+      }
+      return {
+        enabled: true,
+        attempted: true,
+        succeeded: true,
+        skippedReason: null,
+        commands: [command],
+        errors: [],
+      };
+    } catch (error) {
+      this.removePendingEcho(state, pendingEcho);
+      const message = `RCON command failed: ${error instanceof Error ? error.message : String(error)}`;
+      this.logger?.error(
+        { err: error, serverId: live.serverId, command },
+        'Punishment rollback command threw',
+      );
+      return {
+        enabled: true,
+        attempted: true,
+        succeeded: false,
+        skippedReason: null,
+        commands: [command],
+        errors: [message],
+      };
+    }
+  }
+
+  private removePendingEcho(state: ServerState, entry: PendingPunishment): void {
+    const index = state.pendingPunishments.indexOf(entry);
+    if (index !== -1) {
+      state.pendingPunishments.splice(index, 1);
+    }
+  }
+
+  private async sendAlert(alert: AdminGuardAlert): Promise<void> {
+    if (!this.running) return;
+    try {
+      await this.alertSink(alert);
+    } catch (error) {
+      this.logger?.error(
+        { err: error, serverId: alert.serverId, kind: alert.kind },
+        'AdminGuard alert sink failed',
+      );
+    }
+  }
+}
