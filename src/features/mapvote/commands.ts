@@ -16,6 +16,11 @@ export function registerMapVoteCommands(
     name: 'votemap',
     aliases: ['rtv', 'mapvote'],
     handler: async (ctx) => {
+      if (Object.keys(ctx.parsed.options).length > 0) {
+        await ctx.reply('Invalid arguments: option flags are not supported.');
+        return;
+      }
+
       if (
         ctx.parsed.positional.length === 1 &&
         ctx.parsed.positional[0]?.toLowerCase() === 'cancel'
@@ -43,6 +48,11 @@ export function registerMapVoteCommands(
     name: 'cancelmapvote',
     adminOnly: true,
     handler: async (ctx) => {
+      if (Object.keys(ctx.parsed.options).length > 0) {
+        await ctx.reply('Invalid arguments: option flags are not supported.');
+        return;
+      }
+
       const result = service.cancelVote(ctx.serverId, ctx.playerName);
       await ctx.reply(result.message);
     },

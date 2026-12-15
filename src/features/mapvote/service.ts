@@ -39,6 +39,7 @@ interface ServerVoteState {
   readonly maps: string[];
   phase: MapVotePhase;
   epoch: number;
+  pendingChangeLevel: boolean;
   phaseEndsAt: number | null;
   initialDelayTimer: NodeJS.Timeout | null;
   voteTimer: NodeJS.Timeout | null;
@@ -182,6 +183,7 @@ export class MapVoteService {
         maps,
         phase: 'disabled',
         epoch: 0,
+        pendingChangeLevel: false,
         phaseEndsAt: null,
         initialDelayTimer: null,
         voteTimer: null,
@@ -415,7 +417,7 @@ export class MapVoteService {
       };
     }
 
-    if (state.phase !== 'voting' && state.rtvRequests.size === 0) {
+    if (state.phase !== 'voting' && !state.pendingChangeLevel && state.rtvRequests.size === 0) {
       return {
         status: 'nothing_to_cancel',
         message: 'No map vote is currently active.',
@@ -425,7 +427,7 @@ export class MapVoteService {
       };
     }
 
-    const wasVoting = state.phase === 'voting';
+    const wasVoting = state.phase === 'voting' || state.pendingChangeLevel;
     const clearedRequests = state.rtvRequests.size;
     const clearedBallots = state.ballots.size;
     state.rtvRequests.clear();
@@ -552,11 +554,22 @@ export class MapVoteService {
     state.rtvRequests.delete(playerId);
     state.ballots.delete(playerId);
 
+    const onlineCount = this.getEffectiveOnlineCount(payload.serverId, undefined, playerId);
+    if (onlineCount <= 0) {
+      state.rtvRequests.clear();
+      state.ballots.clear();
+      if (state.phase === 'voting') {
+        state.epoch += 1;
+        this.clearTimers(state);
+        state.phase = 'idle';
+      }
+      return;
+    }
+
     if (state.phase !== 'idle' || state.rtvRequests.size === 0) {
       return;
     }
 
-    const onlineCount = this.getEffectiveOnlineCount(payload.serverId, undefined, playerId);
     const required = computeRequiredRequests(state.config.mapVote.threshold, onlineCount);
     if (required === null) {
       state.rtvRequests.clear();
@@ -629,6 +642,7 @@ export class MapVoteService {
     state.rtvRequests.clear();
     state.ballots.clear();
     this.enterCooldown(state);
+    const postVoteEpoch = state.epoch;
 
     if (totalVotes === 0) {
       await this.announce(
@@ -644,23 +658,34 @@ export class MapVoteService {
     const winner = tied.find((entry) => entry.index === chosenIndex) ?? tied[0]!;
     const safeMap = sanitizeMapVoteText(winner.map);
 
-    await this.announce(
-      state.config.id,
-      `Map vote ended! Winner: ${safeMap} (${winner.votes} ${winner.votes === 1 ? 'vote' : 'votes'}). Changing map...`,
-    );
-
+    state.pendingChangeLevel = true;
     try {
-      const response = await this.manager.send(state.config.id, `changelevel ${safeMap}`);
-      if (isChangeLevelFailureResponse(response)) {
-        throw new Error(`RCON rejected changelevel: ${response.trim()}`);
-      }
-    } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.logger?.error(
-        { err: error, serverId: state.config.id, map: safeMap },
-        'Failed to execute map vote changelevel',
+      await this.announce(
+        state.config.id,
+        `Map vote ended! Winner: ${safeMap} (${winner.votes} ${winner.votes === 1 ? 'vote' : 'votes'}). Changing map...`,
       );
-      await this.announce(state.config.id, `Failed to change map to ${safeMap}.`);
+
+      if (this.stopped || state.epoch !== postVoteEpoch) {
+        return;
+      }
+
+      try {
+        const response = await this.manager.send(state.config.id, `changelevel ${safeMap}`);
+        if (isChangeLevelFailureResponse(response)) {
+          throw new Error(`RCON rejected changelevel: ${response.trim()}`);
+        }
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.logger?.error(
+          { err: error, serverId: state.config.id, map: safeMap },
+          'Failed to execute map vote changelevel',
+        );
+        if (!this.stopped && state.epoch === postVoteEpoch) {
+          await this.announce(state.config.id, `Failed to change map to ${safeMap}.`);
+        }
+      }
+    } finally {
+      state.pendingChangeLevel = false;
     }
   }
 
@@ -701,6 +726,7 @@ export class MapVoteService {
       this.timers.clearTimeout(state.cooldownTimer);
       state.cooldownTimer = null;
     }
+    state.pendingChangeLevel = false;
     state.phaseEndsAt = null;
   }
 

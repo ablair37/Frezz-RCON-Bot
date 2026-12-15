@@ -109,6 +109,7 @@ function createHarness(
     initialMatchStates?: Record<string, ServerLiveState['matchState']>;
     sendImpl?: (serverId: string, command: string) => Promise<string>;
     tieBreaker?: (tied: readonly { index: number; map: string; votes: number }[]) => number;
+    announcer?: (serverId: string, message: string) => void | Promise<unknown>;
     logger?: Logger;
   } = {},
 ) {
@@ -155,9 +156,11 @@ function createHarness(
     timers,
     tieBreaker: options.tieBreaker ?? ((tied) => tied[0]!.index),
     logger: options.logger,
-    announcer: (serverId, message) => {
-      announcements.push({ serverId, message });
-    },
+    announcer:
+      options.announcer ??
+      ((serverId, message) => {
+        announcements.push({ serverId, message });
+      }),
   });
   const detach = service.attach(emitter);
 
@@ -362,8 +365,8 @@ describe('MapVoteService', () => {
     expect(h.service.getServerSnapshot('eu_1')?.ballotsCount).toBe(0);
   });
 
-  it('never triggers a 0-player vote when the last player logs out with a pending request', () => {
-    const players = makePlayers(1);
+  it('never triggers a 0-player vote when the last player logs out with a surviving pending request', () => {
+    const players = makePlayers(2);
     const h = createHarness({
       servers: [
         makeServerConfig({
@@ -372,18 +375,50 @@ describe('MapVoteService', () => {
             voteDurationSeconds: 60,
             cooldownSeconds: 600,
             initialDelaySeconds: 0,
-            threshold: 0.9,
+            threshold: 0.8,
             maps: ['Camp'],
           },
         }),
       ],
       initialPlayers: { eu_1: players },
     });
-    // Actually threshold=0.9 with 1 player -> ceil(0.9)=1, so let's test 2 players where 1 requested and both leave?
-    // When 2 players @ 0.8 -> ceil(1.6)=2; Player0 requests (1/2), Player1 leaves -> 1 left (1/1 starts),
-    // whereas if Player0 leaves -> 0 requests left. What if somehow only 1 player remained and logged out?
-    h.emitLogout('eu_1', players[0]!);
+
+    // 2 players @ 0.8 -> needs 2 requests; Player 0 submits 1/2.
+    expect(
+      h.service.vote('eu_1', { playFabId: players[0]!.playFabId, playerName: players[0]!.name })
+        .status,
+    ).toBe('requested');
+
+    // Simulate tracked online list emptying as Player 1 logs out so Player 0's request is still in the set
+    // when onlineCount reaches 0 (directly exercising the onlineCount <= 0 guard in handleLogout).
+    h.playersByServer.set('eu_1', []);
+    h.emitLogout('eu_1', players[1]!);
+
     expect(h.service.getServerSnapshot('eu_1')?.requestsCount).toBe(0);
+    expect(h.service.getServerSnapshot('eu_1')?.phase).toBe('idle');
+    expect(h.sentCommands).toEqual([]);
+    expect(h.timers.activeTimerCount()).toBe(0);
+  });
+
+  it('cancels an active timed vote when the last player logs out', async () => {
+    const players = makePlayers(1);
+    const h = createHarness({ initialPlayers: { eu_1: players } });
+
+    h.service.vote('eu_1', {
+      playFabId: players[0]!.playFabId,
+      playerName: players[0]!.name,
+      choice: '1',
+    });
+    expect(h.service.getServerSnapshot('eu_1')?.phase).toBe('voting');
+    expect(h.timers.activeTimerCount()).toBe(1);
+
+    h.emitLogout('eu_1', players[0]!);
+    expect(h.service.getServerSnapshot('eu_1')?.phase).toBe('idle');
+    expect(h.service.getServerSnapshot('eu_1')?.ballotsCount).toBe(0);
+    expect(h.timers.activeTimerCount()).toBe(0);
+
+    await h.timers.advanceBy(120_000);
+    expect(h.announcements).toEqual([]);
     expect(h.sentCommands).toEqual([]);
   });
 
@@ -679,6 +714,56 @@ describe('MapVoteService', () => {
     await h.timers.advanceBy(120_000);
     expect(h.sentCommands).toEqual([]);
   });
+
+  it('aborts changelevel if disconnect, match end, cancel, or stop happens during winner announcement', async () => {
+    const scenarios: Array<'disconnect' | 'match_end' | 'cancel' | 'stop'> = [
+      'disconnect',
+      'match_end',
+      'cancel',
+      'stop',
+    ];
+
+    for (const scenario of scenarios) {
+      const players = makePlayers(2);
+      let resolveAnnounce!: () => void;
+      let announceCalls = 0;
+      const h = createHarness({
+        initialPlayers: { eu_1: players },
+        announcer: () => {
+          announceCalls += 1;
+          return new Promise<void>((resolve) => {
+            resolveAnnounce = resolve;
+          });
+        },
+      });
+
+      h.service.vote('eu_1', {
+        playFabId: players[0]!.playFabId,
+        playerName: players[0]!.name,
+        choice: '2',
+      });
+
+      await h.timers.advanceBy(60_000);
+      expect(announceCalls).toBe(1);
+      expect(h.sentCommands).toEqual([]);
+
+      if (scenario === 'disconnect') {
+        h.emitStateChange('eu_1', false);
+      } else if (scenario === 'match_end') {
+        h.emitMatchState('eu_1', 'leaving_map', 'in_progress');
+      } else if (scenario === 'cancel') {
+        const res = h.service.cancelVote('eu_1', 'AdminBob');
+        expect(res).toMatchObject({ status: 'cancelled', wasVoting: true });
+      } else {
+        h.service.stop();
+      }
+
+      resolveAnnounce();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(h.sentCommands).toEqual([]);
+    }
+  });
 });
 
 describe('registerMapVoteCommands + InGameCommandRouter integration', () => {
@@ -743,5 +828,14 @@ describe('registerMapVoteCommands + InGameCommandRouter integration', () => {
     expect(h.sentCommands.at(-1)?.command).toContain('Map vote cancelled by');
     expect(h.service.getServerSnapshot('eu_1')?.phase).toBe('idle');
     expect(h.timers.activeTimerCount()).toBe(0);
+
+    // Unknown option flags are rejected instead of counting as RTV requests.
+    const badFlagRes = await router.handleChat(
+      'eu_1',
+      `Chat: ${players[0]!.playFabId}, ${players[0]!.name}, (All) !votemap --foo`,
+    );
+    expect(badFlagRes.status).toBe('handled');
+    expect(h.sentCommands.at(-1)?.command).toContain('option flags are not supported');
+    expect(h.service.getServerSnapshot('eu_1')?.requestsCount).toBe(0);
   });
 });
