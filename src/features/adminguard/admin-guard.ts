@@ -24,6 +24,8 @@ const DEFAULT_PUNISHMENT_DEBOUNCE_MS = 5_000;
 const DEFAULT_PUNISHMENT_GRACE_MS = 2_000;
 const DEFAULT_ROLLBACK_COOLDOWN_MS = 5_000;
 const DEFAULT_PENDING_TTL_MS = 60_000;
+const DEFAULT_UNKNOWN_ADMIN_RETRY_MS = 250;
+const DEFAULT_UNKNOWN_ADMIN_TIMEOUT_MS = 30_000;
 const DEFAULT_IGNORED_PUNISHMENT_ADMINS = ['RCON'];
 
 const PLAYFAB_ID_RE = /^[0-9A-F]{14,16}$/;
@@ -159,9 +161,14 @@ export class AdminGuard {
   private readonly alertSink: AdminGuardOptions['alertSink'];
   private readonly logger: Logger | undefined;
   private readonly now: () => number;
+  private readonly setTimer: (fn: () => void, ms: number) => NodeJS.Timeout;
+  private readonly clearTimer: (handle: NodeJS.Timeout) => void;
   private readonly pendingTtlMs: number;
+  private readonly unknownAdminListRetryMs: number;
+  private readonly unknownAdminListTimeoutMs: number;
   private readonly servers = new Map<string, ServerState>();
   private readonly queues = new Map<string, Promise<void>>();
+  private readonly recheckTimers = new Set<NodeJS.Timeout>();
 
   private running = false;
   private runId = 0;
@@ -190,8 +197,8 @@ export class AdminGuard {
     if (!state || !state.resolved.enabled) return;
     if (payload.connected) {
       state.connectedAtMs = this.now();
-      // On reconnect the live snapshot may already carry the previous session's baseline.
-      if (state.expected === null && payload.state.admins.size > 0) {
+      // Only trust the snapshot as a baseline once an adminlist refresh has succeeded.
+      if (state.expected === null && payload.state.adminsKnown && payload.state.admins.size > 0) {
         state.expected = normalizeIdSet(payload.state.admins);
       }
     } else {
@@ -204,7 +211,13 @@ export class AdminGuard {
     this.alertSink = options.alertSink;
     this.logger = options.logger?.child({ component: 'AdminGuard' });
     this.now = options.timers?.now ?? (() => Date.now());
+    this.setTimer = options.timers?.setTimeout ?? ((fn, ms) => setTimeout(fn, ms));
+    this.clearTimer = options.timers?.clearTimeout ?? ((handle) => clearTimeout(handle));
     this.pendingTtlMs = options.pendingTtlMs ?? DEFAULT_PENDING_TTL_MS;
+    this.unknownAdminListRetryMs =
+      options.unknownAdminListRetryMs ?? DEFAULT_UNKNOWN_ADMIN_RETRY_MS;
+    this.unknownAdminListTimeoutMs =
+      options.unknownAdminListTimeoutMs ?? DEFAULT_UNKNOWN_ADMIN_TIMEOUT_MS;
 
     const rollbackEnabled = options.config.adminListSaving?.rollbackAdmins === true;
 
@@ -251,7 +264,7 @@ export class AdminGuard {
       const live = this.manager.getServerState(serverId);
       if (live?.connected) {
         state.connectedAtMs = live.lastConnectedAt?.getTime() ?? now;
-        if (live.admins.size > 0) {
+        if (live.adminsKnown && live.admins.size > 0) {
           state.expected = normalizeIdSet(live.admins);
         }
       }
@@ -270,6 +283,10 @@ export class AdminGuard {
     this.running = false;
     this.runId += 1;
     this.queues.clear();
+    for (const handle of this.recheckTimers) {
+      this.clearTimer(handle);
+    }
+    this.recheckTimers.clear();
     this.manager.off('adminListDiff', this.onAdminListDiffBound);
     this.manager.off('punishment', this.onPunishmentBound);
     this.manager.off('stateChange', this.onStateChangeBound);
@@ -506,6 +523,10 @@ export class AdminGuard {
       fillSkipped(skippedReport(true, 'not_connected'));
       return reports;
     }
+    if (!live.adminsKnown) {
+      fillSkipped(skippedReport(true, 'ambiguous_state', ['admin list is not known']));
+      return reports;
+    }
 
     const liveAdmins = normalizeIdSet(live.admins);
     const observed = normalizeIdSet(payload.current);
@@ -592,7 +613,11 @@ export class AdminGuard {
     return reports;
   }
 
-  private async processPunishment(payload: ServerPunishmentEvent, eventSeq: number): Promise<void> {
+  private async processPunishment(
+    payload: ServerPunishmentEvent,
+    eventSeq: number,
+    deferContext?: { deadline: number },
+  ): Promise<void> {
     const state = this.servers.get(payload.serverId);
     if (!state) return;
     const live = this.manager.getServerState(payload.serverId);
@@ -619,17 +644,24 @@ export class AdminGuard {
       return;
     }
 
-    const liveAdmins = normalizeIdSet(live.admins);
-    const isAdmin = liveAdmins.has(adminId) || this.manager.isLiveAdmin(payload.serverId, adminId);
-    if (isAdmin) {
-      return;
-    }
-
     if (
       state.resolved.graceMs > 0 &&
       state.connectedAtMs !== null &&
       now - state.connectedAtMs < state.resolved.graceMs
     ) {
+      return;
+    }
+
+    if (!live.adminsKnown) {
+      this.deferUnknownPunishment(payload, eventSeq, deferContext);
+      return;
+    }
+    const isLiveAdmin = this.manager.isLiveAdmin(payload.serverId, adminId);
+    if (isLiveAdmin === null) {
+      this.deferUnknownPunishment(payload, eventSeq, deferContext);
+      return;
+    }
+    if (isLiveAdmin || normalizeIdSet(live.admins).has(adminId)) {
       return;
     }
 
@@ -648,8 +680,8 @@ export class AdminGuard {
     }
 
     // A baseline is required before automatic punishment rollback; lazy-init from the live
-    // admin list once the connect grace window has passed.
-    if (state.expected === null && live.connected) {
+    // admin list once it is known and the connect grace window has passed.
+    if (state.expected === null && live.connected && live.adminsKnown) {
       state.expected = normalizeIdSet(live.admins);
     }
 
@@ -682,6 +714,32 @@ export class AdminGuard {
     });
   }
 
+  private deferUnknownPunishment(
+    payload: ServerPunishmentEvent,
+    eventSeq: number,
+    deferContext: { deadline: number } | undefined,
+  ): void {
+    if (!this.running) return;
+    const now = this.now();
+    const deadline = deferContext?.deadline ?? now + this.unknownAdminListTimeoutMs;
+    if (now >= deadline || this.unknownAdminListRetryMs <= 0) {
+      this.logger?.warn(
+        { serverId: payload.serverId, adminId: payload.event.adminId },
+        'Dropping punishment check because the admin list remained unknown',
+      );
+      return;
+    }
+    const delay = Math.max(1, Math.min(this.unknownAdminListRetryMs, Math.max(1, deadline - now)));
+    const handle = this.setTimer(() => {
+      this.recheckTimers.delete(handle);
+      if (!this.running) return;
+      this.enqueue(payload.serverId, async () => {
+        await this.processPunishment(payload, eventSeq, { deadline });
+      });
+    }, delay);
+    this.recheckTimers.add(handle);
+  }
+
   private async attemptPunishmentRollback(
     state: ServerState,
     live: ServerLiveState,
@@ -699,6 +757,9 @@ export class AdminGuard {
     }
     if (!live.connected) {
       return skippedReport(true, 'not_connected');
+    }
+    if (!live.adminsKnown) {
+      return skippedReport(true, 'ambiguous_state', ['admin list is not known']);
     }
     if (state.expected === null) {
       return skippedReport(true, 'ambiguous_state');
@@ -720,7 +781,11 @@ export class AdminGuard {
 
     // Re-check right before sending in case the admin list changed while queued.
     const liveAdmins = normalizeIdSet(live.admins);
-    if (liveAdmins.has(adminId) || this.manager.isLiveAdmin(live.serverId, adminId)) {
+    const liveAdminLookup = this.manager.isLiveAdmin(live.serverId, adminId);
+    if (liveAdminLookup === null) {
+      return skippedReport(true, 'ambiguous_state', ['admin list is not known']);
+    }
+    if (liveAdminLookup || liveAdmins.has(adminId)) {
       return skippedReport(true, 'ambiguous_state', ['offending admin is now an admin']);
     }
 

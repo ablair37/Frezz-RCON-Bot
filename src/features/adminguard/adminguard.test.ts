@@ -19,6 +19,7 @@ import {
   type AdminGuardConfig,
   type AdminGuardManager,
   type AdminGuardServerConfig,
+  type AdminGuardTimers,
 } from './index.js';
 
 const ADMIN_1 = '1122334455667788';
@@ -38,19 +39,28 @@ class FakeManager extends EventEmitter<ServerManagerEvents> {
   readonly states = new Map<string, ServerLiveState>();
   readonly sent: { serverId: string; command: string }[] = [];
   private readonly handlers = new Map<string, SendHandler>();
+  private readonly forcedLookups = new Map<string, boolean | null>();
 
   setServerState(
     serverId: string,
-    options: { connected?: boolean; admins?: Iterable<string>; lastConnectedAt?: Date | null },
+    options: {
+      connected?: boolean;
+      admins?: Iterable<string>;
+      adminsKnown?: boolean;
+      adminsRefreshedAt?: Date | null;
+      lastConnectedAt?: Date | null;
+    },
   ): void {
     const previous = this.states.get(serverId);
+    const connected = options.connected ?? previous?.connected ?? true;
+    const adminsKnown =
+      options.adminsKnown ?? (connected ? (previous?.adminsKnown ?? true) : false);
     const admins = new Set([...(options.admins ?? previous?.admins ?? [])].map(normalizePlayerId));
     this.states.set(serverId, {
       serverId,
       serverName: previous?.serverName ?? serverId,
-      connected: options.connected ?? previous?.connected ?? true,
-      clientState:
-        (options.connected ?? previous?.connected ?? true) ? 'authenticated' : 'disconnected',
+      connected,
+      clientState: connected ? 'authenticated' : 'disconnected',
       map: null,
       gamemode: null,
       hostname: null,
@@ -59,6 +69,13 @@ class FakeManager extends EventEmitter<ServerManagerEvents> {
       rawMatchState: null,
       players: new Map(),
       admins,
+      adminsKnown,
+      adminsRefreshedAt:
+        options.adminsRefreshedAt !== undefined
+          ? options.adminsRefreshedAt
+          : adminsKnown
+            ? (previous?.adminsRefreshedAt ?? new Date(0))
+            : null,
       lastConnectedAt:
         options.lastConnectedAt !== undefined
           ? options.lastConnectedAt
@@ -70,6 +87,14 @@ class FakeManager extends EventEmitter<ServerManagerEvents> {
     });
   }
 
+  setLiveAdminLookup(serverId: string, value: boolean | null | undefined): void {
+    if (value === undefined) {
+      this.forcedLookups.delete(serverId);
+    } else {
+      this.forcedLookups.set(serverId, value);
+    }
+  }
+
   setSendHandler(serverId: string, handler: SendHandler): void {
     this.handlers.set(serverId, handler);
   }
@@ -78,8 +103,15 @@ class FakeManager extends EventEmitter<ServerManagerEvents> {
     return this.states.get(serverId);
   }
 
-  isLiveAdmin(serverId: string, playFabId: string): boolean {
-    return this.states.get(serverId)?.admins.has(normalizePlayerId(playFabId)) ?? false;
+  isLiveAdmin(serverId: string, playFabId: string): boolean | null {
+    if (this.forcedLookups.has(serverId)) {
+      return this.forcedLookups.get(serverId) ?? null;
+    }
+    const state = this.states.get(serverId);
+    if (!state || !state.connected || !state.adminsKnown) {
+      return null;
+    }
+    return state.admins.has(normalizePlayerId(playFabId));
   }
 
   async send(serverId: string, command: string): Promise<string> {
@@ -188,6 +220,49 @@ async function flush(): Promise<void> {
   }
 }
 
+interface ManualTimers extends Required<AdminGuardTimers> {
+  advance(ms: number): void;
+  pendingCount(): number;
+}
+
+function createManualTimers(startNow: number): ManualTimers {
+  let now = startNow;
+  let nextId = 1;
+  const tasks = new Map<number, { at: number; fn: () => void }>();
+  return {
+    now: () => now,
+    setTimeout: (fn, ms) => {
+      const id = nextId;
+      nextId += 1;
+      tasks.set(id, { at: now + ms, fn });
+      return id as unknown as NodeJS.Timeout;
+    },
+    clearTimeout: (handle) => {
+      tasks.delete(handle as unknown as number);
+    },
+    advance: (ms) => {
+      const target = now + ms;
+      for (;;) {
+        let pickedId: number | undefined;
+        let pickedAt = Number.POSITIVE_INFINITY;
+        for (const [id, task] of tasks) {
+          if (task.at <= target && task.at < pickedAt) {
+            pickedId = id;
+            pickedAt = task.at;
+          }
+        }
+        if (pickedId === undefined) break;
+        const task = tasks.get(pickedId);
+        tasks.delete(pickedId);
+        now = Math.max(now, pickedAt);
+        task?.fn();
+      }
+      now = target;
+    },
+    pendingCount: () => tasks.size,
+  };
+}
+
 function setup(
   options: {
     servers?: AdminGuardServerConfig[];
@@ -196,10 +271,12 @@ function setup(
     startNow?: number;
     pingRoleIds?: Readonly<Record<string, readonly string[]>>;
     pendingTtlMs?: number;
+    unknownAdminListRetryMs?: number;
+    unknownAdminListTimeoutMs?: number;
   } = {},
 ) {
   const manager = options.managers?.[0] ?? new FakeManager();
-  let now = options.startNow ?? 1_000_000;
+  const timers = createManualTimers(options.startNow ?? 1_000_000);
   const alerts: AdminGuardAlert[] = [];
   const config = makeConfig(
     options.servers ?? [
@@ -216,19 +293,26 @@ function setup(
     alertSink: (alert) => {
       alerts.push(alert);
     },
-    timers: { now: () => now },
+    timers,
     ...(options.pingRoleIds ? { pingRoleIds: options.pingRoleIds } : {}),
     ...(options.pendingTtlMs !== undefined ? { pendingTtlMs: options.pendingTtlMs } : {}),
+    ...(options.unknownAdminListRetryMs !== undefined
+      ? { unknownAdminListRetryMs: options.unknownAdminListRetryMs }
+      : {}),
+    ...(options.unknownAdminListTimeoutMs !== undefined
+      ? { unknownAdminListTimeoutMs: options.unknownAdminListTimeoutMs }
+      : {}),
   });
   return {
     guard,
     manager,
     alerts,
     config,
+    timers,
     advance: (ms: number) => {
-      now += ms;
+      timers.advance(ms);
     },
-    now: () => now,
+    now: () => timers.now(),
   };
 }
 
@@ -789,6 +873,205 @@ describe('AdminGuard', () => {
       mentions: [`<@&${ROLE_ALL}>`],
       channelId: CHANNEL_PUNISH,
     });
+    guard.stop();
+  });
+
+  it('defers punishment detection while the admin list is unknown, then re-checks', async () => {
+    const { guard, manager, alerts, advance, timers } = setup({
+      rollbackAdmins: true,
+      unknownAdminListRetryMs: 250,
+      unknownAdminListTimeoutMs: 5000,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', {
+      admins: [ADMIN_1],
+      adminsKnown: false,
+      lastConnectedAt: new Date(0),
+    });
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+    expect(timers.pendingCount()).toBe(1);
+
+    // Still unknown on the first retry: no alert and no rollback.
+    advance(250);
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    manager.setServerState('eu_1', {
+      admins: [ADMIN_1],
+      adminsKnown: true,
+      lastConnectedAt: new Date(0),
+    });
+    advance(250);
+    await flush();
+
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      kind: 'unauthorized_punishment',
+      adminId: NON_ADMIN,
+      rollback: {
+        attempted: true,
+        succeeded: true,
+        commands: [`unban ${TARGET}`],
+      },
+    });
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `unban ${TARGET}` }]);
+    guard.stop();
+  });
+
+  it('does not alert or roll back when isLiveAdmin returns null', async () => {
+    const { guard, manager, alerts, advance } = setup({
+      rollbackAdmins: true,
+      unknownAdminListRetryMs: 250,
+      unknownAdminListTimeoutMs: 5000,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    manager.setLiveAdminLookup('eu_1', null);
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    manager.setLiveAdminLookup('eu_1', undefined);
+    advance(250);
+    await flush();
+
+    expect(alerts).toHaveLength(1);
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `unban ${TARGET}` }]);
+    guard.stop();
+  });
+
+  it('drops a deferred punishment check after the unknown-list timeout', async () => {
+    const { guard, manager, alerts, advance, timers } = setup({
+      rollbackAdmins: true,
+      unknownAdminListRetryMs: 250,
+      unknownAdminListTimeoutMs: 500,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', {
+      admins: [ADMIN_1],
+      adminsKnown: false,
+      lastConnectedAt: new Date(0),
+    });
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    advance(250);
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    advance(250);
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+    expect(timers.pendingCount()).toBe(0);
+    guard.stop();
+  });
+
+  it('defers across reconnect until the admin list is known again', async () => {
+    const { guard, manager, alerts, advance } = setup({
+      rollbackAdmins: true,
+      unknownAdminListRetryMs: 250,
+      unknownAdminListTimeoutMs: 5000,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    guard.start();
+
+    manager.setServerState('eu_1', { connected: false, adminsKnown: false });
+    manager.emit('stateChange', {
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      connected: false,
+      reconnected: false,
+      state: manager.getServerState('eu_1')!,
+    });
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN }));
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    // Authenticated again, but the adminlist refresh for the new connection has not completed.
+    manager.setServerState('eu_1', {
+      connected: true,
+      adminsKnown: false,
+      admins: [ADMIN_1],
+      lastConnectedAt: new Date(0),
+    });
+    manager.emit('stateChange', {
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      connected: true,
+      reconnected: true,
+      state: manager.getServerState('eu_1')!,
+    });
+    advance(250);
+    await flush();
+    expect(alerts).toEqual([]);
+    expect(manager.sent).toEqual([]);
+
+    manager.setServerState('eu_1', {
+      connected: true,
+      adminsKnown: true,
+      admins: [ADMIN_1],
+      lastConnectedAt: new Date(0),
+    });
+    advance(250);
+    await flush();
+    expect(alerts).toHaveLength(1);
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `unban ${TARGET}` }]);
+
+    // Authorized admin after reconnect is still ignored.
+    manager.emit('punishment', makePunishment({ adminId: ADMIN_1 }));
+    await flush();
+    expect(alerts).toHaveLength(1);
+    expect(manager.sent).toHaveLength(1);
     guard.stop();
   });
 

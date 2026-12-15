@@ -92,6 +92,8 @@ export interface AdminGuardConfig {
 
 export interface AdminGuardTimers {
   now: () => number;
+  setTimeout?: (fn: () => void, ms: number) => NodeJS.Timeout;
+  clearTimeout?: (handle: NodeJS.Timeout) => void;
 }
 
 export interface AdminGuardOptions {
@@ -104,6 +106,10 @@ export interface AdminGuardOptions {
   pingRoleIds?: Readonly<Record<string, readonly string[]>>;
   /** TTL (ms) for bot-issued admin/punishment suppressions before they expire. Default 60s. */
   pendingTtlMs?: number;
+  /** Retry interval (ms) while a punishment waits for the admin list to become known. Default 250ms. */
+  unknownAdminListRetryMs?: number;
+  /** Max wait (ms) for the admin list to become known before dropping a deferred check. Default 30s. */
+  unknownAdminListTimeoutMs?: number;
 }
 
 export interface AuthorizedAdminChange {
