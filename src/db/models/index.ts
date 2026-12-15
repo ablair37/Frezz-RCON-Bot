@@ -8,6 +8,7 @@ export {
 } from './infraction.js';
 export { PlayerCacheModel, type PlayerCache } from './player-cache.js';
 export { PunishmentModel, type Punishment } from './punishment.js';
+export { StatusMessageModel, type StatusMessage } from './status-message.js';
 export {
   ADMIN_SOURCES,
   DISCORD_ID_ERROR,
