@@ -254,8 +254,10 @@ export class PunishmentService {
    * Registers an expected RCON `Punishment:` broadcast echo for a punishment the bot itself
    * issued. Correlation uses server + action + target + admin inside a short bounded window;
    * matching is one-shot so a real independent action by the same admin/target is still logged.
+   * Returns a cancel function for when the command definitively failed (true if it was still
+   * pending), so a stale echo can't swallow an unrelated broadcast.
    */
-  registerExpectedEcho(input: ExpectedEchoInput): void {
+  registerExpectedEcho(input: ExpectedEchoInput): () => boolean {
     const serverId = normalizeRequiredText(input.serverId, 'serverId');
     const type = normalizePunishmentType(input.type);
     const action = toBroadcastAction(type);
@@ -271,14 +273,16 @@ export class PunishmentService {
     }
     const now = this.clock.now();
     this.pruneExpiredEchoes(now);
-    this.expectedEchoes.push({
+    const entry: ExpectedEcho = {
       serverId,
       action,
       targetId,
       ...correlation,
       adminQuery: adminQueryFromParsed(parsed),
       expiresAt: now + ttlMs,
-    });
+    };
+    this.expectedEchoes.push(entry);
+    return () => this.removeExpectedEcho(entry);
   }
 
   /**
