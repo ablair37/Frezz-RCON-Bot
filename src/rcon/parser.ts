@@ -80,8 +80,8 @@ export type RconBroadcastEvent =
 export interface PlayerListEntry {
   playFabId: string;
   name: string;
-  ping: number;
-  team: string;
+  ping: number | null;
+  team: string | null;
 }
 
 export interface ServerInfo {
@@ -106,8 +106,10 @@ const ID_PATTERN = '[A-Za-z0-9]{8,24}';
 /** PlayFab IDs (14–20 hex chars) or Steam64 IDs (17 digits). */
 const HEX_OR_STEAM_ID_PATTERN = '(?:[0-9A-Fa-f]{14,20}|\\d{17})';
 
+// Documented Mordhau/Schweppes Login layout: `<name> (<PlayFab/Steam ID>) logged in|out`.
+// Anchoring on the trailing `(<ID>) logged (in|out)` handles empty names and names with parens/spaces/punctuation.
 const LOGIN_RE = new RegExp(
-  `^Login:\\s*${TIMESTAMP_PATTERN}(?:Player\\s+)?(?<playFabId>${ID_PATTERN})\\s+\\((?<name>.+)\\)\\s+logged\\s+(?<action>in|out)$`,
+  `^Login:\\s*${TIMESTAMP_PATTERN}(?:(?<name>.*)\\s+)?\\((?<playFabId>${HEX_OR_STEAM_ID_PATTERN})\\)\\s+logged\\s+(?<action>in|out)$`,
 );
 
 const CHAT_PREFIX_RE = new RegExp(`^Chat:\\s*(?<playFabId>${ID_PATTERN}),\\s+(?<rest>.*)$`);
@@ -130,17 +132,20 @@ const PUNISHMENT_VERB_MAP: Record<string, PunishmentAction> = {
 
 const MATCH_STATE_PREFIX_RE = /^MatchState:\s*(?<state>.+)$/;
 
-const KILLFEED_SUICIDE_NAME_FIRST_RE = new RegExp(
-  `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?<victimName>.+)\\s+\\((?<victimId>${HEX_OR_STEAM_ID_PATTERN})\\)\\s+committed\\s+suicide$`,
-);
+// Documented Mordhau/Schweppes Killfeed layout is ID-first: `<ID> (<Name>) killed <ID> (<Name>)`
+// and `<ID> (<Name>) committed suicide`. ID-first is always checked before name-first so a hex
+// display name like `1A2B3C4D5E6F7A8B (AAAAAAAAAAAAAAAA)` never swaps ID and name.
 const KILLFEED_SUICIDE_ID_FIRST_RE = new RegExp(
-  `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?<victimId>${HEX_OR_STEAM_ID_PATTERN})\\s+\\((?<victimName>.+)\\)\\s+committed\\s+suicide$`,
+  `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?<victimId>${HEX_OR_STEAM_ID_PATTERN})\\s+\\((?<victimName>.*)\\)\\s+committed\\s+suicide$`,
 );
-const KILLFEED_KILL_NAME_FIRST_RE = new RegExp(
-  `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?<killerName>.+)\\s+\\((?<killerId>${HEX_OR_STEAM_ID_PATTERN})\\)\\s+killed\\s+(?<victimName>.+)\\s+\\((?<victimId>${HEX_OR_STEAM_ID_PATTERN})\\)$`,
+const KILLFEED_SUICIDE_NAME_FIRST_RE = new RegExp(
+  `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?:(?<victimName>.*?)\\s+)?\\((?<victimId>${HEX_OR_STEAM_ID_PATTERN})\\)\\s+committed\\s+suicide$`,
 );
 const KILLFEED_KILL_ID_FIRST_RE = new RegExp(
-  `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?<killerId>${HEX_OR_STEAM_ID_PATTERN})\\s+\\((?<killerName>.+)\\)\\s+killed\\s+(?<victimId>${HEX_OR_STEAM_ID_PATTERN})\\s+\\((?<victimName>.+)\\)$`,
+  `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?<killerId>${HEX_OR_STEAM_ID_PATTERN})\\s+\\((?<killerName>.*)\\)\\s+killed\\s+(?<victimId>${HEX_OR_STEAM_ID_PATTERN})\\s+\\((?<victimName>.*)\\)$`,
+);
+const KILLFEED_KILL_NAME_FIRST_RE = new RegExp(
+  `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?:(?<killerName>.*?)\\s+)?\\((?<killerId>${HEX_OR_STEAM_ID_PATTERN})\\)\\s+killed\\s+(?:(?<victimName>.*?)\\s+)?\\((?<victimId>${HEX_OR_STEAM_ID_PATTERN})\\)$`,
 );
 const KILLFEED_SUICIDE_NO_ID_RE = new RegExp(
   `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?<victimName>.+?)\\s+committed\\s+suicide$`,
@@ -148,9 +153,13 @@ const KILLFEED_SUICIDE_NO_ID_RE = new RegExp(
 const KILLFEED_KILL_NO_ID_RE = new RegExp(
   `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?<killerName>.+?)\\s+killed\\s+(?<victimName>.+)$`,
 );
+const KILLFEED_HAS_PAREN_GROUP_RE = /\([^)]*\)/;
 
 const PLAYERLIST_LINE_RE = new RegExp(
-  `^(?<playFabId>${ID_PATTERN}),\\s+(?<name>.+),\\s+(?<ping>-?\\d+)\\s*(?:ms)?,\\s+(?<team>[^,]+)$`,
+  `^(?<playFabId>${ID_PATTERN}),(?:\\s(?<name>.*))?,\\s+(?<ping>-?\\d+)\\s*(?:ms)?,\\s+(?<team>[^,]+)$`,
+);
+const PLAYERLIST_SIMPLE_LINE_RE = new RegExp(
+  `^(?<playFabId>${HEX_OR_STEAM_ID_PATTERN}),(?:\\s(?<name>.*))?$`,
 );
 
 function normalizeLine(raw: string): string {
@@ -164,14 +173,14 @@ export function parseLoginBroadcast(raw: string): LoginBroadcastEvent | null {
     return null;
   }
   const { playFabId, name, action, timestamp } = match.groups;
-  if (!playFabId || !name || (action !== 'in' && action !== 'out')) {
+  if (!playFabId || (action !== 'in' && action !== 'out')) {
     return null;
   }
   return {
     type: 'login',
     action,
     playFabId,
-    name,
+    name: name ?? '',
     timestamp: timestamp ?? null,
     raw: line,
   };
@@ -193,7 +202,7 @@ export function parseChatBroadcast(raw: string): ChatBroadcastEvent | null {
     return null;
   }
   const { name, channel, message } = body.groups;
-  if (!name || !channel) {
+  if (name === undefined || !channel) {
     return null;
   }
   return {
@@ -240,11 +249,20 @@ function parsePunishmentDetails(rest: string | undefined): {
 
   if (meta) {
     const durationAndReason =
-      /^Duration:\s*(?<duration>-?\d+|permanent)(?:,\s*Reason:\s*(?<reason>.*))?$/i.exec(meta);
+      /^Duration:\s*(?<duration>[^,]*?)(?:,\s*Reason:\s*(?<reason>.*))?$/i.exec(meta);
     if (durationAndReason?.groups) {
-      const rawDuration = durationAndReason.groups.duration;
+      const rawDuration = durationAndReason.groups.duration?.trim();
       if (rawDuration) {
-        durationMinutes = rawDuration.toLowerCase() === 'permanent' ? 0 : Number(rawDuration);
+        if (/^permanent$/i.test(rawDuration)) {
+          durationMinutes = 0;
+        } else {
+          const numericDuration = /^(?<num>-?\d+(?:\.\d+)?)(?:\s*(?:minutes?|mins?|m))?$/i.exec(
+            rawDuration,
+          );
+          if (numericDuration?.groups?.num) {
+            durationMinutes = Number(numericDuration.groups.num);
+          }
+        }
       }
       if (durationAndReason.groups.reason !== undefined) {
         reason = durationAndReason.groups.reason.trim() || null;
@@ -253,6 +271,22 @@ function parsePunishmentDetails(rest: string | undefined): {
       const reasonOnly = /^Reason:\s*(?<reason>.*)$/i.exec(meta);
       if (reasonOnly?.groups?.reason !== undefined) {
         reason = reasonOnly.groups.reason.trim() || null;
+      }
+    }
+  } else {
+    const proseDurationAndReason =
+      /^(?:\((?<targetName>.+)\)\s+)?for\s+(?<duration>-?\d+(?:\.\d+)?)\s+(?:minutes?|mins?)(?:\s*\(\s*Reason:\s*(?<parenReason>.*)\)|\s*,?\s*Reason:\s*(?<reason>.*))?$/i.exec(
+        trimmed,
+      );
+    if (proseDurationAndReason?.groups) {
+      targetName = proseDurationAndReason.groups.targetName ?? targetName;
+      if (proseDurationAndReason.groups.duration) {
+        durationMinutes = Number(proseDurationAndReason.groups.duration);
+      }
+      const parsedReason =
+        proseDurationAndReason.groups.parenReason ?? proseDurationAndReason.groups.reason;
+      if (parsedReason !== undefined) {
+        reason = parsedReason.trim() || null;
       }
     }
   }
@@ -330,12 +364,12 @@ export function parseMatchStateBroadcast(raw: string): MatchStateBroadcastEvent 
 export function parseKillfeedBroadcast(raw: string): KillfeedBroadcastEvent | null {
   const line = normalizeLine(raw);
 
-  // Try ID-anchored patterns first (<Name> (<ID>) before <ID> (<Name>)) so names
-  // containing "killed", "( )", or alphanumeric strings like "SirGalahad" parse cleanly.
-  const killNameFirst = KILLFEED_KILL_NAME_FIRST_RE.exec(line);
-  if (killNameFirst?.groups) {
-    const { killerName, killerId, victimName, victimId, timestamp } = killNameFirst.groups;
-    if (killerName && killerId && victimName && victimId) {
+  // Check documented Mordhau ID-first patterns before name-first fallbacks so a
+  // hexadecimal display name can never swap killer/victim IDs and names.
+  const killIdFirst = KILLFEED_KILL_ID_FIRST_RE.exec(line);
+  if (killIdFirst?.groups) {
+    const { killerId, killerName, victimId, victimName, timestamp } = killIdFirst.groups;
+    if (killerId && killerName !== undefined && victimId && victimName !== undefined) {
       return {
         type: 'killfeed',
         suicide: false,
@@ -349,15 +383,32 @@ export function parseKillfeedBroadcast(raw: string): KillfeedBroadcastEvent | nu
     }
   }
 
-  const killIdFirst = KILLFEED_KILL_ID_FIRST_RE.exec(line);
-  if (killIdFirst?.groups) {
-    const { killerId, killerName, victimId, victimName, timestamp } = killIdFirst.groups;
-    if (killerId && killerName && victimId && victimName) {
+  const killNameFirst = KILLFEED_KILL_NAME_FIRST_RE.exec(line);
+  if (killNameFirst?.groups) {
+    const { killerName, killerId, victimName, victimId, timestamp } = killNameFirst.groups;
+    if (killerId && victimId) {
       return {
         type: 'killfeed',
         suicide: false,
-        killerName,
+        killerName: killerName ?? '',
         killerId,
+        victimName: victimName ?? '',
+        victimId,
+        timestamp: timestamp ?? null,
+        raw: line,
+      };
+    }
+  }
+
+  const suicideIdFirst = KILLFEED_SUICIDE_ID_FIRST_RE.exec(line);
+  if (suicideIdFirst?.groups) {
+    const { victimId, victimName, timestamp } = suicideIdFirst.groups;
+    if (victimId && victimName !== undefined) {
+      return {
+        type: 'killfeed',
+        suicide: true,
+        killerName: null,
+        killerId: null,
         victimName,
         victimId,
         timestamp: timestamp ?? null,
@@ -369,13 +420,13 @@ export function parseKillfeedBroadcast(raw: string): KillfeedBroadcastEvent | nu
   const suicideNameFirst = KILLFEED_SUICIDE_NAME_FIRST_RE.exec(line);
   if (suicideNameFirst?.groups) {
     const { victimName, victimId, timestamp } = suicideNameFirst.groups;
-    if (victimName && victimId) {
+    if (victimId) {
       return {
         type: 'killfeed',
         suicide: true,
         killerName: null,
         killerId: null,
-        victimName,
+        victimName: victimName ?? '',
         victimId,
         timestamp: timestamp ?? null,
         raw: line,
@@ -383,21 +434,11 @@ export function parseKillfeedBroadcast(raw: string): KillfeedBroadcastEvent | nu
     }
   }
 
-  const suicideIdFirst = KILLFEED_SUICIDE_ID_FIRST_RE.exec(line);
-  if (suicideIdFirst?.groups) {
-    const { victimId, victimName, timestamp } = suicideIdFirst.groups;
-    if (victimId && victimName) {
-      return {
-        type: 'killfeed',
-        suicide: true,
-        killerName: null,
-        killerId: null,
-        victimName,
-        victimId,
-        timestamp: timestamp ?? null,
-        raw: line,
-      };
-    }
+  // Only allow the no-ID fallback when the line contains no parenthesized `(...)` groups;
+  // otherwise a line with a malformed/short ID like `909275ECE8F (Name)` would silently
+  // misparse the ID into the player name instead of returning unknown.
+  if (KILLFEED_HAS_PAREN_GROUP_RE.test(line)) {
+    return null;
   }
 
   // Fallback for killfeed lines without IDs (e.g. bots or older Mordhau servers).
@@ -468,20 +509,32 @@ export function parsePlayerList(response: string): PlayerListEntry[] {
     if (!line) {
       continue;
     }
-    const match = PLAYERLIST_LINE_RE.exec(line);
-    if (!match?.groups) {
-      continue;
+    const fullMatch = PLAYERLIST_LINE_RE.exec(line);
+    if (fullMatch?.groups) {
+      const { playFabId, name, ping, team } = fullMatch.groups;
+      if (playFabId && ping && team) {
+        entries.push({
+          playFabId,
+          name: name ?? '',
+          ping: Number(ping),
+          team: team.trim(),
+        });
+        continue;
+      }
     }
-    const { playFabId, name, ping, team } = match.groups;
-    if (!playFabId || !name || !ping || !team) {
-      continue;
+
+    const simpleMatch = PLAYERLIST_SIMPLE_LINE_RE.exec(line);
+    if (simpleMatch?.groups) {
+      const { playFabId, name } = simpleMatch.groups;
+      if (playFabId) {
+        entries.push({
+          playFabId,
+          name: name ?? '',
+          ping: null,
+          team: null,
+        });
+      }
     }
-    entries.push({
-      playFabId,
-      name,
-      ping: Number(ping),
-      team: team.trim(),
-    });
   }
   return entries;
 }
@@ -509,11 +562,19 @@ export function parseServerInfo(response: string): ServerInfo {
     }
   }
 
+  const normalizedRaw = new Map<string, string>();
+  for (const [k, v] of Object.entries(raw)) {
+    const normalizedKey = k.toLowerCase().replace(/\s+/g, '');
+    if (!normalizedRaw.has(normalizedKey)) {
+      normalizedRaw.set(normalizedKey, v);
+    }
+  }
+
   const lookup = (candidates: string[]): string | null => {
-    for (const [k, v] of Object.entries(raw)) {
-      const normalizedKey = k.toLowerCase().replace(/\s+/g, '');
-      if (candidates.includes(normalizedKey)) {
-        return v || null;
+    for (const candidate of candidates) {
+      const value = normalizedRaw.get(candidate);
+      if (value) {
+        return value;
       }
     }
     return null;
@@ -566,27 +627,58 @@ function buildDuration(totalSeconds: number): MatchDuration {
  * Parse the response of the RCON `getmatchduration` command.
  * Returns `null` on unparseable or error responses instead of silently returning 0.
  */
+const MATCH_DURATION_LABEL_PREFIX =
+  '(?:(?:remaining\\s+)?match\\s+duration(?:\\s+remaining)?\\s*:\\s*)?';
+const MATCH_DURATION_THERE_ARE_RE =
+  /^There\s+are\s+(?<secs>\d+(?:\.\d+)?)\s+seconds?(?:\s+remaining)?(?:\s+left)?\.?$/i;
+const MATCH_DURATION_HMS_RE = new RegExp(
+  `^${MATCH_DURATION_LABEL_PREFIX}(?<h>\\d+):(?<m>\\d{1,2}):(?<s>\\d{1,2})$`,
+  'i',
+);
+const MATCH_DURATION_MS_RE = new RegExp(
+  `^${MATCH_DURATION_LABEL_PREFIX}(?<m>\\d+):(?<s>\\d{1,2})$`,
+  'i',
+);
+const MATCH_DURATION_UNITS_RE = new RegExp(
+  `^${MATCH_DURATION_LABEL_PREFIX}(?:(?<h>\\d+)\\s*h(?:\\s+|$))?(?:(?<m>\\d+)\\s*m(?:\\s+|$))?(?:(?<s>\\d+)\\s*s)?$`,
+  'i',
+);
+const MATCH_DURATION_SECONDS_RE = new RegExp(
+  `^${MATCH_DURATION_LABEL_PREFIX}(?<secs>\\d+(?:\\.\\d+)?)(?:\\s*(?:seconds?|secs?))?$`,
+  'i',
+);
+
 export function parseMatchDuration(response: string): MatchDuration | null {
-  const line = normalizeLine(response).trim();
-  if (!line) {
+  const cleaned = response.replace(/\0+$/g, '');
+  const firstNonEmptyLine = cleaned
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find((part) => part.length > 0);
+  if (!firstNonEmptyLine) {
     return null;
   }
 
-  // HH:MM:SS or MM:SS (optionally prefixed with a label such as "Match duration: ")
-  const hms = /(?:^|:\s*|\s)(?<h>\d+):(?<m>\d{1,2}):(?<s>\d{1,2})(?:\s*$)/.exec(line);
+  // Documented Mordhau `getmatchduration` response: "There are 754 seconds" / "There are 754 seconds remaining"
+  const thereAre = MATCH_DURATION_THERE_ARE_RE.exec(firstNonEmptyLine);
+  if (thereAre?.groups?.secs) {
+    return buildDuration(Number(thereAre.groups.secs));
+  }
+
+  // Anchored HH:MM:SS or MM:SS (optionally prefixed with a match-duration label)
+  const hms = MATCH_DURATION_HMS_RE.exec(firstNonEmptyLine);
   if (hms?.groups?.h && hms.groups.m && hms.groups.s) {
     const total = Number(hms.groups.h) * 3600 + Number(hms.groups.m) * 60 + Number(hms.groups.s);
     return buildDuration(total);
   }
 
-  const ms = /(?:^|:\s*|\s)(?<m>\d+):(?<s>\d{1,2})(?:\s*$)/.exec(line);
+  const ms = MATCH_DURATION_MS_RE.exec(firstNonEmptyLine);
   if (ms?.groups?.m && ms.groups.s) {
     const total = Number(ms.groups.m) * 60 + Number(ms.groups.s);
     return buildDuration(total);
   }
 
-  // Unit form: "1h 12m 34s" or "12m 34s"
-  const units = /(?:(?<h>\d+)\s*h\s*)?(?:(?<m>\d+)\s*m\s*)?(?:(?<s>\d+)\s*s)(?:\s*$)/i.exec(line);
+  // Anchored unit form: "1h 12m 34s", "12m 34s", "45s" (rejects unanchored strings like "Error 5s")
+  const units = MATCH_DURATION_UNITS_RE.exec(firstNonEmptyLine);
   if (units?.groups && (units.groups.h || units.groups.m || units.groups.s)) {
     const total =
       Number(units.groups.h ?? 0) * 3600 +
@@ -596,10 +688,7 @@ export function parseMatchDuration(response: string): MatchDuration | null {
   }
 
   // Plain or labelled seconds: "Match duration: 1234", "1234.5", "1234 seconds"
-  const labelledSeconds =
-    /^(?:(?:remaining\s+)?match\s+duration(?:\s+remaining)?\s*:\s*)?(?<secs>\d+(?:\.\d+)?)(?:\s*(?:seconds?|secs?))?$/i.exec(
-      line,
-    );
+  const labelledSeconds = MATCH_DURATION_SECONDS_RE.exec(firstNonEmptyLine);
   if (labelledSeconds?.groups?.secs) {
     return buildDuration(Number(labelledSeconds.groups.secs));
   }

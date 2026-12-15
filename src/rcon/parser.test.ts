@@ -9,6 +9,7 @@ import {
   NASTY_NAME_DASH,
   NASTY_NAME_KILLED,
   NASTY_NAME_PARENS,
+  PLAYFAB_ID_15,
   PLAYFAB_ID_A,
   PLAYFAB_ID_B,
   PLAYERLIST_FIXTURES,
@@ -19,27 +20,43 @@ import {
 import { parseBroadcast, parseMatchDuration, parsePlayerList, parseServerInfo } from './parser.js';
 
 describe('parseBroadcast — Login', () => {
-  it('parses join and leave lines with timestamps', () => {
-    expect(parseBroadcast(LOGIN_FIXTURES.joinWithTimestamp)).toEqual({
+  it('parses documented name-first join and leave lines without swapping alphanumeric names for IDs', () => {
+    expect(parseBroadcast(LOGIN_FIXTURES.joinDocumented)).toEqual({
       type: 'login',
       action: 'in',
       playFabId: PLAYFAB_ID_A,
-      name: 'Alice',
-      timestamp: '2026.12.14-18.30.00',
-      raw: LOGIN_FIXTURES.joinWithTimestamp,
+      name: 'Rebus34',
+      timestamp: '2023.01.01-12.00.00',
+      raw: LOGIN_FIXTURES.joinDocumented,
     });
 
-    expect(parseBroadcast(LOGIN_FIXTURES.leaveWithTimestamp)).toEqual({
+    expect(parseBroadcast(LOGIN_FIXTURES.leaveDocumented)).toEqual({
       type: 'login',
       action: 'out',
       playFabId: PLAYFAB_ID_A,
-      name: 'Alice',
-      timestamp: '2026.12.14-18.45.12',
-      raw: LOGIN_FIXTURES.leaveWithTimestamp,
+      name: 'SirGalahad',
+      timestamp: '2023.01.01-12.15.42',
+      raw: LOGIN_FIXTURES.leaveDocumented,
     });
   });
 
-  it('parses login lines without timestamp or "Player" keyword', () => {
+  it('accepts 15-char PlayFab IDs, 17-digit Steam64 IDs, and lines without timestamps', () => {
+    expect(parseBroadcast(LOGIN_FIXTURES.join15CharPlayFab)).toMatchObject({
+      type: 'login',
+      action: 'in',
+      playFabId: PLAYFAB_ID_15,
+      name: '[NFD] Schweppes',
+      timestamp: '2023.01.01-12.01.00',
+    });
+
+    expect(parseBroadcast(LOGIN_FIXTURES.joinSteamId)).toMatchObject({
+      type: 'login',
+      action: 'in',
+      playFabId: STEAM_ID_C,
+      name: 'Charlie',
+      timestamp: null,
+    });
+
     expect(parseBroadcast(LOGIN_FIXTURES.joinWithoutTimestamp)).toMatchObject({
       type: 'login',
       action: 'in',
@@ -47,17 +64,16 @@ describe('parseBroadcast — Login', () => {
       name: 'Bob',
       timestamp: null,
     });
-
-    expect(parseBroadcast(LOGIN_FIXTURES.joinWithoutPlayerWord)).toMatchObject({
-      type: 'login',
-      action: 'in',
-      playFabId: STEAM_ID_C,
-      name: 'Charlie',
-      timestamp: null,
-    });
   });
 
-  it('handles nasty names containing ( ) , : "player" "killed" and leading "-"', () => {
+  it('handles names with parentheses, nasty characters, and empty player names', () => {
+    expect(parseBroadcast(LOGIN_FIXTURES.joinParensName)).toMatchObject({
+      type: 'login',
+      action: 'in',
+      playFabId: PLAYFAB_ID_A,
+      name: NASTY_NAME_PARENS,
+    });
+
     expect(parseBroadcast(LOGIN_FIXTURES.joinNastyName)).toMatchObject({
       type: 'login',
       action: 'in',
@@ -71,9 +87,35 @@ describe('parseBroadcast — Login', () => {
       playFabId: PLAYFAB_ID_B,
       name: NASTY_NAME_KILLED,
     });
+
+    expect(parseBroadcast(LOGIN_FIXTURES.joinNameTrailingSpaces)).toMatchObject({
+      type: 'login',
+      action: 'in',
+      playFabId: PLAYFAB_ID_A,
+      name: 'Foo (Bar)',
+    });
+
+    expect(parseBroadcast(LOGIN_FIXTURES.joinEmptyName)).toMatchObject({
+      type: 'login',
+      action: 'in',
+      playFabId: PLAYFAB_ID_A,
+      name: '',
+    });
+
+    expect(parseBroadcast(LOGIN_FIXTURES.joinEmptyNameExtraSpace)).toMatchObject({
+      type: 'login',
+      action: 'in',
+      playFabId: PLAYFAB_ID_A,
+      name: '',
+    });
   });
 
-  it('returns unknown on malformed Login line without throwing', () => {
+  it('returns unknown on malformed Login lines or invalid IDs without throwing', () => {
+    expect(parseBroadcast(LOGIN_FIXTURES.malformedShortId)).toEqual({
+      type: 'unknown',
+      raw: LOGIN_FIXTURES.malformedShortId,
+    });
+
     expect(parseBroadcast(LOGIN_FIXTURES.malformed)).toEqual({
       type: 'unknown',
       raw: LOGIN_FIXTURES.malformed,
@@ -149,12 +191,31 @@ describe('parseBroadcast — Chat', () => {
     });
   });
 
-  it('handles empty chat message and malformed chat lines', () => {
+  it('handles empty player names, empty chat messages, known ambiguity, and malformed lines', () => {
+    expect(parseBroadcast(CHAT_FIXTURES.emptyName)).toEqual({
+      type: 'chat',
+      playFabId: PLAYFAB_ID_A,
+      name: '',
+      channel: 'ALL',
+      message: 'hi',
+      raw: CHAT_FIXTURES.emptyName,
+    });
+
     expect(parseBroadcast(CHAT_FIXTURES.emptyMessage)).toMatchObject({
       type: 'chat',
       channel: 'ALL',
       message: '',
     });
+
+    // Documented protocol ambiguity: a name containing `, (TEAM) ` splits at the first known channel token.
+    expect(parseBroadcast(CHAT_FIXTURES.ambiguousChannelInName)).toMatchObject({
+      type: 'chat',
+      playFabId: PLAYFAB_ID_A,
+      name: 'Bob',
+      channel: 'TEAM',
+      message: 'fake, (ALL) real message',
+    });
+
     expect(parseBroadcast(CHAT_FIXTURES.malformed)).toEqual({
       type: 'unknown',
       raw: CHAT_FIXTURES.malformed,
@@ -188,6 +249,34 @@ describe('parseBroadcast — Punishment', () => {
       action: 'ban',
       durationMinutes: 0,
       reason: 'Repeat offender',
+    });
+
+    expect(parseBroadcast(PUNISHMENT_FIXTURES.banDecimalDuration)).toMatchObject({
+      type: 'punishment',
+      action: 'ban',
+      durationMinutes: 1.5,
+      reason: 'RDM',
+    });
+
+    expect(parseBroadcast(PUNISHMENT_FIXTURES.banDecimalProseDuration)).toMatchObject({
+      type: 'punishment',
+      action: 'ban',
+      durationMinutes: 10.5,
+      reason: 'Teamkilling',
+    });
+
+    expect(parseBroadcast(PUNISHMENT_FIXTURES.banDecimalProseUnparenReason)).toMatchObject({
+      type: 'punishment',
+      action: 'ban',
+      durationMinutes: 10.5,
+      reason: 'Griefing',
+    });
+
+    expect(parseBroadcast(PUNISHMENT_FIXTURES.banInvalidDurationWithReason)).toMatchObject({
+      type: 'punishment',
+      action: 'ban',
+      durationMinutes: null,
+      reason: 'Still keep reason',
     });
   });
 
@@ -233,7 +322,7 @@ describe('parseBroadcast — Punishment', () => {
       type: 'punishment',
       action: 'kick',
       durationMinutes: null,
-      reason: 'Votekick',
+      reason: 'Vote kick.',
     });
 
     expect(parseBroadcast(PUNISHMENT_FIXTURES.muteWithDuration)).toMatchObject({
@@ -265,7 +354,12 @@ describe('parseBroadcast — Punishment', () => {
     });
   });
 
-  it('returns unknown without throwing on non-matching punishment lines', () => {
+  it('returns unknown without throwing on non-admin or malformed punishment lines', () => {
+    expect(parseBroadcast(PUNISHMENT_FIXTURES.serverSideUnban)).toEqual({
+      type: 'unknown',
+      raw: PUNISHMENT_FIXTURES.serverSideUnban,
+    });
+
     expect(parseBroadcast(PUNISHMENT_FIXTURES.malformed)).toEqual({
       type: 'unknown',
       raw: PUNISHMENT_FIXTURES.malformed,
@@ -314,7 +408,60 @@ describe('parseBroadcast — MatchState', () => {
 });
 
 describe('parseBroadcast — Killfeed', () => {
-  it('parses <Name> (<ID>) kills without confusing alphanumeric names for IDs', () => {
+  it('parses documented ID-first lines (including 15-char PlayFab IDs and hex display names without swapping)', () => {
+    expect(parseBroadcast(KILLFEED_FIXTURES.killDocumentedLegacy)).toEqual({
+      type: 'killfeed',
+      suicide: false,
+      killerId: PLAYFAB_ID_15,
+      killerName: '[NFD] Schweppes',
+      victimId: PLAYFAB_ID_B,
+      victimName: ']ppp[ Rift',
+      timestamp: '2023.01.01-12.05.00',
+      raw: KILLFEED_FIXTURES.killDocumentedLegacy,
+    });
+
+    expect(parseBroadcast(KILLFEED_FIXTURES.killIdFirstHexDisplayNames)).toEqual({
+      type: 'killfeed',
+      suicide: false,
+      killerId: '1A2B3C4D5E6F7A8B',
+      killerName: 'AAAAAAAAAAAAAAAA',
+      victimId: '9F8E7D6C5B4A3210',
+      victimName: 'BBBBBBBBBBBBBBBB',
+      timestamp: '2026.12.14-18.35.00',
+      raw: KILLFEED_FIXTURES.killIdFirstHexDisplayNames,
+    });
+
+    expect(parseBroadcast(KILLFEED_FIXTURES.suicideIdFirstHexDisplayName)).toEqual({
+      type: 'killfeed',
+      suicide: true,
+      killerId: null,
+      killerName: null,
+      victimId: '1A2B3C4D5E6F7A8B',
+      victimName: 'AAAAAAAAAAAAAAAA',
+      timestamp: '2026.12.14-18.35.04',
+      raw: KILLFEED_FIXTURES.suicideIdFirstHexDisplayName,
+    });
+  });
+
+  it('parses ID-first and name-first kills with nasty names containing "killed", "( )", ":", "," and "-"', () => {
+    expect(parseBroadcast(KILLFEED_FIXTURES.killIdFirst)).toMatchObject({
+      type: 'killfeed',
+      suicide: false,
+      killerName: 'SirGalahad',
+      killerId: PLAYFAB_ID_A,
+      victimName: 'KnightBob',
+      victimId: PLAYFAB_ID_B,
+    });
+
+    expect(parseBroadcast(KILLFEED_FIXTURES.killIdFirstNastyNames)).toMatchObject({
+      type: 'killfeed',
+      suicide: false,
+      killerId: PLAYFAB_ID_A,
+      killerName: NASTY_NAME_KILLED,
+      victimId: PLAYFAB_ID_B,
+      victimName: NASTY_NAME_ALL,
+    });
+
     expect(parseBroadcast(KILLFEED_FIXTURES.killNameFirst)).toEqual({
       type: 'killfeed',
       suicide: false,
@@ -325,19 +472,8 @@ describe('parseBroadcast — Killfeed', () => {
       timestamp: '2026.12.14-18.35.00',
       raw: KILLFEED_FIXTURES.killNameFirst,
     });
-  });
 
-  it('parses <ID> (<Name>) kills and nasty names containing "killed", "( )", ":", "," and "-"', () => {
-    expect(parseBroadcast(KILLFEED_FIXTURES.killIdFirst)).toMatchObject({
-      type: 'killfeed',
-      suicide: false,
-      killerName: 'SirGalahad',
-      killerId: PLAYFAB_ID_A,
-      victimName: 'KnightBob',
-      victimId: PLAYFAB_ID_B,
-    });
-
-    expect(parseBroadcast(KILLFEED_FIXTURES.killNastyNames)).toMatchObject({
+    expect(parseBroadcast(KILLFEED_FIXTURES.killNameFirstNastyNames)).toMatchObject({
       type: 'killfeed',
       suicide: false,
       killerName: NASTY_NAME_KILLED,
@@ -347,20 +483,20 @@ describe('parseBroadcast — Killfeed', () => {
     });
   });
 
-  it('parses suicides with IDs and fallback lines without IDs', () => {
+  it('parses suicides with IDs, no-ID bot lines, and rejects malformed/short parenthesized IDs', () => {
+    expect(parseBroadcast(KILLFEED_FIXTURES.suicideIdFirst)).toMatchObject({
+      type: 'killfeed',
+      suicide: true,
+      victimName: NASTY_NAME_PARENS,
+      victimId: PLAYFAB_ID_A,
+    });
+
     expect(parseBroadcast(KILLFEED_FIXTURES.suicideNameFirst)).toMatchObject({
       type: 'killfeed',
       suicide: true,
       killerName: null,
       killerId: null,
       victimName: NASTY_NAME_ALL,
-      victimId: PLAYFAB_ID_A,
-    });
-
-    expect(parseBroadcast(KILLFEED_FIXTURES.suicideIdFirst)).toMatchObject({
-      type: 'killfeed',
-      suicide: true,
-      victimName: NASTY_NAME_PARENS,
       victimId: PLAYFAB_ID_A,
     });
 
@@ -378,6 +514,16 @@ describe('parseBroadcast — Killfeed', () => {
       suicide: true,
       victimName: 'Peasant',
       victimId: null,
+    });
+
+    expect(parseBroadcast(KILLFEED_FIXTURES.malformedShortIdSuicide)).toEqual({
+      type: 'unknown',
+      raw: KILLFEED_FIXTURES.malformedShortIdSuicide,
+    });
+
+    expect(parseBroadcast(KILLFEED_FIXTURES.malformedShortIdKill)).toEqual({
+      type: 'unknown',
+      raw: KILLFEED_FIXTURES.malformedShortIdKill,
     });
 
     expect(parseBroadcast(KILLFEED_FIXTURES.malformed)).toEqual({
@@ -401,11 +547,19 @@ describe('parseBroadcast — Killfeed', () => {
 });
 
 describe('parsePlayerList', () => {
-  it('parses players anchored on ID and trailing ping/team even with commas/fake pings in names', () => {
+  it('parses players anchored on ID and trailing ping/team including nasty and empty names', () => {
     expect(parsePlayerList(PLAYERLIST_FIXTURES.multiPlayerWithNastyNames)).toEqual([
       { playFabId: PLAYFAB_ID_A, name: 'Alice', ping: 42, team: 'Team 1' },
       { playFabId: PLAYFAB_ID_B, name: NASTY_NAME_ALL, ping: 108, team: 'Spectator' },
       { playFabId: STEAM_ID_C, name: 'Bob, 99 ms, fake', ping: 15, team: 'Team 0' },
+      { playFabId: PLAYFAB_ID_15, name: '', ping: 20, team: 'Team 1' },
+    ]);
+  });
+
+  it('falls back to 2-column "ID, name" lines when ping/team are absent', () => {
+    expect(parsePlayerList(PLAYERLIST_FIXTURES.simpleIdAndName)).toEqual([
+      { playFabId: PLAYFAB_ID_A, name: 'Bob', ping: null, team: null },
+      { playFabId: PLAYFAB_ID_15, name: '', ping: null, team: null },
     ]);
   });
 
@@ -442,6 +596,11 @@ describe('parseServerInfo', () => {
       maxPlayers: 48,
     });
 
+    expect(parseServerInfo(SERVER_INFO_FIXTURES.candidatePriority)).toMatchObject({
+      serverName: 'Preferred Server Name',
+      map: 'PreferredMap',
+    });
+
     expect(parseServerInfo(SERVER_INFO_FIXTURES.empty)).toEqual({
       serverName: null,
       map: null,
@@ -454,7 +613,34 @@ describe('parseServerInfo', () => {
 });
 
 describe('parseMatchDuration', () => {
-  it('parses seconds, MM:SS, HH:MM:SS, and unit formats', () => {
+  it('parses documented Mordhau "There are N seconds" responses from the first non-empty line', () => {
+    expect(parseMatchDuration(MATCH_DURATION_FIXTURES.documentedThereAre)).toEqual({
+      totalSeconds: 754,
+      hours: 0,
+      minutes: 12,
+      seconds: 34,
+    });
+    expect(parseMatchDuration(MATCH_DURATION_FIXTURES.documentedThereAreRemaining)).toEqual({
+      totalSeconds: 754,
+      hours: 0,
+      minutes: 12,
+      seconds: 34,
+    });
+    expect(parseMatchDuration(MATCH_DURATION_FIXTURES.documentedThereAreDecimal)).toEqual({
+      totalSeconds: 754,
+      hours: 0,
+      minutes: 12,
+      seconds: 34,
+    });
+    expect(parseMatchDuration(MATCH_DURATION_FIXTURES.documentedMultiline)).toEqual({
+      totalSeconds: 754,
+      hours: 0,
+      minutes: 12,
+      seconds: 34,
+    });
+  });
+
+  it('parses anchored seconds, MM:SS, HH:MM:SS, and unit formats', () => {
     expect(parseMatchDuration(MATCH_DURATION_FIXTURES.labelledSeconds)).toEqual({
       totalSeconds: 1234,
       hours: 0,
@@ -497,9 +683,18 @@ describe('parseMatchDuration', () => {
       minutes: 12,
       seconds: 34,
     });
+    expect(parseMatchDuration(MATCH_DURATION_FIXTURES.humanUnitsSecondsOnly)).toEqual({
+      totalSeconds: 45,
+      hours: 0,
+      minutes: 0,
+      seconds: 45,
+    });
   });
 
-  it('returns null on unparseable responses instead of 0 (audit 02 B timeleft)', () => {
+  it('rejects error strings, unanchored text, and unparseable first lines (audit 02 B timeleft)', () => {
+    expect(parseMatchDuration(MATCH_DURATION_FIXTURES.unparseableErrorWithUnit)).toBeNull();
+    expect(parseMatchDuration(MATCH_DURATION_FIXTURES.unparseableErrorWithTime)).toBeNull();
+    expect(parseMatchDuration(MATCH_DURATION_FIXTURES.unparseableFirstLineGarbage)).toBeNull();
     expect(parseMatchDuration(MATCH_DURATION_FIXTURES.unparseableNoMatch)).toBeNull();
     expect(parseMatchDuration(MATCH_DURATION_FIXTURES.unparseableGarbage)).toBeNull();
     expect(parseMatchDuration(MATCH_DURATION_FIXTURES.empty)).toBeNull();
