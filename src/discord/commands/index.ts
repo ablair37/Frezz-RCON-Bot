@@ -2,6 +2,7 @@ import { addAdminCommand } from './addadmin.js';
 import { adminsCommand } from './admins.js';
 import { globalAddAdminCommand } from './globaladdadmin.js';
 import { globalRemoveAdminCommand } from './globalremoveadmin.js';
+import { linkCommand } from './link.js';
 import { removeAdminCommand } from './removeadmin.js';
 import type { SlashCommand } from './types.js';
 
@@ -11,7 +12,6 @@ export {
   addPlayFabOption,
   adminCommandAllowed,
   confirmAdminAction,
-  formatDiscordUserHandle,
   formatGlobalAdminResult,
   formatServerAdminResult,
   getDefaultAdminService,
@@ -31,6 +31,13 @@ export {
 export { createGlobalAddAdminCommand, globalAddAdminCommand } from './globaladdadmin.js';
 export { createGlobalRemoveAdminCommand, globalRemoveAdminCommand } from './globalremoveadmin.js';
 export {
+  canManageAdminLinks,
+  createLinkCommand,
+  formatDiscordUserHandle,
+  linkCommand,
+  type LinkCommandOptions,
+} from './link.js';
+export {
   addServerOption,
   CommandRegistry,
   registerGuildCommands,
@@ -46,4 +53,5 @@ export const commands: readonly SlashCommand[] = [
   removeAdminCommand,
   globalAddAdminCommand,
   globalRemoveAdminCommand,
+  linkCommand,
 ];

@@ -208,6 +208,7 @@ describe('admin management slash command registration', () => {
       'admins',
       'globaladdadmin',
       'globalremoveadmin',
+      'link',
       'removeadmin',
     ]);
     expect(registry.get('addadmin')?.serverOption).toBe(true);

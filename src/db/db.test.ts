@@ -6,7 +6,9 @@ import {
   AdminActivityModel,
   AdminRosterModel,
   InfractionModel,
+  LinkCodeModel,
   PlayerCacheModel,
+  PlayerLinkModel,
   PunishmentModel,
   TeleportModel,
   WarnModel,
@@ -744,5 +746,90 @@ describe('AdminActivityModel, AdminActionModel & PlayerCacheModel', () => {
     expect(hasIndex(PlayerCacheModel, { playFabId: 1 }, { unique: true })).toBe(true);
     expect(hasIndex(PlayerCacheModel, { steamId: 1 }, { sparse: true })).toBe(true);
     expect(hasIndex(PlayerCacheModel, { expiresAt: 1 }, { expireAfterSeconds: 0 })).toBe(true);
+  });
+});
+
+describe('PlayerLinkModel & LinkCodeModel', () => {
+  it('validates PlayFab <-> Discord mappings, normalizes fields, and rejects Discord IDs in playFabId', async () => {
+    const valid16 = new PlayerLinkModel({
+      playFabId: '  8db047b901a3a6d0 ',
+      discordId: DISCORD_SNOWFLAKE,
+      discordUsername: '  SeniorAdmin#1234 ',
+      linkedBy: 'onboarding',
+      linkedByDiscordId: DISCORD_SNOWFLAKE_ALT,
+    });
+    await expect(valid16.validate()).resolves.toBeUndefined();
+    expect(valid16.playFabId).toBe(PLAYFAB_16);
+    expect(valid16.discordUsername).toBe('SeniorAdmin#1234');
+    expect(valid16.discordUsernameKey).toBe('senioradmin#1234');
+
+    // Accepts 14-char and 15-char hex PlayFab IDs as well as 16-char.
+    const valid14 = new PlayerLinkModel({
+      playFabId: 'a1b2c3d4e5f607',
+      discordId: DISCORD_SNOWFLAKE,
+      linkedBy: 'self-verify',
+    });
+    await expect(valid14.validate()).resolves.toBeUndefined();
+    expect(valid14.playFabId).toBe('A1B2C3D4E5F607');
+
+    const valid15 = new PlayerLinkModel({
+      playFabId: PLAYFAB_15.toLowerCase(),
+      discordId: DISCORD_SNOWFLAKE,
+      linkedBy: 'admin',
+    });
+    await expect(valid15.validate()).resolves.toBeUndefined();
+    expect(valid15.playFabId).toBe(PLAYFAB_15);
+
+    // Rejects Discord snowflakes stuffed into playFabId (old Schweppes bug).
+    const discordInPlayFab = new PlayerLinkModel({
+      playFabId: DISCORD_SNOWFLAKE,
+      discordId: DISCORD_SNOWFLAKE,
+      linkedBy: 'self-verify',
+    });
+    expect((await validationErrors(discordInPlayFab))['playFabId']).toBeDefined();
+
+    // Rejects non-snowflake Discord IDs and invalid linkedBy sources.
+    const invalidDiscord = new PlayerLinkModel({
+      playFabId: PLAYFAB_16,
+      discordId: PLAYFAB_16,
+      linkedBy: 'invalid-source' as unknown as 'admin',
+      linkedByDiscordId: 'not-a-snowflake',
+    });
+    const err = await validationErrors(invalidDiscord);
+    expect(err['discordId']).toBeDefined();
+    expect(err['linkedBy']).toBeDefined();
+    expect(err['linkedByDiscordId']).toBeDefined();
+
+    expect(PlayerLinkModel.collection.name).toBe('player_links');
+    expect(hasIndex(PlayerLinkModel, { playFabId: 1 }, { unique: true })).toBe(true);
+    expect(hasIndex(PlayerLinkModel, { discordId: 1 }, { unique: true })).toBe(true);
+    expect(hasIndex(PlayerLinkModel, { discordUsernameKey: 1 }, { sparse: true })).toBe(true);
+  });
+
+  it('validates LinkCodeModel with TTL index and rejects Discord IDs in playFabId', async () => {
+    const valid = new LinkCodeModel({
+      code: ' abcd-2345 ',
+      playFabId: PLAYFAB_15.toLowerCase(),
+      playerName: 'FredAdmin',
+      serverId: 'eu_1',
+      expiresAt: new Date(Date.now() + 600_000),
+    });
+    await expect(valid.validate()).resolves.toBeUndefined();
+    expect(valid.code).toBe('ABCD-2345');
+    expect(valid.playFabId).toBe(PLAYFAB_15);
+
+    const bad = new LinkCodeModel({
+      code: 'bad!',
+      playFabId: DISCORD_SNOWFLAKE,
+      expiresAt: new Date(Date.now() + 600_000),
+    });
+    const err = await validationErrors(bad);
+    expect(err['code']).toBeDefined();
+    expect(err['playFabId']).toBeDefined();
+
+    expect(LinkCodeModel.collection.name).toBe('link_codes');
+    expect(hasIndex(LinkCodeModel, { code: 1 }, { unique: true })).toBe(true);
+    expect(hasIndex(LinkCodeModel, { playFabId: 1, consumedAt: 1 })).toBe(true);
+    expect(hasIndex(LinkCodeModel, { expiresAt: 1 }, { expireAfterSeconds: 0 })).toBe(true);
   });
 });

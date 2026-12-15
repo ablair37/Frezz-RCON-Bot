@@ -8,6 +8,21 @@ export {
   type InfractionSource,
 } from './infraction.js';
 export { PlayerCacheModel, type PlayerCache } from './player-cache.js';
+export {
+  LINK_CODE_ERROR,
+  LINK_CODE_REGEX,
+  LinkCodeModel,
+  normalizeLinkCode,
+  type LinkCode,
+} from './link-code.js';
+export {
+  LINK_SOURCES,
+  PlayerLinkModel,
+  normalizeDiscordUsernameKey,
+  normalizePlayFabId,
+  type LinkSource,
+  type PlayerLink,
+} from './player-link.js';
 export { PunishmentModel, type Punishment } from './punishment.js';
 export {
   ADMIN_SOURCES,
