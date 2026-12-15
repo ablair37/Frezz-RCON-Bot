@@ -1,2 +1,45 @@
-// Placeholder for ingame; see docs/PLAN.md and the feature issues.
-export {};
+export {
+  ArgumentParseError,
+  DurationParseError,
+  parseArguments,
+  parseCommandArguments,
+  parseDuration,
+  type ArgumentParseErrorCode,
+  type DurationParseErrorCode,
+  type ParsedArguments,
+  type ParsedDuration,
+} from './parser.js';
+export {
+  InGameCommandRouter,
+  NON_ADMIN_REPLY,
+  type InGameChatSource,
+  type InGameCommandContext,
+  type InGameCommandDefinition,
+  type InGameCommandHandler,
+  type InGameCommandManager,
+  type InGameCommandRouterOptions,
+  type InGameCommandThrottleOptions,
+  type InGameDispatchResult,
+  type InGameDispatchStatus,
+  type InGameRouterConfig,
+  type InGameRouterServer,
+} from './router.js';
+export {
+  DEFAULT_MAX_SAY_LENGTH,
+  DEFAULT_SAY_BURST,
+  DEFAULT_SAY_REFILL_INTERVAL_MS,
+  ThrottledSay,
+  sanitizeSayMessage,
+  type SayFailureReason,
+  type SayResult,
+  type SaySender,
+  type ThrottledSayOptions,
+} from './say.js';
+export {
+  DEFAULT_BUCKET_BURST,
+  DEFAULT_BUCKET_REFILL_INTERVAL_MS,
+  TokenBucket,
+  resolveTokenBucketOptions,
+  type ResolvedTokenBucketOptions,
+  type TokenBucketOptions,
+} from './throttle.js';
