@@ -4,13 +4,18 @@ import type {
   RecordPunishmentInput,
   RecordPunishmentResult,
 } from '../../features/moderation/index.js';
-import type { SendOptions } from '../../rcon/index.js';
+import { RconTimeoutError, type SendOptions } from '../../rcon/index.js';
 import type { ServerChatEvent, ServerLoginEvent } from '../../servers/index.js';
 import { resolveStep, type LadderAction, type LadderStep, type ResolvedStep } from './ladder.js';
 import { compileWordList, findBannedWords, type CompiledEntry } from './matcher.js';
 import type { InfractionStore, WordListStore } from './store.js';
 
 export const AUTOMOD_ADMIN = { source: 'automod' as const, name: 'AutoMod' };
+/**
+ * Mordhau attributes every RCON-issued punishment to `Admin RCON (RCON)` in its `Punishment:`
+ * broadcast, so AutoMod's expected echoes correlate on that identity, not on "AutoMod".
+ */
+export const RCON_ECHO_ADMIN = { source: 'automod' as const, name: 'RCON' };
 const NAME_KICK_REASON = 'Inappropriate name';
 const DEFAULT_WARNING = 'watch your language.';
 
@@ -47,7 +52,20 @@ export interface AutoModManager {
 
 export interface AutoModPunishments {
   recordPunishment(input: RecordPunishmentInput): Promise<RecordPunishmentResult>;
-  registerExpectedEcho(input: ExpectedEchoInput): void;
+  /** May return a cancel function; AutoMod calls it when the command definitively failed. */
+  registerExpectedEcho(input: ExpectedEchoInput): (() => unknown) | void;
+}
+
+/** What a global fan-out did; `GlobalPunishmentService.apply`'s result satisfies it. */
+export interface ApplyGlobalResult {
+  /** Servers where the punishment was applied. */
+  succeeded: number;
+  /** Servers where it failed or timed out. */
+  failed: number;
+  /** Servers skipped (ignore globals, disconnected, longer punishment already active). */
+  skipped: number;
+  /** Whether the GLOBAL punishment row was written. */
+  recorded: boolean;
 }
 
 /** Optional global fan-out (e.g. `GlobalPunishmentService.apply`). Without it, global steps act locally. */
@@ -58,9 +76,10 @@ export type ApplyGlobal = (input: {
   durationMinutes: number;
   reason: string;
   admin: typeof AUTOMOD_ADMIN;
-}) => Promise<unknown>;
+}) => Promise<ApplyGlobalResult>;
 
-export type AutoModOutcome = 'applied' | 'failed' | 'none';
+/** `partial`: a global step applied on some servers and failed on others. */
+export type AutoModOutcome = 'applied' | 'partial' | 'failed' | 'none';
 
 export interface AutoModAlert {
   kind: 'chat' | 'name';
@@ -116,6 +135,17 @@ function rconText(value: string, max: number): string {
   return cleaned.replace(/\s+/g, ' ').trim().slice(0, max).trim();
 }
 
+/** Alert outcome for a global fan-out: all, some or none of the attempted servers succeeded. */
+function globalOutcome(result: ApplyGlobalResult): { outcome: AutoModOutcome; detail: string } {
+  const counts = `${result.succeeded} applied, ${result.failed} failed, ${result.skipped} skipped`;
+  if (result.succeeded > 0) {
+    const detail = result.recorded ? counts : `${counts}; not recorded in the database`;
+    return { outcome: result.failed > 0 ? 'partial' : 'applied', detail };
+  }
+  if (result.failed > 0) return { outcome: 'failed', detail: counts };
+  return { outcome: 'none', detail: counts };
+}
+
 interface ServerRuntime {
   config: AutoModServerConfig;
   chain: Promise<void>;
@@ -131,8 +161,12 @@ interface ServerRuntime {
  *   ban, globalmute, globalban). Every RCON reply is checked, and mutes/kicks/bans are recorded
  *   through the punishment service as the "AutoMod" admin.
  * - Names: a banned word in a joining player's name is recorded and the player is kicked.
- * - Live admins are skipped when `adminsBypass` is on. Each server has its own queue, so one
- *   server's failures never hold up another.
+ * - Live admins are skipped when `adminsBypass` is on; while a server's admin list is unknown,
+ *   hits are only reported, not enforced. Each server has its own queue, so one server's
+ *   failures never hold up another.
+ * - Expected punishment echoes correlate on Mordhau's `RCON (RCON)` attribution and are
+ *   cancelled when the command definitively fails. Global steps report applied, partial or
+ *   failed from the fan-out's per-server counts.
  */
 export class AutoModService {
   private readonly config: AutoModConfig;
@@ -148,6 +182,10 @@ export class AutoModService {
   private compiled: CompiledEntry[] = [];
   private loaded = false;
   private running = false;
+  /** The start in progress, shared by concurrent `start()` calls. */
+  private starting: Promise<void> | null = null;
+  /** Bumped by `stop()`; a start that began under an older generation never attaches. */
+  private generation = 0;
 
   private readonly onChat = (payload: ServerChatEvent): void => {
     this.enqueue(payload.serverId, () => this.handleChat(payload));
@@ -172,15 +210,27 @@ export class AutoModService {
   }
 
   /** Loads the word list and starts listening. */
-  async start(): Promise<void> {
-    if (this.running) return;
-    await this.reloadWords();
-    this.manager.on('chat', this.onChat);
-    this.manager.on('login', this.onLogin);
-    this.running = true;
+  start(): Promise<void> {
+    if (this.running) return Promise.resolve();
+    if (this.starting) return this.starting;
+    const generation = this.generation;
+    const starting = (async () => {
+      await this.reloadWords();
+      // stop() (or a later restart) happened during the load: this start is void.
+      if (generation !== this.generation || this.running) return;
+      this.manager.on('chat', this.onChat);
+      this.manager.on('login', this.onLogin);
+      this.running = true;
+    })().finally(() => {
+      if (this.starting === starting) this.starting = null;
+    });
+    this.starting = starting;
+    return starting;
   }
 
   async stop(): Promise<void> {
+    this.generation += 1;
+    this.starting = null;
     if (this.running) {
       this.running = false;
       this.manager.off('chat', this.onChat);
@@ -240,13 +290,49 @@ export class AutoModService {
     });
   }
 
-  private bypasses(serverId: string, playFabId: string): boolean {
-    if (!this.config.automod.adminsBypass) return false;
+  /**
+   * Whether to act on a player. With `adminsBypass`, an unknown admin list (e.g. right after a
+   * reconnect, see `ServerRuntimeState.adminsKnown`) means "can't tell", so nothing is enforced.
+   */
+  private adminCheck(serverId: string, playFabId: string): 'enforce' | 'bypass' | 'unknown' {
+    if (!this.config.automod.adminsBypass) return 'enforce';
+    let live: boolean | null;
     try {
-      return this.manager.isLiveAdmin(serverId, playFabId) === true;
+      live = this.manager.isLiveAdmin(serverId, playFabId);
     } catch {
-      return false;
+      live = null;
     }
+    if (live === null) return 'unknown';
+    return live ? 'bypass' : 'enforce';
+  }
+
+  /** Reports a hit that wasn't acted on because the admin list is unknown. */
+  private async alertUnknownAdmins(
+    kind: 'chat' | 'name',
+    server: AutoModServerConfig,
+    playFabId: string,
+    playerName: string,
+    matchedWords: string[],
+    text?: string,
+  ): Promise<void> {
+    this.logger?.info(
+      { serverId: server.id, playFabId },
+      'AutoMod hit not enforced: admin list unknown',
+    );
+    await this.alert({
+      kind,
+      serverId: server.id,
+      serverName: server.name,
+      channelId: server.logChannels?.automod ?? null,
+      playFabId,
+      playerName,
+      matchedWords,
+      count: null,
+      action: null,
+      outcome: 'none',
+      detail: 'Admin list not known yet; not enforced',
+      ...(text !== undefined ? { text } : {}),
+    });
   }
 
   private async ensureWords(): Promise<void> {
@@ -259,9 +345,15 @@ export class AutoModService {
     const { event } = payload;
     const playFabId = event.playFabId.trim().toUpperCase();
     const matched = this.check(event.message);
-    if (matched.length === 0 || this.bypasses(payload.serverId, playFabId)) return;
-
+    if (matched.length === 0) return;
     const server = this.servers.get(payload.serverId)!.config;
+    const admin = this.adminCheck(server.id, playFabId);
+    if (admin === 'bypass') return;
+    if (admin === 'unknown') {
+      await this.alertUnknownAdmins('chat', server, playFabId, event.name, matched, event.message);
+      return;
+    }
+
     const settings = this.config.automod;
     const nowDate = new Date(this.now());
     let count: number | null = null;
@@ -311,9 +403,15 @@ export class AutoModService {
     const name = payload.player.name || payload.event.name;
     const playFabId = (payload.player.playFabId || payload.event.playFabId).trim().toUpperCase();
     const matched = this.check(name);
-    if (matched.length === 0 || this.bypasses(payload.serverId, playFabId)) return;
-
+    if (matched.length === 0) return;
     const server = this.servers.get(payload.serverId)!.config;
+    const admin = this.adminCheck(server.id, playFabId);
+    if (admin === 'bypass') return;
+    if (admin === 'unknown') {
+      await this.alertUnknownAdmins('name', server, playFabId, name, matched);
+      return;
+    }
+
     const nowDate = new Date(this.now());
     await this.recordInfraction(server.id, playFabId, name, 'name', matched, 'kick', nowDate);
     const result = await this.act(server, playFabId, name, {
@@ -372,7 +470,7 @@ export class AutoModService {
 
     if ((step.action === 'globalmute' || step.action === 'globalban') && this.applyGlobal) {
       try {
-        await this.applyGlobal({
+        const result = await this.applyGlobal({
           type: step.action,
           playFabId,
           playerName,
@@ -380,7 +478,7 @@ export class AutoModService {
           reason,
           admin: AUTOMOD_ADMIN,
         });
-        return { outcome: 'applied' };
+        return globalOutcome(result);
       } catch (error) {
         return {
           outcome: 'failed',
@@ -413,14 +511,17 @@ export class AutoModService {
         break;
     }
 
+    // Registered before sending: the broadcast can arrive before the command's reply.
+    let cancelEcho: (() => unknown) | undefined;
     if (type) {
       try {
-        this.punishments.registerExpectedEcho({
-          serverId: server.id,
-          type,
-          targetId: playFabId,
-          admin: AUTOMOD_ADMIN,
-        });
+        cancelEcho =
+          this.punishments.registerExpectedEcho({
+            serverId: server.id,
+            type,
+            targetId: playFabId,
+            admin: RCON_ECHO_ADMIN,
+          }) ?? undefined;
       } catch (error) {
         this.logger?.warn({ err: error, serverId: server.id }, 'Could not register AutoMod echo');
       }
@@ -430,9 +531,12 @@ export class AutoModService {
     try {
       reply = await this.manager.send(server.id, command);
     } catch (error) {
+      // A timed-out command may still have run, so its echo stays until the window ends.
+      if (!(error instanceof RconTimeoutError)) cancelEcho?.();
       return { outcome: 'failed', detail: error instanceof Error ? error.message : String(error) };
     }
     if (isFailureReply(reply)) {
+      cancelEcho?.();
       return { outcome: 'failed', detail: reply.replace(/\0+$/g, '').trim().slice(0, 300) };
     }
 

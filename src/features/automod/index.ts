@@ -16,7 +16,9 @@ export {
 export {
   AUTOMOD_ADMIN,
   AutoModService,
+  RCON_ECHO_ADMIN,
   type ApplyGlobal,
+  type ApplyGlobalResult,
   type AutoModAlert,
   type AutoModAlertSink,
   type AutoModConfig,

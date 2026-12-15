@@ -1,15 +1,27 @@
 import { EventEmitter } from 'node:events';
 import pino from 'pino';
 import { describe, expect, it } from 'vitest';
-import type { RecordPunishmentInput } from '../moderation/index.js';
+import {
+  PunishmentService,
+  type ModerationStore,
+  type PersistPunishmentInput,
+  type PersistPunishmentResult,
+  type PersistedPunishment,
+  type RecordPunishmentInput,
+} from '../moderation/index.js';
+import { RconDisconnectedError, RconTimeoutError, parseBroadcast } from '../../rcon/index.js';
+import type { PunishmentBroadcastEvent } from '../../rcon/index.js';
+import { PLAYFAB_ID_B, PUNISHMENT_FIXTURES } from '../../rcon/fixtures/mordhau-lines.js';
 import type { ServerManagerEvents } from '../../servers/index.js';
 import { resolveStep, type LadderStep } from './ladder.js';
 import { compileWordList, findBannedWords, foldText } from './matcher.js';
 import {
   AutoModService,
+  type ApplyGlobalResult,
   type AutoModAlert,
   type AutoModConfig,
   type AutoModManager,
+  type AutoModPunishments,
 } from './service.js';
 import type { InfractionStore, NewInfraction, WordListStore } from './store.js';
 
@@ -171,7 +183,17 @@ const config: AutoModConfig = {
   ],
 };
 
-function setup(opts: { reply?: string; applyGlobal?: boolean; now?: () => number } = {}) {
+function setup(
+  opts: {
+    reply?: string;
+    sendError?: Error;
+    applyGlobal?: boolean;
+    globalResult?: ApplyGlobalResult;
+    now?: () => number;
+    isLiveAdmin?: (serverId: string, playFabId: string) => boolean | null;
+    punishments?: AutoModPunishments;
+  } = {},
+) {
   const emitter = new EventEmitter<ServerManagerEvents>();
   const sent: { serverId: string; command: string }[] = [];
   const records: RecordPunishmentInput[] = [];
@@ -181,9 +203,10 @@ function setup(opts: { reply?: string; applyGlobal?: boolean; now?: () => number
   const infractions = new MemoryInfractions();
   const words = new MemoryWords();
   const manager = Object.assign(emitter, {
-    isLiveAdmin: (_serverId: string, id: string) => id === ADMIN_PF,
+    isLiveAdmin: opts.isLiveAdmin ?? ((_serverId: string, id: string) => id === ADMIN_PF),
     send: (serverId: string, command: string) => {
       sent.push({ serverId, command });
+      if (opts.sendError) return Promise.reject(opts.sendError);
       return Promise.resolve(opts.reply ?? '');
     },
   }) as unknown as AutoModManager;
@@ -192,7 +215,7 @@ function setup(opts: { reply?: string; applyGlobal?: boolean; now?: () => number
     manager,
     words,
     infractions,
-    punishments: {
+    punishments: opts.punishments ?? {
       recordPunishment: (input) => {
         records.push(input);
         return Promise.resolve({
@@ -203,13 +226,16 @@ function setup(opts: { reply?: string; applyGlobal?: boolean; now?: () => number
       },
       registerExpectedEcho: (input) => {
         echoes.push(input);
+        return () => true;
       },
     },
     ...(opts.applyGlobal
       ? {
           applyGlobal: (input) => {
             globals.push(input);
-            return Promise.resolve();
+            return Promise.resolve(
+              opts.globalResult ?? { succeeded: 2, failed: 0, skipped: 0, recorded: true },
+            );
           },
         }
       : {}),
@@ -239,7 +265,63 @@ function setup(opts: { reply?: string; applyGlobal?: boolean; now?: () => number
       event: { type: 'login', action: 'in', playFabId, name, timestamp: null, raw: '' },
       player: { playFabId, name, ping: null, team: null, joinedAt: new Date(NOW) },
     });
-  return { service, sent, records, echoes, alerts, globals, infractions, words, chat, login };
+  return {
+    service,
+    emitter,
+    sent,
+    records,
+    echoes,
+    alerts,
+    globals,
+    infractions,
+    words,
+    chat,
+    login,
+  };
+}
+
+class MemoryModerationStore implements ModerationStore {
+  punishments: PersistedPunishment[] = [];
+  persistPunishment(input: PersistPunishmentInput): Promise<PersistPunishmentResult> {
+    const existing = this.punishments.find((p) => p.idempotencyKey === input.idempotencyKey);
+    if (existing) return Promise.resolve({ inserted: false, punishment: existing });
+    const punishment: PersistedPunishment = { ...input, id: `p${this.punishments.length + 1}` };
+    this.punishments.push(punishment);
+    return Promise.resolve({ inserted: true, punishment });
+  }
+  recordAdminAction(): Promise<void> {
+    return Promise.resolve();
+  }
+  claimReport(): Promise<boolean> {
+    return Promise.resolve(false);
+  }
+  queryPunishments(): Promise<{ items: PersistedPunishment[]; total: number }> {
+    return Promise.resolve({ items: [], total: 0 });
+  }
+}
+
+function realPunishments() {
+  const store = new MemoryModerationStore();
+  const punishments = new PunishmentService({
+    store,
+    clock: { now: () => NOW },
+    logger: { warn: () => undefined, error: () => undefined },
+  });
+  return { store, punishments };
+}
+
+function rconKickBroadcast(): PunishmentBroadcastEvent {
+  const event = parseBroadcast(PUNISHMENT_FIXTURES.rconAdmin);
+  if (event.type !== 'punishment') throw new Error('fixture did not parse as a punishment');
+  return event;
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
 }
 
 describe('AutoModService', () => {
@@ -387,6 +469,150 @@ describe('AutoModService', () => {
     t.chat('badword');
     await t.service.flush();
     expect(t.alerts).toHaveLength(2);
+  });
+
+  it('suppresses the real Mordhau RCON broadcast echo of its own kick', async () => {
+    const { store, punishments } = realPunishments();
+    const t = setup({ punishments });
+    await t.service.start();
+    t.login('xX_badword_Xx', PLAYFAB_ID_B);
+    await t.service.flush();
+    expect(t.sent.map((s) => s.command)).toEqual([
+      `kick ${PLAYFAB_ID_B} AutoMod: Inappropriate name`,
+    ]);
+    expect(store.punishments).toHaveLength(1);
+    expect(store.punishments[0]?.admin).toMatchObject({ source: 'automod', name: 'AutoMod' });
+
+    const echo = await punishments.handlePunishmentBroadcast('eu1', rconKickBroadcast());
+    expect(echo).toEqual({ suppressed: true });
+    expect(store.punishments).toHaveLength(1);
+    await punishments.flush();
+  });
+
+  it('cancels the expected echo when the RCON command definitively fails', async () => {
+    for (const failure of [
+      { reply: 'Player not found' },
+      { sendError: new RconDisconnectedError() },
+    ]) {
+      const { store, punishments } = realPunishments();
+      const t = setup({ punishments, ...failure });
+      await t.service.start();
+      t.login('xX_badword_Xx', PLAYFAB_ID_B);
+      await t.service.flush();
+      expect(t.alerts[0]).toMatchObject({ outcome: 'failed' });
+      expect(store.punishments).toHaveLength(0);
+
+      // A later, independent RCON kick of the same player must be recorded, not swallowed.
+      const later = await punishments.handlePunishmentBroadcast('eu1', rconKickBroadcast());
+      expect(later.suppressed).toBe(false);
+      expect(store.punishments).toHaveLength(1);
+      await punishments.flush();
+    }
+  });
+
+  it('keeps the expected echo when the command timed out (it may still have run)', async () => {
+    const { store, punishments } = realPunishments();
+    const t = setup({ punishments, sendError: new RconTimeoutError('timed out') });
+    await t.service.start();
+    t.login('xX_badword_Xx', PLAYFAB_ID_B);
+    await t.service.flush();
+    expect(t.alerts[0]).toMatchObject({ outcome: 'failed', detail: 'timed out' });
+    expect(await punishments.handlePunishmentBroadcast('eu1', rconKickBroadcast())).toEqual({
+      suppressed: true,
+    });
+    expect(store.punishments).toHaveLength(0);
+  });
+
+  it('does not enforce while the admin list is unknown', async () => {
+    const t = setup({ isLiveAdmin: () => null });
+    await t.service.start();
+    t.chat('badword');
+    t.login('xX_badword_Xx');
+    await t.service.flush();
+    expect(t.sent).toEqual([]);
+    expect(t.infractions.rows).toEqual([]);
+    expect(t.records).toEqual([]);
+    expect(t.alerts.map((a) => [a.kind, a.action, a.outcome])).toEqual([
+      ['chat', null, 'none'],
+      ['name', null, 'none'],
+    ]);
+    expect(t.alerts[0]?.detail).toMatch(/admin list/i);
+  });
+
+  it('derives the global step outcome from the global fan-out result', async () => {
+    const cases: [ApplyGlobalResult, string][] = [
+      [{ succeeded: 0, failed: 2, skipped: 0, recorded: false }, 'failed'],
+      [{ succeeded: 1, failed: 1, skipped: 0, recorded: true }, 'partial'],
+      [{ succeeded: 2, failed: 0, skipped: 0, recorded: true }, 'applied'],
+      [{ succeeded: 0, failed: 0, skipped: 2, recorded: false }, 'none'],
+    ];
+    for (const [globalResult, outcome] of cases) {
+      const t = setup({ applyGlobal: true, globalResult });
+      await t.service.start();
+      for (let i = 0; i < 4; i += 1) t.chat('badword');
+      await t.service.flush();
+      expect(t.alerts[3]).toMatchObject({ action: 'globalban', outcome });
+      expect(t.alerts[3]?.detail).toContain(
+        `${globalResult.succeeded} applied, ${globalResult.failed} failed`,
+      );
+    }
+  });
+
+  it('flags a global step that applied but was not recorded', async () => {
+    const t = setup({
+      applyGlobal: true,
+      globalResult: { succeeded: 2, failed: 0, skipped: 0, recorded: false },
+    });
+    await t.service.start();
+    for (let i = 0; i < 4; i += 1) t.chat('badword');
+    await t.service.flush();
+    expect(t.alerts[3]).toMatchObject({ outcome: 'applied' });
+    expect(t.alerts[3]?.detail).toMatch(/not recorded/);
+  });
+
+  it('does not start listening when stopped during the initial word-list load', async () => {
+    const t = setup();
+    const gate = deferred<void>();
+    const list = t.words.list.bind(t.words);
+    t.words.list = () => gate.promise.then(list);
+    const starting = t.service.start();
+    await t.service.stop();
+    gate.resolve();
+    await starting;
+    t.chat('badword');
+    await t.service.flush();
+    expect(t.emitter.listenerCount('chat')).toBe(0);
+    expect(t.emitter.listenerCount('login')).toBe(0);
+    expect(t.sent).toEqual([]);
+
+    await t.service.start();
+    t.chat('badword');
+    await t.service.flush();
+    expect(t.sent).toHaveLength(1);
+  });
+
+  it('attaches listeners once for concurrent starts', async () => {
+    const t = setup();
+    await Promise.all([t.service.start(), t.service.start(), t.service.start()]);
+    expect(t.emitter.listenerCount('chat')).toBe(1);
+    expect(t.emitter.listenerCount('login')).toBe(1);
+    t.chat('badword');
+    await t.service.flush();
+    expect(t.sent).toHaveLength(1);
+  });
+
+  it('a stale start finishing after a restart does not double-attach', async () => {
+    const t = setup();
+    const gate = deferred<void>();
+    const list = t.words.list.bind(t.words);
+    t.words.list = () => gate.promise.then(list);
+    const first = t.service.start();
+    await t.service.stop();
+    t.words.list = list;
+    await t.service.start();
+    gate.resolve();
+    await first;
+    expect(t.emitter.listenerCount('chat')).toBe(1);
   });
 
   it('stop() detaches listeners', async () => {
