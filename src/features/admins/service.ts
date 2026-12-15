@@ -20,6 +20,7 @@ import {
   optionalTrimmed,
   requirePlayFabId,
   requireServerId,
+  requireValidDate,
 } from './validation.js';
 
 /** RCON responses that explicitly report failure/rejection. */
@@ -77,7 +78,7 @@ function normalizeMutationInput(input: AdminMutationInput, defaultNow: Date): No
     discordId: optionalDiscordId(input.discordId),
     discordUsername: optionalTrimmed(input.discordUsername),
     actor: input.actor,
-    now: input.now ? new Date(input.now.getTime()) : defaultNow,
+    now: input.now ? requireValidDate(input.now, 'now') : defaultNow,
   };
 }
 
@@ -166,12 +167,16 @@ export class AdminService {
     return await this.mutateGlobal('remove', input);
   }
 
-  /** Startup recovery for persisted open activity rows (continues live admins, closes stale). */
+  /** Startup recovery for persisted open activity rows (continues online admins, closes stale). */
   async recoverOpenSessions(nowInput?: Date): Promise<RecoveryResult> {
     const now = nowInput ? new Date(nowInput.getTime()) : this.nowFn();
     return await this.activity.recoverOpenSessions({
       now,
-      isAdminOnline: (serverId, playFabId) => this.manager.isLiveAdmin(serverId, playFabId),
+      isAdminOnline: (serverId, playFabId) => {
+        const server = this.manager.getServer(serverId);
+        if (!server?.isConnected) return false;
+        return server.getOnlinePlayer?.(playFabId) !== undefined;
+      },
     });
   }
 

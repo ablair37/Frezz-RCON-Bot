@@ -1,19 +1,49 @@
+import { addAdminCommand } from './addadmin.js';
 import { adminsCommand } from './admins.js';
+import { globalAddAdminCommand } from './globaladdadmin.js';
+import { globalRemoveAdminCommand } from './globalremoveadmin.js';
+import { removeAdminCommand } from './removeadmin.js';
 import type { SlashCommand } from './types.js';
 
+export { addAdminCommand, createAddAdminCommand } from './addadmin.js';
+export {
+  addDiscordUserOption,
+  addPlayFabOption,
+  adminCommandAllowed,
+  confirmAdminAction,
+  formatDiscordUserHandle,
+  formatGlobalAdminResult,
+  formatServerAdminResult,
+  getDefaultAdminService,
+  setDefaultAdminService,
+  type AdminCommandOptions,
+  type AdminConfirmFn,
+  type AdminMutationServiceLike,
+  type AdminReportServiceLike,
+  type AdminServiceLike,
+} from './admin-shared.js';
 export {
   adminsCommand,
   createAdminsCommand,
   formatPlaytime,
   type AdminsCommandOptions,
 } from './admins.js';
+export { createGlobalAddAdminCommand, globalAddAdminCommand } from './globaladdadmin.js';
+export { createGlobalRemoveAdminCommand, globalRemoveAdminCommand } from './globalremoveadmin.js';
 export {
   addServerOption,
   CommandRegistry,
   registerGuildCommands,
   SERVER_OPTION,
 } from './registry.js';
+export { createRemoveAdminCommand, removeAdminCommand } from './removeadmin.js';
 export type { AutocompleteContext, CommandContext, SlashCommand } from './types.js';
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
-export const commands: readonly SlashCommand[] = [adminsCommand];
+export const commands: readonly SlashCommand[] = [
+  adminsCommand,
+  addAdminCommand,
+  removeAdminCommand,
+  globalAddAdminCommand,
+  globalRemoveAdminCommand,
+];

@@ -85,6 +85,10 @@ export interface ActiveAdminSession {
   startedAt: Date;
 }
 
+interface ActiveSessionState extends ActiveAdminSession {
+  opening?: Promise<void>;
+}
+
 export interface StartSessionInput {
   serverId: string;
   playFabId: string;
@@ -153,7 +157,7 @@ export class AdminActivityTracker {
   readonly store: AdminActivityStore;
   private readonly nowFn: () => Date;
   private readonly logger: Logger | undefined;
-  private readonly active = new Map<string, ActiveAdminSession>();
+  private readonly active = new Map<string, ActiveSessionState>();
 
   constructor(options: AdminActivityTrackerOptions) {
     this.store = options.store;
@@ -167,7 +171,9 @@ export class AdminActivityTracker {
 
   getActiveSessions(): ActiveAdminSession[] {
     return [...this.active.values()].map((session) => ({
-      ...session,
+      serverId: session.serverId,
+      playFabId: session.playFabId,
+      adminName: session.adminName,
       startedAt: new Date(session.startedAt),
     }));
   }
@@ -182,11 +188,18 @@ export class AdminActivityTracker {
     if (existing) {
       return {
         created: false,
-        session: { ...existing, startedAt: new Date(existing.startedAt) },
+        session: {
+          serverId: existing.serverId,
+          playFabId: existing.playFabId,
+          adminName: existing.adminName,
+          startedAt: new Date(existing.startedAt),
+        },
       };
     }
 
-    await this.store.createOpenActivity({
+    const session: ActiveSessionState = { serverId, playFabId, adminName, startedAt };
+    this.active.set(key, session);
+    const opening = this.store.createOpenActivity({
       playFabId,
       adminName,
       serverId,
@@ -194,9 +207,24 @@ export class AdminActivityTracker {
       startedAt,
       durationSeconds: 0,
     });
-    const session: ActiveAdminSession = { serverId, playFabId, adminName, startedAt };
-    this.active.set(key, session);
-    return { created: true, session: { ...session, startedAt: new Date(startedAt) } };
+    session.opening = opening;
+    try {
+      await opening;
+    } catch (error) {
+      if (this.active.get(key) === session) this.active.delete(key);
+      throw error;
+    } finally {
+      if (session.opening === opening) delete session.opening;
+    }
+    return {
+      created: true,
+      session: {
+        serverId,
+        playFabId,
+        adminName,
+        startedAt: new Date(startedAt),
+      },
+    };
   }
 
   async endSession(input: EndSessionInput): Promise<EndSessionResult> {
@@ -205,9 +233,19 @@ export class AdminActivityTracker {
     const endedAt = requireValidDate(input.endedAt ?? this.nowFn(), 'endedAt');
     const key = sessionKey(serverId, playFabId);
     const session = this.active.get(key);
-    this.active.delete(key);
 
     if (session) {
+      let openingSucceeded = true;
+      if (session.opening) {
+        openingSucceeded = await session.opening.then(
+          () => true,
+          () => false,
+        );
+      }
+      if (this.active.get(key) === session) this.active.delete(key);
+      if (!openingSucceeded) {
+        return { closed: false, seconds: 0 };
+      }
       const seconds = await this.closeIntoStore(session, endedAt);
       return { closed: true, seconds };
     }
@@ -227,14 +265,21 @@ export class AdminActivityTracker {
   }
 
   /**
-   * Persists UTC-day boundaries crossed by currently active sessions, keeping sessions open
-   * on the current UTC day. Safe to call at any time.
+   * Persists UTC-day boundaries crossed by active sessions AND persisted open rows (including
+   * rows loaded by a fresh reporter after a restart), keeping sessions open on the current
+   * UTC day. Safe to call at any time; report generation calls it before querying.
    */
   async rollover(nowInput: Date = this.nowFn()): Promise<number> {
     const now = requireValidDate(nowInput, 'now');
+    const currentDayStart = startOfUtcDay(now);
     let segmentsClosed = 0;
     for (const key of [...this.active.keys()]) {
       segmentsClosed += await this.rolloverSession(key, now);
+    }
+    const openRows = await this.store.findOpenActivity();
+    for (const row of openRows) {
+      if (row.startedAt.getTime() >= currentDayStart.getTime()) continue;
+      segmentsClosed += await this.splitOpenIntoCurrentDay(row, currentDayStart);
     }
     return segmentsClosed;
   }
@@ -271,6 +316,54 @@ export class AdminActivityTracker {
       }
     }
     return { closed, continued, closedSeconds };
+  }
+
+  /**
+   * Reconciles in-memory sessions with the server's actual online player list and admin list
+   * (e.g. after reconnect). Ends sessions for offline/removed admins and starts sessions for
+   * online admins that were missed while disconnected.
+   */
+  async reconcileServer(
+    serverIdInput: string,
+    manager: AdminEventManager,
+    endedAtInput: Date = this.nowFn(),
+  ): Promise<{ started: number; ended: number }> {
+    const serverId = requireServerId(serverIdInput);
+    const endedAt = requireValidDate(endedAtInput, 'endedAt');
+    const server = manager.getServer(serverId);
+    if (!server?.isConnected) return { started: 0, ended: 0 };
+
+    let started = 0;
+    let ended = 0;
+    for (const session of [...this.active.values()]) {
+      if (session.serverId !== serverId) continue;
+      const online = server.getOnlinePlayer(session.playFabId) !== undefined;
+      const stillAdmin = manager.isLiveAdmin(serverId, session.playFabId);
+      if (!online || !stillAdmin) {
+        const result = await this.endSession({
+          serverId,
+          playFabId: session.playFabId,
+          endedAt,
+        });
+        if (result.closed) ended += 1;
+      }
+    }
+
+    if (server.config.saveAdminActivity !== false) {
+      for (const player of server.getOnlinePlayers()) {
+        const playFabId = requirePlayFabId(player.playFabId);
+        if (!manager.isLiveAdmin(serverId, playFabId)) continue;
+        if (this.active.has(sessionKey(serverId, playFabId))) continue;
+        const result = await this.startSession({
+          serverId,
+          playFabId,
+          adminName: player.name || undefined,
+          startedAt: endedAt,
+        });
+        if (result.created) started += 1;
+      }
+    }
+    return { started, ended };
   }
 
   /** Graceful shutdown: closes every active session at `endedAt`. */
@@ -378,7 +471,20 @@ export class AdminActivityTracker {
     };
 
     const onStateChange = (payload: ServerStateChangeEvent): void => {
-      if (payload.connected) return;
+      if (payload.connected) {
+        const server = manager.getServer(payload.serverId);
+        if (!server) return;
+        void server
+          .refreshState()
+          .then(() => this.reconcileServer(payload.serverId, manager))
+          .catch((error: unknown) => {
+            this.logger?.error(
+              { err: error, serverId: payload.serverId },
+              'Failed to reconcile admin activity sessions after connect',
+            );
+          });
+        return;
+      }
       const endedAt = payload.state.lastDisconnectedAt ?? this.nowFn();
       void this.endSessionsForServer(payload.serverId, endedAt).catch((error: unknown) => {
         this.logger?.error(
@@ -406,10 +512,25 @@ export class AdminActivityTracker {
     if (!session) return 0;
 
     const currentDayStart = startOfUtcDay(now);
+    const segmentsClosed = await this.splitOpenIntoCurrentDay(session, currentDayStart);
+    if (segmentsClosed > 0) {
+      this.active.set(key, { ...session, startedAt: new Date(currentDayStart.getTime()) });
+    }
+    return segmentsClosed;
+  }
+
+  /**
+   * Closes every UTC-day segment before `currentDayStart` for an open session/row and opens
+   * a fresh row at `currentDayStart`, so an in-flight midnight crossing never loses time.
+   */
+  private async splitOpenIntoCurrentDay(
+    session: Pick<ActiveAdminSession, 'serverId' | 'playFabId' | 'adminName' | 'startedAt'>,
+    currentDayStart: Date,
+  ): Promise<number> {
     if (session.startedAt.getTime() >= currentDayStart.getTime()) {
       return 0;
     }
-
+    const playFabId = requirePlayFabId(session.playFabId);
     let cursor = new Date(session.startedAt.getTime());
     let segmentsClosed = 0;
     while (cursor.getTime() < currentDayStart.getTime()) {
@@ -417,7 +538,7 @@ export class AdminActivityTracker {
       const segmentEnd =
         midnight.getTime() <= currentDayStart.getTime() ? midnight : currentDayStart;
       await this.store.saveActivitySegment({
-        playFabId: session.playFabId,
+        playFabId,
         adminName: session.adminName,
         serverId: session.serverId,
         date: utcDateKey(cursor),
@@ -428,17 +549,14 @@ export class AdminActivityTracker {
       cursor = new Date(segmentEnd.getTime());
       segmentsClosed += 1;
     }
-
-    const updated: ActiveAdminSession = { ...session, startedAt: cursor };
     await this.store.createOpenActivity({
-      playFabId: updated.playFabId,
-      adminName: updated.adminName,
-      serverId: updated.serverId,
+      playFabId,
+      adminName: session.adminName,
+      serverId: session.serverId,
       date: utcDateKey(cursor),
       startedAt: cursor,
       durationSeconds: 0,
     });
-    this.active.set(key, updated);
     return segmentsClosed;
   }
 

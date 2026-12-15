@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { AdminFeatureError, AdminService, aggregatePlaytime, utcDateKey } from './index.js';
+import {
+  AdminFeatureError,
+  AdminPlaytimeReporter,
+  AdminService,
+  aggregatePlaytime,
+  utcDateKey,
+} from './index.js';
 import {
   createInMemoryAdminActivityStore,
   createInMemoryAdminRosterStore,
@@ -144,6 +150,42 @@ describe('aggregatePlaytime', () => {
     expect(() =>
       aggregatePlaytime(records, { fromDate: '2026-01-02', toDate: '2026-01-01' }),
     ).toThrow(AdminFeatureError);
+  });
+
+  it('default AdminPlaytimeReporter rolls over a persisted open session across multiple midnights', async () => {
+    const activityStore = createInMemoryAdminActivityStore([
+      {
+        playFabId: ADMIN_A,
+        adminName: 'ModA',
+        serverId: 'eu_1',
+        date: '2026-01-01',
+        startedAt: new Date('2026-01-01T10:00:00Z'),
+        durationSeconds: 0,
+      },
+    ]);
+    const now = new Date('2026-01-03T12:00:00Z');
+    const reporter = new AdminPlaytimeReporter({
+      activityStore,
+      rosterStore: createInMemoryAdminRosterStore(),
+      now: () => now,
+    });
+    const report = await reporter.getPlaytimeReport({
+      fromDate: '2026-01-01',
+      toDate: '2026-01-03',
+      serverId: 'eu_1',
+      now,
+    });
+
+    // Jan 1 10:00Z -> Jan 3 12:00Z is 50 hours, split across three UTC day buckets.
+    expect(report.totalSeconds).toBe(180000);
+    expect(report.totalHours).toBe(50);
+    expect(report.admins[0]?.totalSeconds).toBe(180000);
+    const rows = await activityStore.findActivityInRange('2026-01-01', '2026-01-03', 'eu_1');
+    expect(rows.map((row) => [row.date, row.durationSeconds, row.endedAt !== undefined])).toEqual([
+      ['2026-01-01', 50400, true],
+      ['2026-01-02', 86400, true],
+      ['2026-01-03', 0, false],
+    ]);
   });
 
   it('report service rolls over live midnight sessions before aggregating', async () => {

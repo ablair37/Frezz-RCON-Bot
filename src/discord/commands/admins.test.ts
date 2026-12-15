@@ -1,9 +1,10 @@
 import type { ChatInputCommandInteraction, InteractionEditReplyOptions } from 'discord.js';
 import { pino } from 'pino';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig, ServerConfig } from '../../config/index.js';
 import {
   AdminPlaytimeReporter,
+  AdminService,
   type PlaytimeReport,
   type PlaytimeReportOptions,
 } from '../../features/admins/index.js';
@@ -12,6 +13,7 @@ import {
   createInMemoryAdminRosterStore,
 } from '../../features/admins/fixtures/in-memory-stores.js';
 import { createAdminsCommand, formatPlaytime } from './admins.js';
+import { setDefaultAdminService } from './index.js';
 import type { CommandContext } from './types.js';
 
 const PLAYFAB = '8DB047B901A3A6D0';
@@ -105,6 +107,10 @@ async function makeSeededReporter() {
   });
 }
 
+afterEach(() => {
+  setDefaultAdminService(undefined);
+});
+
 describe('/admins command', () => {
   it('defines the server and pastdays options', () => {
     const command = createAdminsCommand();
@@ -165,6 +171,70 @@ describe('/admins command', () => {
     expect(formatPlaytime(45)).toBe('45s');
     expect(formatPlaytime(125)).toBe('2m');
     expect(formatPlaytime(3660)).toBe('1h 1m');
+  });
+
+  it('uses the default reporter path to roll over a persisted open session across midnight', async () => {
+    const activityStore = createInMemoryAdminActivityStore([
+      {
+        playFabId: PLAYFAB,
+        adminName: 'ModGuy',
+        serverId: 'eu_1',
+        date: '2026-01-01',
+        startedAt: new Date('2026-01-01T10:00:00Z'),
+        durationSeconds: 0,
+      },
+    ]);
+    const reporter = new AdminPlaytimeReporter({
+      activityStore,
+      rosterStore: createInMemoryAdminRosterStore(),
+      now: () => new Date('2026-01-03T12:00:00Z'),
+    });
+    const command = createAdminsCommand({
+      reporter,
+      now: () => new Date('2026-01-03T12:00:00Z'),
+    });
+    const { ctx, replies } = makeContext(7);
+    await command.execute(ctx);
+
+    const text = replies[0];
+    expect(typeof text).toBe('string');
+    expect(text).toContain('50h 0m (3000 min)');
+    expect(text).toContain('**Server total:** 50h 0m (3000 min, 50 h)');
+  });
+
+  it('shares the configured AdminService tracker/reporter with /admins', async () => {
+    let now = new Date('2026-01-01T23:50:00Z');
+    const activityStore = createInMemoryAdminActivityStore();
+    const rosterStore = createInMemoryAdminRosterStore();
+    const manager = {
+      send: () => Promise.resolve(''),
+      getServer: () => undefined,
+      getAllServers: () => [],
+      setLiveAdmin: () => false,
+      isLiveAdmin: () => false,
+    };
+    const service = new AdminService({
+      manager,
+      activityStore,
+      rosterStore,
+      now: () => now,
+    });
+    await service.activity.startSession({
+      serverId: 'eu_1',
+      playFabId: PLAYFAB,
+      adminName: 'ModGuy',
+      startedAt: now,
+    });
+    now = new Date('2026-01-02T00:20:00Z');
+    setDefaultAdminService(service);
+    const command = createAdminsCommand({ now: () => now });
+    const { ctx, replies } = makeContext(7);
+    await command.execute(ctx);
+
+    const text = replies[0];
+    expect(typeof text).toBe('string');
+    expect(text).toContain('30m (30 min)');
+    expect(text).toContain('**Server total:** 30m (30 min, 0.5 h)');
   });
 
   it('uses the injected reporter without needing a live manager', async () => {

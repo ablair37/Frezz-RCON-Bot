@@ -5,6 +5,7 @@ import {
   utcDateKey,
   type PlaytimeReport,
 } from '../../features/admins/index.js';
+import { getDefaultAdminService, type AdminReportServiceLike } from './admin-shared.js';
 import { addServerOption } from './registry.js';
 import type { CommandContext, SlashCommand } from './types.js';
 
@@ -14,7 +15,9 @@ const MIN_PAST_DAYS = 1;
 const MAX_PAST_DAYS = 365;
 
 export interface AdminsCommandOptions {
-  reporter?: Pick<AdminPlaytimeReporter, 'getPlaytimeReport'>;
+  reporter?: AdminReportServiceLike;
+  /** Optional report service; falls back to the configured shared AdminService. */
+  service?: AdminReportServiceLike;
   now?: () => Date;
 }
 
@@ -59,7 +62,7 @@ function formatReport(serverName: string, report: PlaytimeReport): string {
  */
 export function createAdminsCommand(options: AdminsCommandOptions = {}): SlashCommand {
   const nowFn = options.now ?? (() => new Date());
-  let reporter = options.reporter;
+  let fallbackReporter: AdminReportServiceLike | undefined;
 
   const builder = new SlashCommandBuilder()
     .setName('admins')
@@ -76,6 +79,7 @@ export function createAdminsCommand(options: AdminsCommandOptions = {}): SlashCo
 
   return {
     data: builder.toJSON(),
+    access: 'restricted',
     serverOption: true,
     async execute(ctx: CommandContext) {
       const server = ctx.server;
@@ -94,8 +98,12 @@ export function createAdminsCommand(options: AdminsCommandOptions = {}): SlashCo
       const fromDate = utcDateKey(new Date(todayStart.getTime() - (pastDays - 1) * DAY_MS));
       const toDate = utcDateKey(now);
 
-      reporter ??= new AdminPlaytimeReporter({ now: nowFn });
-      const report = await reporter.getPlaytimeReport({
+      const reportService: AdminReportServiceLike =
+        options.reporter ??
+        options.service ??
+        getDefaultAdminService() ??
+        (fallbackReporter ??= new AdminPlaytimeReporter({ now: nowFn }));
+      const report = await reportService.getPlaytimeReport({
         fromDate,
         toDate,
         serverId: server.id,

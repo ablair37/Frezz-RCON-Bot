@@ -254,6 +254,53 @@ describe('AdminActivityTracker', () => {
     ).rejects.toMatchObject({ code: 'INVALID_PLAYFAB_ID' });
   });
 
+  it('reconciles online admins after reconnect and ends sessions for offline admins', async () => {
+    const { store, tracker } = setup();
+    const onlinePlayers = new Map<string, { playFabId: string; name: string }>();
+    const server = {
+      id: 'eu_1',
+      name: 'EU #1',
+      isConnected: true,
+      config: { saveAdminActivity: true, ignoreGlobalPunishments: false },
+      getOnlinePlayer: (id: string) => onlinePlayers.get(id.toUpperCase()),
+      getOnlinePlayers: () => [...onlinePlayers.values()],
+      refreshState: () => Promise.resolve(),
+    };
+    let liveAdmin = false;
+    const bus = new EventEmitter();
+    const manager = Object.assign(bus, {
+      isLiveAdmin: () => liveAdmin,
+      getServer: () => server,
+    }) as unknown as AdminEventManager;
+    const detach = tracker.attachServerManager(manager);
+
+    onlinePlayers.set(PLAYFAB, { playFabId: PLAYFAB, name: 'ModGuy' });
+    liveAdmin = true;
+    bus.emit('stateChange', {
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      connected: true,
+      reconnected: true,
+      state: { lastDisconnectedAt: null },
+    });
+    await flushEventLoop();
+    await flushEventLoop();
+    expect((await store.findOpenActivity()).length).toBe(1);
+    expect(tracker.getActiveSessions()).toHaveLength(1);
+
+    onlinePlayers.clear();
+    const reconciled = await tracker.reconcileServer(
+      'eu_1',
+      manager,
+      new Date('2026-01-01T10:15:00Z'),
+    );
+    expect(reconciled).toEqual({ started: 0, ended: 1 });
+    expect(await store.findOpenActivity()).toEqual([]);
+    const rows = await store.findActivityInRange('2026-01-01', '2026-01-01');
+    expect(rows[0]?.durationSeconds).toBe(900);
+    detach();
+  });
+
   it('wires login/logout server events to session start/end', async () => {
     const { store, tracker } = setup();
     const server = {

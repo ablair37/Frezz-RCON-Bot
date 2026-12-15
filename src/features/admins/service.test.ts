@@ -257,6 +257,87 @@ describe('AdminService per-server mutations', () => {
     expect(manager.isLiveAdmin('eu_1', OTHER_PLAYFAB)).toBe(false);
   });
 
+  it('recovers open sessions only for admins actually online on a connected server', async () => {
+    const now = new Date('2026-01-02T00:20:00Z');
+    const activityStore = createInMemoryAdminActivityStore([
+      {
+        playFabId: PLAYFAB,
+        adminName: 'OnlineAdmin',
+        serverId: 'eu_1',
+        date: '2026-01-01',
+        startedAt: new Date('2026-01-01T23:50:00Z'),
+        durationSeconds: 0,
+      },
+      {
+        playFabId: OTHER_PLAYFAB,
+        adminName: 'OfflineAdmin',
+        serverId: 'eu_1',
+        date: '2026-01-01',
+        startedAt: new Date('2026-01-01T23:50:00Z'),
+        durationSeconds: 0,
+      },
+    ]);
+    const manager = new FakeManager();
+    const eu = manager.addServer(new FakeServer('eu_1', 'EU #1'));
+    // Both admins are in the cached admin list, but only PLAYFAB is in the online playerlist.
+    manager.setLiveAdmin('eu_1', PLAYFAB, true);
+    manager.setLiveAdmin('eu_1', OTHER_PLAYFAB, true);
+    eu.online.set(PLAYFAB, { name: 'OnlineAdmin' });
+
+    const service = new AdminService({
+      manager,
+      activityStore,
+      rosterStore: createInMemoryAdminRosterStore(),
+      now: () => now,
+    });
+    const recovered = await service.recoverOpenSessions(now);
+
+    expect(recovered).toEqual({ closed: 1, continued: 1, closedSeconds: 1800 });
+    expect(service.activity.getActiveSessions()).toEqual([
+      expect.objectContaining({ playFabId: PLAYFAB, serverId: 'eu_1' }),
+    ]);
+    const open = await activityStore.findOpenActivity();
+    expect(open).toHaveLength(1);
+    expect(open[0]).toMatchObject({ playFabId: PLAYFAB, date: '2026-01-02' });
+    const offlineDay1 = (
+      await activityStore.findActivityInRange('2026-01-01', '2026-01-01', 'eu_1')
+    ).filter((row) => row.playFabId === OTHER_PLAYFAB);
+    const offlineDay2 = (
+      await activityStore.findActivityInRange('2026-01-02', '2026-01-02', 'eu_1')
+    ).filter((row) => row.playFabId === OTHER_PLAYFAB);
+    expect(offlineDay1[0]).toMatchObject({ durationSeconds: 600 });
+    expect(offlineDay2[0]).toMatchObject({ durationSeconds: 1200 });
+  });
+
+  it('does not continue an open session on a disconnected server even if the player map has entries', async () => {
+    const now = new Date('2026-01-02T00:20:00Z');
+    const activityStore = createInMemoryAdminActivityStore([
+      {
+        playFabId: PLAYFAB,
+        adminName: 'OnlineAdmin',
+        serverId: 'eu_1',
+        date: '2026-01-01',
+        startedAt: new Date('2026-01-01T23:50:00Z'),
+        durationSeconds: 0,
+      },
+    ]);
+    const manager = new FakeManager();
+    const eu = manager.addServer(new FakeServer('eu_1', 'EU #1'));
+    eu.isConnected = false;
+    eu.online.set(PLAYFAB, { name: 'OnlineAdmin' });
+    manager.setLiveAdmin('eu_1', PLAYFAB, true);
+
+    const service = new AdminService({
+      manager,
+      activityStore,
+      rosterStore: createInMemoryAdminRosterStore(),
+      now: () => now,
+    });
+    const recovered = await service.recoverOpenSessions(now);
+    expect(recovered).toEqual({ closed: 1, continued: 0, closedSeconds: 1800 });
+    expect(await activityStore.findOpenActivity()).toEqual([]);
+  });
+
   it('starts and ends admin playtime sessions for online admins on add/remove', async () => {
     let now = new Date('2026-01-01T10:00:00Z');
     const { manager, service, activityStore, rosterStore } = setup({ now: () => now });
