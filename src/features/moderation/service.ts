@@ -223,35 +223,24 @@ export class PunishmentService {
     const idempotencyKey = input.idempotencyKey?.trim() || randomUUID();
     const persisted = await this.store.persistPunishment({ ...record, idempotencyKey });
     const duplicate = !persisted.inserted;
-    // The punishment row is never deleted once written: the action already happened on the
-    // server. Whoever claims the pending flag (the first call, or a retry after a failed
-    // AdminAction write) records the count and the report exactly once.
-    if (!(await this.store.claimAdminAction(idempotencyKey))) {
-      return { duplicate, punishment: persisted.punishment, adminActionRecorded: false };
-    }
-
+    // A retry may resolve different identities or cross midnight. The saved occurrence is
+    // authoritative for both the count bucket and the report.
+    const saved = persisted.punishment;
     const adminAction: AdminActionIncrement = {
-      serverId,
-      adminKey: adminKeyFor(admin),
-      adminName: admin.name,
-      ...(admin.playFabId ? { playFabId: admin.playFabId } : {}),
-      ...(admin.discordId ? { discordId: admin.discordId } : {}),
-      command: type,
-      date: utcDateKey(date),
+      serverId: saved.serverId,
+      adminKey: adminKeyFor(saved.admin),
+      adminName: saved.admin.name,
+      ...(saved.admin.playFabId ? { playFabId: saved.admin.playFabId } : {}),
+      ...(saved.admin.discordId ? { discordId: saved.admin.discordId } : {}),
+      command: saved.type,
+      date: utcDateKey(saved.date),
       count: 1,
     };
-    try {
-      await this.store.incrementAdminAction(adminAction);
-    } catch (error) {
-      try {
-        await this.store.releaseAdminAction(idempotencyKey);
-      } catch (releaseError) {
-        this.logger.error(
-          { event: 'admin_action_release_failed', errorName: errorName(releaseError) },
-          'Failed to mark punishment AdminAction as pending after write failure',
-        );
-      }
-      throw error;
+    // The count and its completion marker commit together. No compensating release write
+    // is needed on failure, and a lost commit acknowledgement cannot cause a second count.
+    await this.store.recordAdminAction(idempotencyKey, adminAction);
+    if (!(await this.store.claimReport(idempotencyKey))) {
+      return { duplicate, punishment: saved, adminActionRecorded: false };
     }
     this.scheduleReport(persisted.punishment);
     return {

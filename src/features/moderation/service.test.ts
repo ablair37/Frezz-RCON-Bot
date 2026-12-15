@@ -69,24 +69,15 @@ class MemoryStore implements ModerationStore {
 
   /** Keys whose AdminAction count is still pending (mirrors `adminActionPending`). */
   pending = new Set<string>();
-  failNextRelease = false;
+  reportsPending = new Set<string>();
+  commitThenThrow = false;
 
-  claimAdminAction(idempotencyKey: string): Promise<boolean> {
-    return Promise.resolve(this.pending.delete(idempotencyKey));
+  claimReport(idempotencyKey: string): Promise<boolean> {
+    return Promise.resolve(this.reportsPending.delete(idempotencyKey));
   }
 
-  releaseAdminAction(idempotencyKey: string): Promise<void> {
-    if (this.failNextRelease) {
-      this.failNextRelease = false;
-      return Promise.reject(new Error('release failed'));
-    }
-    if (this.punishments.some((p) => p.idempotencyKey === idempotencyKey)) {
-      this.pending.add(idempotencyKey);
-    }
-    return Promise.resolve();
-  }
-
-  incrementAdminAction(input: AdminActionIncrement): Promise<void> {
+  recordAdminAction(idempotencyKey: string, input: AdminActionIncrement): Promise<void> {
+    if (!this.pending.has(idempotencyKey)) return Promise.resolve();
     if (this.failNextIncrement) {
       this.failNextIncrement = false;
       return Promise.reject(new Error('admin action write failed'));
@@ -96,9 +87,15 @@ class MemoryStore implements ModerationStore {
     if (existing) {
       existing.count += input.count;
       existing.adminName = input.adminName;
-      return Promise.resolve();
+    } else {
+      this.adminActions.set(key, { ...input });
     }
-    this.adminActions.set(key, { ...input });
+    this.pending.delete(idempotencyKey);
+    this.reportsPending.add(idempotencyKey);
+    if (this.commitThenThrow) {
+      this.commitThenThrow = false;
+      return Promise.reject(new Error('commit acknowledgement lost'));
+    }
     return Promise.resolve();
   }
 
@@ -1131,39 +1128,134 @@ describe('PunishmentService history and idempotency', () => {
   it('never deletes a row a concurrent retry was told exists', async () => {
     const { service, store } = createHarness();
     const gate = createDeferred<void>();
-    const original = store.incrementAdminAction.bind(store);
+    const original = store.recordAdminAction.bind(store);
     let first = true;
-    store.incrementAdminAction = async (input) => {
+    store.recordAdminAction = async (key, input) => {
       if (first) {
         first = false;
         await gate.promise;
         throw new Error('admin action write failed');
       }
-      return original(input);
+      return original(key, input);
     };
     const a = service.recordPunishment(baseInput({ idempotencyKey: 'race-key' }));
     await Promise.resolve();
     await new Promise((resolve) => setTimeout(resolve, 0));
     const b = await service.recordPunishment(baseInput({ idempotencyKey: 'race-key' }));
-    expect(b).toMatchObject({ duplicate: true, adminActionRecorded: false });
+    expect(b).toMatchObject({ duplicate: true, adminActionRecorded: true });
     gate.resolve();
     await expect(a).rejects.toThrow('admin action write failed');
     expect(store.punishments).toHaveLength(1);
 
-    // A later retry still completes the missing count.
+    // The successful contender's count survives the first caller's failure.
     const c = await service.recordPunishment(baseInput({ idempotencyKey: 'race-key' }));
-    expect(c.adminActionRecorded).toBe(true);
+    expect(c.adminActionRecorded).toBe(false);
     expect([...store.adminActions.values()][0]?.count).toBe(1);
   });
 
-  it('surfaces the original error when re-marking the count as pending also fails', async () => {
-    const { service, store } = createHarness();
+  it('recovers on a fresh service after an outage without a compensating release write', async () => {
+    const { service, store, defaultSender, webhookCalls } = createHarness();
     store.failNextIncrement = true;
-    store.failNextRelease = true;
     await expect(
       service.recordPunishment(baseInput({ idempotencyKey: 'double-fail' })),
     ).rejects.toThrow('admin action write failed');
     expect(store.punishments).toHaveLength(1);
+    expect(store.pending.has('double-fail')).toBe(true);
+    const restarted = createHarness({ store, webhooks: { sender: defaultSender } }).service;
+    await expect(
+      restarted.recordPunishment(baseInput({ idempotencyKey: 'double-fail' })),
+    ).resolves.toMatchObject({ duplicate: true, adminActionRecorded: true });
+    await restarted.flush();
+    expect([...store.adminActions.values()][0]?.count).toBe(1);
+    expect(webhookCalls).toHaveLength(1);
+  });
+
+  it('repairs an ambiguous committed count after restart without incrementing twice', async () => {
+    const { service, store, defaultSender, webhookCalls } = createHarness();
+    store.commitThenThrow = true;
+    const input = baseInput({ idempotencyKey: 'ambiguous-commit' });
+    await expect(service.recordPunishment(input)).rejects.toThrow('commit acknowledgement lost');
+    expect([...store.adminActions.values()][0]?.count).toBe(1);
+    expect(webhookCalls).toHaveLength(0);
+    const restarted = createHarness({ store, webhooks: { sender: defaultSender } }).service;
+    await expect(restarted.recordPunishment(input)).resolves.toMatchObject({
+      duplicate: true,
+      adminActionRecorded: true,
+    });
+    await restarted.flush();
+    await restarted.recordPunishment(input);
+    await restarted.flush();
+    expect(store.punishments).toHaveLength(1);
+    expect([...store.adminActions.values()][0]?.count).toBe(1);
+    expect(webhookCalls).toHaveLength(1);
+  });
+
+  it('repairs using the saved UTC day, server, command and resolved admin identity', async () => {
+    let now = Date.parse('2026-12-14T23:59:59Z');
+    const resolveAdmin = vi.fn().mockResolvedValue({
+      name: 'Original admin',
+      playFabId: PLAYFAB_ADMIN,
+      discordId: DISCORD_ADMIN,
+    });
+    const { service, store, webhookCalls } = createHarness({
+      clock: { now: () => now },
+      identityResolver: { resolveAdmin },
+    });
+    store.failNextIncrement = true;
+    const input = baseInput({ idempotencyKey: 'midnight' });
+    await expect(service.recordPunishment(input)).rejects.toThrow('admin action write failed');
+    const saved = store.punishments[0]!;
+    now = Date.parse('2026-12-15T00:00:02Z');
+    resolveAdmin.mockResolvedValue({
+      name: 'Changed admin',
+      playFabId: PLAYFAB_ADMIN_B,
+      discordId: DISCORD_ADMIN_B,
+    });
+    await service.recordPunishment({ ...input, serverId: 'eu_2', type: 'mute' });
+    await service.flush();
+    expect([...store.adminActions.values()]).toEqual([
+      {
+        serverId: saved.serverId,
+        adminKey: `playfab:${saved.admin.playFabId}`,
+        adminName: saved.admin.name,
+        playFabId: saved.admin.playFabId,
+        discordId: saved.admin.discordId,
+        command: saved.type,
+        date: '2026-12-14',
+        count: 1,
+      },
+    ]);
+    expect(store.punishments).toHaveLength(1);
+    expect(saved.date.toISOString()).toBe('2026-12-14T23:59:59.000Z');
+    expect(webhookCalls).toHaveLength(1);
+  });
+
+  it('retains report eligibility if its claim fails before writing, without recounting', async () => {
+    const { service, store, defaultSender, webhookCalls } = createHarness();
+    vi.spyOn(store, 'claimReport').mockRejectedValueOnce(new Error('report claim unavailable'));
+    const input = baseInput({ idempotencyKey: 'report-retry' });
+    await expect(service.recordPunishment(input)).rejects.toThrow('report claim unavailable');
+    expect([...store.adminActions.values()][0]?.count).toBe(1);
+    const restarted = createHarness({ store, webhooks: { sender: defaultSender } }).service;
+    await restarted.recordPunishment(input);
+    await restarted.flush();
+    expect([...store.adminActions.values()][0]?.count).toBe(1);
+    expect(webhookCalls).toHaveLength(1);
+  });
+
+  it('counts and reports once when fresh services concurrently retry one occurrence', async () => {
+    const { service, store, defaultSender, webhookCalls } = createHarness();
+    const other = createHarness({ store, webhooks: { sender: defaultSender } }).service;
+    const input = baseInput({ idempotencyKey: 'concurrent' });
+    const results = await Promise.all([
+      service.recordPunishment(input),
+      other.recordPunishment(input),
+    ]);
+    await Promise.all([service.flush(), other.flush()]);
+    expect(results.filter((r) => r.adminActionRecorded)).toHaveLength(1);
+    expect(store.punishments).toHaveLength(1);
+    expect([...store.adminActions.values()][0]?.count).toBe(1);
+    expect(webhookCalls).toHaveLength(1);
   });
 
   it('scopes report history query to the target and preserves stored source data', async () => {

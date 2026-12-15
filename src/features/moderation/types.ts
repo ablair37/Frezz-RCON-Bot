@@ -143,13 +143,13 @@ export interface ModerationStore {
   /** Inserts with `adminActionPending: true`; never returns that internal flag. */
   persistPunishment(input: PersistPunishmentInput): Promise<PersistPunishmentResult>;
   /**
-   * Atomically clears `adminActionPending` for this key. Returns true only for the single caller
-   * that cleared it, which then records the AdminAction and report exactly once.
+   * Atomically records the count and changes `adminActionPending` from true to false.
+   * Repeated calls for the same key must not increment again, including after an ambiguous
+   * commit failure. False retains eligibility for a report; absent means already handled.
    */
-  claimAdminAction(idempotencyKey: string): Promise<boolean>;
-  /** Sets `adminActionPending` again after a failed AdminAction write so a retry can finish it. */
-  releaseAdminAction(idempotencyKey: string): Promise<void>;
-  incrementAdminAction(input: AdminActionIncrement): Promise<void>;
+  recordAdminAction(idempotencyKey: string, input: AdminActionIncrement): Promise<void>;
+  /** Atomically consumes report eligibility after the count commits. Webhooks are best effort. */
+  claimReport(idempotencyKey: string): Promise<boolean>;
   queryPunishments(query: HistoryStoreQuery): Promise<HistoryStoreResult>;
 }
 

@@ -30,8 +30,9 @@ export interface Punishment {
   /** Optional idempotency key for deduplicating retries and bot-issued echo events. */
   idempotencyKey?: string;
   /**
-   * True from insert until this punishment's AdminAction count is recorded, so a retry with the
-   * same idempotency key can finish it. Absent (legacy/imported rows) means already recorded.
+   * True until the AdminAction count commits; false until its best-effort report is claimed.
+   * The count and true-to-false transition share a transaction. Absent (including legacy and
+   * imported rows) means already handled. Retries must use the same idempotency key.
    */
   adminActionPending?: boolean;
 }
