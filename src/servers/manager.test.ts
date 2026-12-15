@@ -160,6 +160,7 @@ function makeServerConfig(
     saveAdminActivity: overrides.saveAdminActivity ?? true,
     teleportSystem: overrides.teleportSystem ?? false,
     automod: overrides.automod ?? false,
+    whitelist: overrides.whitelist ?? { enabled: false, kickOnlineOnEnable: true },
     punishments: overrides.punishments ?? { save: true },
     killstreaks: overrides.killstreaks ?? { enabled: false, countBotKills: false },
     status: overrides.status ?? {
