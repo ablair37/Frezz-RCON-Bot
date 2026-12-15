@@ -28,6 +28,8 @@ export interface RequestAdminOptions {
   now?: () => number;
   /** Server-wide cooldown after successful delivery, shared by all players/aliases. Default: 60s. */
   cooldownMs?: number;
+  /** Additional cooldown per server/player after success. Default: 5 minutes. */
+  playerCooldownMs?: number;
   /** Total budget for resolving and delivering one notification. Default: 5s. */
   requestTimeoutMs?: number;
 }
@@ -77,8 +79,8 @@ function buildPayload(
           { name: 'Server', value: `${safeField(server.name, 80)} (${safeField(server.id, 40)})` },
           { name: 'Player', value: safeField(context.playerName, 64) },
           { name: 'PlayFab ID', value: safeField(context.playFabId, 32) },
-          // Keep every token, including dash-prefixed text; this command has no flags.
-          { name: 'Message', value: safeField(context.args.join(' '), 400) },
+          // Literal free-form text: apostrophes, quotes and backslashes are not shell syntax.
+          { name: 'Message', value: safeField(context.parsed.raw, 400) },
         ],
       },
     ],
@@ -126,9 +128,11 @@ async function withDeadline(
 
 export function createRequestAdminCommand(options: RequestAdminOptions): InGameCommandDefinition {
   const cooldownMs = options.cooldownMs ?? 60_000;
+  const playerCooldownMs = options.playerCooldownMs ?? 300_000;
   const timeoutMs = options.requestTimeoutMs ?? 5000;
   for (const [name, value] of [
     ['cooldownMs', cooldownMs],
+    ['playerCooldownMs', playerCooldownMs],
     ['requestTimeoutMs', timeoutMs],
   ] as const) {
     if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) {
@@ -137,15 +141,17 @@ export function createRequestAdminCommand(options: RequestAdminOptions): InGameC
   }
   const servers = new Map(options.config.servers.map((server) => [server.id, server]));
   const nextAllowed = new Map<string, number>();
+  const playerNextAllowed = new Map<string, number>();
   const pending = new Set<string>();
-  const now = options.now ?? Date.now;
+  const now = options.now ?? (() => performance.now());
   const fetch = options.fetch ?? globalThis.fetch;
 
   return {
     name: 'requestadmin',
     aliases: ['requestadmins', 'reqadmins', 'reqadmin', 'admincall'],
+    rawArgs: true,
     // Also bound retries during an outage; successful notifications have the longer cooldown below.
-    throttle: { refillIntervalMs: 5000 },
+    throttle: { refillIntervalMs: 5000, scope: 'player' },
     async handler(context) {
       const server = servers.get(context.serverId);
       if (!server?.logChannels?.adminCalls) {
@@ -156,7 +162,19 @@ export function createRequestAdminCommand(options: RequestAdminOptions): InGameC
         await context.reply('An admin request is already being sent for this server.');
         return;
       }
-      const remaining = (nextAllowed.get(server.id) ?? 0) - now();
+      const currentTime = now();
+      for (const [key, expiry] of playerNextAllowed) {
+        if (expiry <= currentTime) playerNextAllowed.delete(key);
+      }
+      const playerKey = `${server.id}\0${context.playFabId.toUpperCase()}`;
+      const playerRemaining = (playerNextAllowed.get(playerKey) ?? 0) - currentTime;
+      if (playerRemaining > 0) {
+        await context.reply(
+          `Please wait ${Math.ceil(playerRemaining / 1000)}s before sending another admin request yourself.`,
+        );
+        return;
+      }
+      const remaining = (nextAllowed.get(server.id) ?? 0) - currentTime;
       if (remaining > 0) {
         await context.reply(
           `Please wait ${Math.ceil(remaining / 1000)}s before requesting admins again.`,
@@ -178,11 +196,17 @@ export function createRequestAdminCommand(options: RequestAdminOptions): InGameC
             signal,
             redirect: 'error',
           });
-          // We need only the status; release the response stream without retaining message JSON.
-          await response.body?.cancel();
-          if (!response.ok) throw new Error('Admin-call webhook rejected the request');
+          const accepted = response.ok;
+          // Cleanup is best-effort; a rejected or stalled cancel cannot undo accepted delivery.
+          try {
+            void response.body?.cancel().catch(() => undefined);
+          } catch {
+            /* no delivery retry */
+          }
+          if (!accepted) throw new Error('Admin-call webhook rejected the request');
         });
         nextAllowed.set(server.id, now() + cooldownMs);
+        playerNextAllowed.set(playerKey, now() + playerCooldownMs);
         delivered = true;
       } catch {
         // Transport/resolver errors may contain webhook tokens. Never expose them in logs or chat.

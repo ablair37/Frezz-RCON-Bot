@@ -22,7 +22,7 @@ function context(serverId = 'eu', args: string[] = []): InGameCommandContext {
     playerName: 'Player',
     channel: 'ALL',
     args,
-    parsed: parseCommandArguments(''),
+    parsed: { ...parseCommandArguments(''), raw: args.join(' ') },
     reply: vi.fn((message: string) => Promise.resolve({ sent: true, message })),
     isAdmin: false,
     rawLine: '',
@@ -106,16 +106,90 @@ describe('timeleft', () => {
     expect(ctx.reply).toHaveBeenCalledWith(expect.stringContaining('Could not retrieve'));
   });
 
-  it('rejects arguments before sending RCON', async () => {
-    const send = vi.fn();
+  it('ignores extra words, preserving the legacy timeleft behavior', async () => {
+    const send = vi.fn().mockResolvedValue('60');
     const ctx = context('eu', ['extra']);
     await createTimeleftCommand({ send }).handler(ctx);
-    expect(send).not.toHaveBeenCalled();
-    expect(ctx.reply).toHaveBeenCalledWith('Usage: timeleft');
+    expect(send).toHaveBeenCalledWith('eu', 'getmatchduration');
+    expect(ctx.reply).toHaveBeenCalledWith('Time remaining: 1m.');
   });
 });
 
 describe('requestadmin', () => {
+  it('escapes masked links in both player names and request messages', async () => {
+    const h = harness();
+    const ctx = context('eu', ['[free admin](https://evil.example/x)']);
+    ctx.playerName = '[admin](https://evil.example/x)';
+    await h.command.handler(ctx);
+    expect(h.payload().embeds[0]?.fields[1]?.value).toBe('\\[admin\\]\\(https://evil.example/x\\)');
+    expect(h.payload().embeds[0]?.fields[3]?.value).toBe(
+      '\\[free admin\\]\\(https://evil.example/x\\)',
+    );
+  });
+
+  it('limits one player for five minutes without blocking another player after the server cooldown', async () => {
+    const h = harness();
+    await h.command.handler(context());
+    h.advance(60_000);
+    const blocked = context();
+    blocked.playFabId = blocked.playFabId.toLowerCase();
+    await h.command.handler(blocked);
+    expect(blocked.reply).toHaveBeenCalledWith(
+      'Please wait 240s before sending another admin request yourself.',
+    );
+    const other = context();
+    other.playFabId = 'BBBBCCDDEEFF0011';
+    await h.command.handler(other);
+    expect(h.fetch).toHaveBeenCalledTimes(2);
+    h.advance(240_000);
+    await h.command.handler(context());
+    expect(h.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('uses monotonic time so a backward wall-clock jump cannot extend cooldowns', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    const h = harness({ now: undefined });
+    const router = new InGameCommandRouter({
+      config: { ingamePrefix: '!', servers: [{ id: 'eu', ingameCommands: ['requestadmin'] }] },
+      manager: { send: vi.fn().mockResolvedValue(''), isLiveAdmin: () => false },
+    });
+    router.register(h.command);
+    const chat = () =>
+      router.handleChat('eu', 'Chat: AABBCCDDEEFF0011, Player, (ALL) !requestadmin');
+    await chat();
+    vi.setSystemTime(Date.now() - 86_400_000);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect((await chat()).status).toBe('handled');
+    expect(h.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a successful delivery and cooldown when body cleanup rejects', async () => {
+    const h = harness();
+    const response = new Response('{}');
+    const reader = response.body!.getReader(); // A locked stream rejects cancel().
+    h.fetch.mockResolvedValueOnce(response);
+    const ctx = context();
+    await h.command.handler(ctx);
+    expect(ctx.reply).toHaveBeenCalledWith('Requested admins.');
+    await h.command.handler(context());
+    expect(h.fetch).toHaveBeenCalledOnce();
+    reader.releaseLock();
+  });
+
+  it('does not turn a stalled response cleanup into a delivery timeout', async () => {
+    vi.useFakeTimers();
+    const h = harness({ requestTimeoutMs: 100 });
+    h.fetch.mockResolvedValueOnce(
+      new Response(new ReadableStream({ cancel: () => new Promise(() => {}) })),
+    );
+    const ctx = context();
+    const task = h.command.handler(ctx);
+    await vi.advanceTimersByTimeAsync(101);
+    await task;
+    expect(ctx.reply).toHaveBeenCalledWith('Requested admins.');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('delivers server/player/message details and pings only opted-in server roles', async () => {
     const h = harness();
     const ctx = context('eu', ['Please', 'help', '-r', 'griefing']);
@@ -129,7 +203,7 @@ describe('requestadmin', () => {
       replied_user: false,
     });
     expect(payload.embeds[0]?.fields).toEqual([
-      { name: 'Server', value: 'EU #1 (eu)' },
+      { name: 'Server', value: 'EU \\#1 (eu)' },
       { name: 'Player', value: 'Player' },
       { name: 'PlayFab ID', value: ctx.playFabId },
       { name: 'Message', value: 'Please help -r griefing' },
@@ -181,7 +255,7 @@ describe('requestadmin', () => {
     expect(h.payload(1).allowed_mentions.roles).toEqual([NA_ROLE, GLOBAL_ROLE]);
     expect(h.fetch).toHaveBeenCalledTimes(2);
     h.advance(1);
-    await h.command.handler(context());
+    await h.command.handler(other);
     expect(h.fetch).toHaveBeenCalledTimes(3);
   });
 
@@ -300,11 +374,63 @@ describe('requestadmin', () => {
 
   it.each([0, -1, NaN, Infinity, 1.5, 2_147_483_648])('rejects invalid timing %s', (value) => {
     expect(() => harness({ cooldownMs: value })).toThrow(RangeError);
+    expect(() => harness({ playerCooldownMs: value })).toThrow(RangeError);
     expect(() => harness({ requestTimeoutMs: value })).toThrow(RangeError);
   });
 });
 
 describe('router registration', () => {
+  it.each([
+    ["he's hacking", "he's hacking"],
+    ["he's teamkilling, don't ignore", "he's teamkilling, don't ignore"],
+    ['hi\\', 'hi\\\\'],
+    ['"unclosed quote', '"unclosed quote'],
+  ])('delivers literal request text through the router: %s', async (input, expected) => {
+    const h = harness();
+    const router = new InGameCommandRouter({
+      config: { ingamePrefix: '!', servers: [{ id: 'eu', ingameCommands: ['requestadmin'] }] },
+      manager: { send: vi.fn().mockResolvedValue(''), isLiveAdmin: () => false },
+    });
+    router.register(h.command);
+    expect(
+      (
+        await router.handleChat(
+          'eu',
+          `Chat: AABBCCDDEEFF0011, Player, (ALL) !requestadmin ${input}`,
+        )
+      ).status,
+    ).toBe('handled');
+    expect(h.payload().embeds[0]?.fields[3]?.value).toBe(expected);
+  });
+
+  it('does not silently drop a second player using timeleft or requestadmin', async () => {
+    const h = harness();
+    const manager = { send: vi.fn().mockResolvedValue('60'), isLiveAdmin: () => false };
+    const router = new InGameCommandRouter({
+      config: {
+        ingamePrefix: '!',
+        servers: [{ id: 'eu', ingameCommands: ['timeleft', 'requestadmin'] }],
+      },
+      manager,
+      sayOptions: { burst: 100 },
+    });
+    registerUtilityCommands(router, manager, h.options);
+    const chat = (id: string, command: string) =>
+      router.handleChat('eu', `Chat: ${id}, Player, (ALL) !${command}`);
+    await chat('AABBCCDDEEFF0011', 'timeleft');
+    expect((await chat('BBBBCCDDEEFF0011', 'timeleft now')).status).toBe('handled');
+    expect(manager.send.mock.calls.filter((call) => call[1] === 'getmatchduration')).toHaveLength(
+      2,
+    );
+    await chat('AABBCCDDEEFF0011', 'requestadmin');
+    expect((await chat('BBBBCCDDEEFF0011', 'requestadmin')).status).toBe('handled');
+    expect(manager.send).toHaveBeenLastCalledWith(
+      'eu',
+      'say Please wait 60s before requesting admins again.',
+    );
+    expect(h.fetch).toHaveBeenCalledOnce();
+  });
+
   it('honors enablement, supports every legacy alias for non-admins, and throttles failed attempts', async () => {
     const h = harness();
     const manager = {
@@ -335,10 +461,10 @@ describe('router registration', () => {
     for (const alias of ['requestadmin', 'requestadmins', 'reqadmins', 'reqadmin', 'admincall']) {
       expect((await chat('eu', `${alias} "Help please" -r griefing`)).status).toBe('handled');
       expect(h.payload(h.fetch.mock.calls.length - 1).embeds[0]?.fields[3]?.value).toBe(
-        'Help please -r griefing',
+        '"Help please" -r griefing',
       );
       expect((await chat('eu', 'reqadmin')).status).toBe('throttled');
-      now += 60_000;
+      now += 300_000;
     }
     h.fetch.mockRejectedValueOnce(new Error('offline'));
     await chat('eu', 'admincall');

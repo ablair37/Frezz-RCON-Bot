@@ -7,13 +7,9 @@ export function createTimeleftCommand(
 ): InGameCommandDefinition {
   return {
     name: 'timeleft',
-    throttle: { refillIntervalMs: 5000 },
+    rawArgs: true,
+    throttle: { refillIntervalMs: 5000, scope: 'player' },
     async handler(context) {
-      if (context.args.length > 0) {
-        await context.reply('Usage: timeleft');
-        return;
-      }
-
       let message = 'Could not retrieve the remaining match time. Please try again later.';
       try {
         const duration = parseMatchDuration(

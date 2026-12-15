@@ -28,6 +28,11 @@ describe('sanitizeChatText', () => {
 });
 
 describe('escapeDiscordText', () => {
+  it('renders masked links and headings literally', () => {
+    expect(escapeDiscordText('[free admin](https://evil.example/x) # heading')).toBe(
+      '\\[free admin\\]\\(https://evil.example/x\\) \\# heading',
+    );
+  });
   it('escapes markdown, backslashes, backticks, and neutralizes mentions', () => {
     const raw =
       '**bold** _italic_ ~~strike~~ `code` ||spoiler|| > quote | pipe \\slash ' +
@@ -87,7 +92,7 @@ describe('formatChatMessage', () => {
         serverName: "Fred's Fights EU #1",
         isAdmin: false,
       }),
-    ).toBe("[Player] [say] Fred's Fights EU #1 (eu_1) Alice: hello everyone");
+    ).toBe("[Player] [say] Fred's Fights EU \\#1 (eu_1) Alice: hello everyone");
 
     const team = parseBroadcast(CHAT_FIXTURES.teamChannel);
     if (team.type !== 'chat') throw new Error('fixture must parse as chat');
@@ -97,7 +102,7 @@ describe('formatChatMessage', () => {
         serverName: 'NA #1',
         isAdmin: true,
       }),
-    ).toBe('[Admin] [team] NA #1 (na_1) Alice: flank left!');
+    ).toBe('[Admin] [team] NA \\#1 (na_1) Alice: flank left!');
 
     const admin = parseBroadcast(CHAT_FIXTURES.adminChannel);
     if (admin.type !== 'chat') throw new Error('fixture must parse as chat');
@@ -107,7 +112,7 @@ describe('formatChatMessage', () => {
         serverName: 'EU #1',
         isAdmin: true,
       }),
-    ).toContain('[Admin] [admin] EU #1 (eu_1) Alice:');
+    ).toContain('[Admin] [admin] EU \\#1 (eu_1) Alice:');
   });
 
   it('escapes markdown/mentions/control chars end to end from a parsed chat line', () => {
@@ -127,7 +132,7 @@ describe('formatChatMessage', () => {
       },
     );
 
-    expect(formatted).toContain('[Player] [say] EU #1 (eu_1)');
+    expect(formatted).toContain('[Player] [say] EU \\#1 (eu_1)');
     expect(formatted).toContain('\\*\\*@\u200Beveryone\\*\\*');
     expect(formatted).toContain('\\`x\\`');
     expect(formatted).toContain('@\u200Bhere');
@@ -146,7 +151,7 @@ describe('formatChatMessage', () => {
       { name: '', channel: 'ALL', message: '' },
       { serverId: 'eu_1', serverName: 'EU #1', isAdmin: false },
     );
-    expect(formatted).toBe('[Player] [say] EU #1 (eu_1) Unknown: ');
+    expect(formatted).toBe('[Player] [say] EU \\#1 (eu_1) Unknown: ');
   });
 
   it('truncates long messages to the configured content limit with an ellipsis', () => {
@@ -167,7 +172,7 @@ describe('formatChatMessage', () => {
 
     expect(formatted.length).toBeLessThanOrEqual(maxLength);
     expect(formatted.endsWith('…')).toBe(true);
-    expect(formatted.startsWith('[Admin] [say] EU #1 (eu_1) Alice: ')).toBe(true);
+    expect(formatted.startsWith('[Admin] [say] EU \\#1 (eu_1) Alice: ')).toBe(true);
     expect(hasControlChar(formatted)).toBe(false);
   });
 

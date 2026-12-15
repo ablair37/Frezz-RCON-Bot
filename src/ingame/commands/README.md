@@ -2,10 +2,14 @@
 
 `timeleft` sends `getmatchduration` through the manager and reports hours, minutes,
 and seconds. Failed or unparseable responses produce an explicit failure reply.
+Extra words are ignored, matching the legacy command.
 
 `requestadmin [message]` sends an admin-call webhook with the current server,
 player name, PlayFab ID, and optional message. Legacy aliases are `requestadmins`,
 `reqadmins`, `reqadmin`, and `admincall`.
+The message uses the router's opt-in raw argument mode: apostrophes, quotes, and
+backslashes are literal text. Controls and excess whitespace are normalized only
+for display, and Discord markdown (including masked links) is escaped.
 
 ## Registration
 
@@ -25,14 +29,21 @@ ready for that composition step, without starting Discord or RCON on import.
 
 - Successful admin calls impose a **60-second server-wide cooldown**, shared by
   all players and aliases. Override it with `cooldownMs` in the factory options.
+- A **five-minute per-player cooldown** (`playerCooldownMs`) also follows successful
+  delivery, so one player cannot repeatedly take the server's one-minute slot.
+  Player keys include the server and canonical PlayFab ID; expired entries are pruned.
 - An in-flight request reserves that server until delivery finishes or times out.
   Other servers remain independent.
-- Both commands have a five-second invocation throttle in the router. Failed
+- Both commands have a five-second **per-player** invocation throttle in the router.
+  One player's invocation does not silently discard a second player's command. Failed
   admin-call delivery can be retried after this throttle; it does not start the
   longer success cooldown.
+- Default router and delivery cooldown clocks use monotonic `performance.now()`;
+  wall-clock corrections do not extend cooldowns.
 - Resolution and HTTP delivery share a five-second deadline (`requestTimeoutMs`).
   Requests use Discord's `wait=true`; only a successful HTTP response produces
-  `Requested admins.` There are no automatic retries. A network timeout can have
+  `Requested admins.` Response-body cleanup is best-effort and cannot undo an
+  accepted delivery. There are no automatic retries. A network timeout can have
   an unknown delivery outcome, which the failure message explicitly acknowledges.
 - Roles with `receiveMentions: true` are pinged only on their configured servers
   (omitting `servers` applies globally; an empty array applies nowhere). No opted-in
