@@ -224,6 +224,7 @@ describe('admin management slash command registration', () => {
       'mute',
       'ping',
       'players',
+      'profile',
       'rcon',
       'removeadmin',
       'rename',
