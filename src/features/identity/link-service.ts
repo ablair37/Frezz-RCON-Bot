@@ -94,6 +94,11 @@ export interface BindAdminInput {
   linkedBy?: LinkSource;
   linkedByDiscordId?: string;
   force?: boolean;
+  /**
+   * Cancels the bind before it starts writing. The check runs inside each transaction attempt,
+   * so an abort rolls that attempt back; once a write has begun the attempt runs to its commit.
+   */
+  signal?: AbortSignal;
 }
 
 export interface BindAdminResult {
@@ -623,6 +628,8 @@ export function createPlayerLinkService(options: PlayerLinkServiceOptions = {}):
         const now = nowFn();
         const byPlayFab = await activeStore.findLinkByPlayFab(playFabId);
         const byDiscord = await activeStore.findLinkByDiscord(discordId);
+        // Last point before the first write: nothing below awaits until a write has started.
+        input.signal?.throwIfAborted();
 
         const replacedLinks: PlayerLink[] = [];
 

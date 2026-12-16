@@ -1,10 +1,17 @@
 import type { Logger } from 'pino';
+import type { PlayerLink } from '../../db/index.js';
+import {
+  LinkServiceError,
+  defaultPlayerLinkService,
+  type PlayerLinkService,
+} from '../identity/index.js';
 import { AdminActivityTracker, type RecoveryResult, type StopResult } from './activity.js';
 import type { PlaytimeReport, PlaytimeReportOptions } from './report.js';
 import { AdminPlaytimeReporter } from './reporter.js';
 import { createMongoAdminActivityStore, createMongoAdminRosterStore } from './stores.js';
 import type {
   AdminActivityStore,
+  AdminIdentityLinkOutcome,
   AdminManagerPort,
   AdminMutationAction,
   AdminMutationInput,
@@ -56,6 +63,8 @@ export interface AdminServiceOptions {
   rosterStore?: AdminRosterStore;
   activityStore?: AdminActivityStore;
   tracker?: AdminActivityTracker;
+  /** Canonical PlayFab <-> Discord link service for optional onboarding identities. */
+  linkService?: PlayerLinkService;
   now?: () => Date;
   logger?: Logger;
   /** Concurrency for global admin fan-out. Default: 5. */
@@ -88,14 +97,50 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function withPersistenceDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+interface MutateServerOptions {
+  binder?: OnboardingBinder;
+  attachIdentity?: boolean;
+}
+
+interface OnboardingBinder {
+  resolve(): Promise<AdminIdentityLinkOutcome>;
+  readonly outcome: AdminIdentityLinkOutcome | undefined;
+}
+
+function rosterDiscordFields(
+  action: AdminMutationAction,
+  normalized: NormalizedMutation,
+  identityLink: AdminIdentityLinkOutcome | undefined,
+): { discordId?: string; discordUsername?: string } {
+  if (action === 'remove') return {};
+  if (normalized.discordId !== undefined) {
+    if (identityLink?.ok !== true) return {};
+    return {
+      discordId: identityLink.discordId,
+      ...(identityLink.discordUsername !== undefined
+        ? { discordUsername: identityLink.discordUsername }
+        : {}),
+    };
+  }
+  return normalized.discordUsername !== undefined
+    ? { discordUsername: normalized.discordUsername }
+    : {};
+}
+
+function withPersistenceDeadline<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  operation = 'Admin roster write',
+  onTimeout?: (error: Error) => void,
+): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
       const error = new Error(
-        `Admin roster write timed out after ${timeoutMs}ms; its database outcome is unknown`,
+        `${operation} timed out after ${timeoutMs}ms; its database outcome is unknown`,
       );
       error.name = 'AdminPersistenceTimeoutError';
+      onTimeout?.(error);
       reject(error);
     }, timeoutMs);
   });
@@ -131,12 +176,15 @@ async function mapWithConcurrency<T, R>(
  *   cache or affects another server's result.
  * - Persists the durable roster only when RCON succeeded (attempting an inverse RCON command
  *   if the roster write fails), and keeps Discord/PlayFab identity fields separate.
+ * - Binds optional onboarding Discord identities through the canonical link service and reports
+ *   conflicts without force-replacing existing links.
  */
 export class AdminService {
   readonly manager: AdminManagerPort;
   readonly roster: AdminRosterStore;
   readonly activity: AdminActivityTracker;
   readonly reporter: AdminPlaytimeReporter;
+  private readonly linkService: PlayerLinkService;
   private readonly nowFn: () => Date;
   private readonly logger: Logger | undefined;
   private readonly concurrency: number;
@@ -146,6 +194,7 @@ export class AdminService {
   constructor(options: AdminServiceOptions) {
     this.manager = options.manager;
     this.roster = options.rosterStore ?? createMongoAdminRosterStore();
+    this.linkService = options.linkService ?? defaultPlayerLinkService;
     this.nowFn = options.now ?? (() => new Date());
     this.logger = options.logger;
     this.concurrency = options.concurrency ?? 5;
@@ -178,7 +227,11 @@ export class AdminService {
   async addAdmin(serverIdInput: string, input: AdminMutationInput): Promise<ServerAdminResult> {
     const serverId = requireServerId(serverIdInput);
     const normalized = normalizeMutationInput(input, this.nowFn());
-    return await this.mutateServer('add', serverId, normalized);
+    const binder = this.createOnboardingBinder(normalized);
+    return await this.mutateServer('add', serverId, normalized, {
+      ...(binder !== undefined ? { binder } : {}),
+      attachIdentity: true,
+    });
   }
 
   async removeAdmin(serverIdInput: string, input: AdminMutationInput): Promise<ServerAdminResult> {
@@ -223,6 +276,7 @@ export class AdminService {
     input: GlobalAdminInput,
   ): Promise<GlobalAdminResult> {
     const normalized = normalizeMutationInput(input, this.nowFn());
+    const binder = action === 'add' ? this.createOnboardingBinder(normalized) : undefined;
     let serverIds: string[];
     if (input.serverIds !== undefined) {
       const seen = new Set<string>();
@@ -242,7 +296,10 @@ export class AdminService {
       this.concurrency,
       async (serverId): Promise<ServerAdminResult> => {
         try {
-          return await this.mutateServer(action, serverId, normalized);
+          return await this.mutateServer(action, serverId, normalized, {
+            ...(binder !== undefined ? { binder } : {}),
+            attachIdentity: false,
+          });
         } catch (error) {
           return this.failureResult(
             action,
@@ -256,6 +313,7 @@ export class AdminService {
     );
     const succeeded = results.filter((result) => result.ok);
     const failed = results.filter((result) => !result.ok);
+    const identityLink = binder?.outcome;
     return {
       action,
       playFabId: normalized.playFabId,
@@ -263,6 +321,108 @@ export class AdminService {
       results,
       succeeded,
       failed,
+      ...(identityLink !== undefined ? { identityLink } : {}),
+    };
+  }
+
+  private createOnboardingBinder(normalized: NormalizedMutation): OnboardingBinder | undefined {
+    const { playFabId, discordId, discordUsername } = normalized;
+    if (discordId === undefined) return undefined;
+    let outcome: AdminIdentityLinkOutcome | undefined;
+    let pending: Promise<AdminIdentityLinkOutcome> | undefined;
+    const linked = (link: PlayerLink, created: boolean): AdminIdentityLinkOutcome => ({
+      ok: true,
+      playFabId: link.playFabId,
+      discordId: link.discordId,
+      ...(link.discordUsername !== undefined ? { discordUsername: link.discordUsername } : {}),
+      created,
+    });
+    const bind = async (signal: AbortSignal): Promise<AdminIdentityLinkOutcome> => {
+      try {
+        const bound = await this.linkService.bindAdmin({
+          playFabId,
+          discordId,
+          ...(discordUsername !== undefined ? { discordUsername } : {}),
+          linkedBy: 'onboarding',
+          ...(normalized.actor?.discordId !== undefined
+            ? { linkedByDiscordId: normalized.actor.discordId }
+            : {}),
+          signal,
+        });
+        return linked(bound.link, bound.created);
+      } catch (error) {
+        if (error instanceof LinkServiceError && error.code === 'PLAYFAB_CONFLICT') {
+          return {
+            ok: false,
+            playFabId,
+            discordId,
+            code: 'PLAYFAB_CONFLICT',
+            error: `PlayFab ID ${playFabId} is already linked to another Discord user; existing link preserved`,
+          };
+        }
+        if (error instanceof LinkServiceError && error.code === 'DISCORD_CONFLICT') {
+          return {
+            ok: false,
+            playFabId,
+            discordId,
+            code: 'DISCORD_CONFLICT',
+            error: `Discord user ${discordId} is already linked to another PlayFab ID; existing link preserved`,
+          };
+        }
+        // The deadline has already reported this bind and logs its late settlement.
+        if (signal.aborted) throw error;
+        this.logger?.warn({ err: error, playFabId, discordId }, 'Onboarding identity link failed');
+        return { ok: false, playFabId, discordId, code: 'LINK_FAILED', error: errorMessage(error) };
+      }
+    };
+    // The bind runs inside serialized admin turns (every server's turn for a global add), so it
+    // gets the same bound as a roster write. On timeout the bind is cancelled before it starts
+    // writing; a write already in flight may still commit, so the outcome is reported as unknown.
+    const run = async (): Promise<AdminIdentityLinkOutcome> => {
+      const controller = new AbortController();
+      const work = bind(controller.signal);
+      try {
+        outcome = await withPersistenceDeadline(
+          work,
+          this.persistenceTimeoutMs,
+          'Identity link',
+          (error) => controller.abort(error),
+        );
+      } catch (error) {
+        this.logger?.warn(
+          { err: error, playFabId, discordId },
+          'Onboarding identity link timed out',
+        );
+        void work.then(
+          (late) =>
+            this.logger?.warn(
+              { playFabId, discordId, identityLink: late },
+              'Onboarding identity link finished after its deadline',
+            ),
+          (lateError: unknown) =>
+            this.logger?.warn(
+              { err: lateError, playFabId, discordId },
+              'Onboarding identity link stopped after its deadline',
+            ),
+        );
+        outcome = {
+          ok: false,
+          playFabId,
+          discordId,
+          code: 'LINK_TIMEOUT',
+          error: `${errorMessage(error)}; check the player's link before retrying`,
+        };
+      }
+      return outcome;
+    };
+    return {
+      resolve: () => {
+        pending ??= run();
+        return pending;
+      },
+      get outcome() {
+        return outcome;
+      },
     };
   }
 
@@ -270,13 +430,14 @@ export class AdminService {
     action: AdminMutationAction,
     serverId: string,
     normalized: NormalizedMutation,
+    options: MutateServerOptions = {},
   ): Promise<ServerAdminResult> {
     // Single-server and global requests share this queue. Keep persistence, compensation,
     // cache updates and activity in the same turn as RCON so an older completion cannot
     // overwrite a newer decision. Inputs have already been normalized by the public methods.
     const key = JSON.stringify([serverId, normalized.playFabId]);
     const previous = this.mutationTails.get(key) ?? Promise.resolve();
-    const task = previous.then(() => this.mutateServerNow(action, serverId, normalized));
+    const task = previous.then(() => this.mutateServerNow(action, serverId, normalized, options));
     // A rejected mutation must still release the next request, without hiding its own error.
     const tail = task.then(
       () => {},
@@ -294,6 +455,7 @@ export class AdminService {
     action: AdminMutationAction,
     serverId: string,
     normalized: NormalizedMutation,
+    options: MutateServerOptions,
   ): Promise<ServerAdminResult> {
     const server = this.manager.getServer(serverId);
     if (!server) {
@@ -344,13 +506,18 @@ export class AdminService {
       );
     }
 
+    let identityLink: AdminIdentityLinkOutcome | undefined;
+    if (action === 'add' && options.binder !== undefined) {
+      identityLink = await options.binder.resolve();
+    }
+
     // The confirmed game removal wins immediately; a slow database or failed rollback must
     // never keep granting cached permissions to an admin who has already been removed.
     if (action === 'remove') this.manager.setLiveAdmin(serverId, normalized.playFabId, false);
 
     try {
       await withPersistenceDeadline(
-        this.persistRoster(action, serverId, server, normalized),
+        this.persistRoster(action, serverId, server, normalized, identityLink),
         this.persistenceTimeoutMs,
       );
     } catch (error) {
@@ -392,6 +559,7 @@ export class AdminService {
           response.trim(),
         ),
         rolledBack,
+        ...(options.attachIdentity === true && identityLink !== undefined ? { identityLink } : {}),
       };
     }
 
@@ -405,6 +573,7 @@ export class AdminService {
       playFabId: normalized.playFabId,
       ok: true,
       response: response.trim(),
+      ...(options.attachIdentity === true && identityLink !== undefined ? { identityLink } : {}),
     };
   }
 
@@ -413,6 +582,7 @@ export class AdminService {
     serverId: string,
     server: AdminServerConnectionLike,
     normalized: NormalizedMutation,
+    identityLink: AdminIdentityLinkOutcome | undefined,
   ): Promise<void> {
     if (action === 'remove') {
       await this.roster.remove(serverId, normalized.playFabId);
@@ -420,14 +590,12 @@ export class AdminService {
     }
     const onlineName = server.getOnlinePlayer?.(normalized.playFabId)?.name;
     const adminName = normalized.adminName ?? optionalTrimmed(onlineName);
+    const discordFields = rosterDiscordFields(action, normalized, identityLink);
     await this.roster.upsert({
       playFabId: normalized.playFabId,
       serverId,
       ...(adminName !== undefined ? { adminName } : {}),
-      ...(normalized.discordId !== undefined ? { discordId: normalized.discordId } : {}),
-      ...(normalized.discordUsername !== undefined
-        ? { discordUsername: normalized.discordUsername }
-        : {}),
+      ...discordFields,
       ...(normalized.actor !== undefined ? { addedBy: normalized.actor } : {}),
       addedAt: normalized.now,
       updatedAt: normalized.now,
