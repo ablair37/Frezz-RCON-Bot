@@ -218,6 +218,7 @@ describe('ban escalation decisions', () => {
     expect(await h.store.get(row.id)).toMatchObject({
       status: 'approved',
       reviewerId: HEAD.id,
+      processingAt: new Date(NOW),
       active: false,
     });
     expect(h.update).toHaveBeenCalledTimes(1);
@@ -284,7 +285,10 @@ describe('ban escalation decisions', () => {
   it('never replays uncertain dispatches, even after expiry', async () => {
     const h = harness();
     const row = await h.submit();
-    h.apply.mockRejectedValue(new Error('ambiguous timeout'));
+    h.apply.mockImplementation((_request, _reviewer, attempt) => {
+      attempt?.onDispatch();
+      return Promise.reject(new Error('ambiguous timeout'));
+    });
     await h.service.review(row.id, HEAD, NOTICE, true);
     expect(await h.store.get(row.id)).toMatchObject({ status: 'unknown', active: true });
     h.advance(86400000);
@@ -292,6 +296,50 @@ describe('ban escalation decisions', () => {
     await h.service.review(row.id, HEAD, NOTICE, true);
     expect(h.apply).toHaveBeenCalledTimes(1);
     expect((await h.store.get(row.id))?.active).toBe(true);
+  });
+  it('records a pre-dispatch exception as failed and releases the active request', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.apply.mockRejectedValue(new Error('policy unavailable'));
+    await h.service.review(row.id, HEAD, NOTICE, true);
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'failed', active: false });
+    await expect(h.submit()).resolves.toMatchObject({ status: 'pending' });
+  });
+  it('preserves an owner resolution when the final result loses the race', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.apply.mockImplementation(async () => {
+      await h.store.transition(row.id, 'processing', { status: 'resolved', active: false });
+      return { status: 'approved', detail: 'Applied' };
+    });
+    expect(await h.service.review(row.id, HEAD, NOTICE, true)).toContain('resolved');
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'resolved', active: false });
+    expect(h.update).not.toHaveBeenCalled();
+  });
+  it('aborts an executor that outlives the outer deadline before dispatch', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const row = await h.submit();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const dispatch = vi.fn();
+    h.apply.mockImplementation(async (_request, _reviewer, attempt) => {
+      await gate;
+      attempt?.signal.throwIfAborted();
+      attempt?.onDispatch();
+      dispatch();
+      return { status: 'approved', detail: 'sent' };
+    });
+    const review = h.service.review(row.id, HEAD, NOTICE, true);
+    await vi.advanceTimersByTimeAsync(60001);
+    await review;
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'failed', active: false });
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(h.apply.mock.calls[0]?.[2]?.signal.aborted).toBe(true);
   });
   it('expires unreviewed requests without applying anything', async () => {
     const h = harness();
@@ -403,7 +451,7 @@ describe('escalation moderation pipeline', () => {
     const send = vi
       .fn<Parameters<typeof createEscalationExecutor>[0]['manager']['send']>()
       .mockResolvedValueOnce(`${PLAYER}, 30`)
-      .mockResolvedValueOnce('OK')
+      .mockResolvedValueOnce('Command processed successfully.')
       .mockResolvedValue(`${PLAYER}, 120`);
     const state = { connected: true, serverName: 'EU' } as ServerLiveState;
     const apply = createEscalationExecutor({
@@ -412,7 +460,18 @@ describe('escalation moderation pipeline', () => {
       punishments,
       store: h.store,
     });
-    return { ...h, row, events, persisted, moderationStore, punishments, send, state, apply };
+    return {
+      ...h,
+      row,
+      events,
+      persisted,
+      moderationStore,
+      punishments,
+      send,
+      state,
+      apply,
+      policy,
+    };
   }
   it('uses real policy overrides and punishment attribution, with no unban command', async () => {
     const h = await executorHarness();
@@ -434,6 +493,18 @@ describe('escalation moderation pipeline', () => {
       'banlist',
     ]);
   });
+  it.each([
+    ['a\u202Eb\u200Bc\u0085d\u2028e|f', 'a b c d e f'],
+    ['a'.repeat(249) + '😀z', 'a'.repeat(249) + '😀'],
+  ])(
+    'sanitizes escalation wire reasons without splitting Unicode: %j',
+    async (reason, expected) => {
+      const h = await executorHarness();
+      expect((await h.apply({ ...h.row, reason }, HEAD)).status).toBe('approved');
+      expect(h.send.mock.calls[1]?.[1]).toBe(`ban ${PLAYER} 120 ${expected}`);
+      expect(h.persisted[0]?.reason).toBe(reason);
+    },
+  );
   it('does not dispatch when the server is offline or the ban ended', async () => {
     const h = await executorHarness();
     const offline = createEscalationExecutor({
@@ -448,12 +519,21 @@ describe('escalation moderation pipeline', () => {
     expect((await h.apply(h.row, HEAD)).status).toBe('failed');
     expect(h.send).toHaveBeenCalledTimes(1);
   });
+  it('classifies the acknowledgement line without treating echoed reason text as rejection', async () => {
+    const h = await executorHarness();
+    h.send
+      .mockReset()
+      .mockResolvedValueOnce(`${PLAYER}, 30`)
+      .mockResolvedValueOnce('Command processed successfully.\nReason: invalid behavior')
+      .mockResolvedValue(`${PLAYER}, 120`);
+    expect((await h.apply(h.row, HEAD)).status).toBe('approved');
+  });
   it('verifies permanent extensions and records the permanent override', async () => {
     const h = await executorHarness();
     h.send
       .mockReset()
       .mockResolvedValueOnce(`${PLAYER}, 30`)
-      .mockResolvedValueOnce('OK')
+      .mockResolvedValueOnce('Command processed successfully.')
       .mockResolvedValue(`${PLAYER}, 0`);
     expect((await h.apply({ ...h.row, requestedMinutes: 0 }, HEAD)).status).toBe('approved');
     expect(h.persisted[0]).toMatchObject({ durationMinutes: 0, admin: { discordId: HEAD.id } });
@@ -474,7 +554,7 @@ describe('escalation moderation pipeline', () => {
     h.send
       .mockReset()
       .mockResolvedValueOnce(`${PLAYER}, 30`)
-      .mockResolvedValueOnce('OK')
+      .mockResolvedValueOnce('Command processed successfully.')
       .mockResolvedValue(`${PLAYER}, 30`);
     expect(
       (await h.apply({ ...h.row, id: '00000000-0000-4000-8000-000000000001' }, HEAD)).status,
@@ -494,7 +574,7 @@ describe('escalation moderation pipeline', () => {
     async (failure) => {
       const h = await executorHarness();
       h.send.mockReset().mockResolvedValueOnce(`${PLAYER}, 30`);
-      if (failure === 'readback') h.send.mockResolvedValueOnce('OK');
+      if (failure === 'readback') h.send.mockResolvedValueOnce('Command processed successfully.');
       h.send.mockRejectedValueOnce(new Error('RCON timeout'));
       expect((await h.apply(h.row, HEAD)).status).toBe('unknown');
       const event = {
@@ -516,28 +596,107 @@ describe('escalation moderation pipeline', () => {
       expect(h.persisted).toHaveLength(1);
     },
   );
-  it('cancels its expectation only when the extension is explicitly rejected', async () => {
+  it.each(['Error: denied', 'Command not processed successfully'])(
+    'cancels its expectation after explicit rejection %s',
+    async (reply) => {
+      const h = await executorHarness();
+      h.send.mockReset().mockResolvedValueOnce(`${PLAYER}, 30`).mockResolvedValueOnce(reply);
+      expect((await h.apply(h.row, HEAD)).status).toBe('failed');
+      expect(
+        (
+          await h.punishments.handlePunishmentBroadcast('eu', {
+            type: 'punishment',
+            action: 'ban',
+            adminId: 'RCON',
+            adminName: 'RCON',
+            targetId: PLAYER,
+            targetName: 'Player',
+            durationMinutes: 60,
+            reason: null,
+            raw: 'independent action',
+          })
+        ).suppressed,
+      ).toBe(false);
+    },
+  );
+  it.each(['OK', '', 'unrecognized reply'])(
+    'keeps an unrecognized acknowledgement %j unknown even if readback would match',
+    async (reply) => {
+      const h = await executorHarness();
+      h.send
+        .mockReset()
+        .mockResolvedValueOnce(`${PLAYER}, 30`)
+        .mockResolvedValueOnce(reply)
+        .mockResolvedValue(`${PLAYER}, 120`);
+      expect((await h.apply(h.row, HEAD)).status).toBe('unknown');
+      expect(h.send).toHaveBeenCalledTimes(2);
+      expect(h.persisted).toEqual([]);
+    },
+  );
+  it.each(['authorize', 'latestAction', 'echo'] as const)(
+    'returns failed for a pre-dispatch %s exception',
+    async (stage) => {
+      const h = await executorHarness();
+      if (stage === 'authorize')
+        vi.spyOn(h.policy, 'authorize').mockRejectedValue(new Error('down'));
+      if (stage === 'latestAction') h.store.latestAction.mockRejectedValue(new Error('down'));
+      if (stage === 'echo')
+        vi.spyOn(h.punishments, 'registerCancellableExpectedEcho').mockImplementation(() => {
+          throw new Error('down');
+        });
+      expect((await h.apply(h.row, HEAD)).status).toBe('failed');
+      expect(h.send.mock.calls.map((call) => call[1])).toEqual(['banlist']);
+      expect(h.persisted).toEqual([]);
+    },
+  );
+  it('allows admission within the policy deadline even when it exceeds five seconds', async () => {
+    vi.useFakeTimers();
     const h = await executorHarness();
-    h.send
-      .mockReset()
-      .mockResolvedValueOnce(`${PLAYER}, 30`)
-      .mockResolvedValueOnce('Error: denied');
-    expect((await h.apply(h.row, HEAD)).status).toBe('failed');
-    expect(
-      (
-        await h.punishments.handlePunishmentBroadcast('eu', {
-          type: 'punishment',
-          action: 'ban',
-          adminId: 'RCON',
-          adminName: 'RCON',
-          targetId: PLAYER,
-          targetName: 'Player',
-          durationMinutes: 60,
-          reason: null,
-          raw: 'independent action',
-        })
-      ).suppressed,
-    ).toBe(false);
+    h.getRoleIds.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 8000));
+      return [HEAD_ROLE];
+    });
+    const apply = h.apply(h.row, HEAD);
+    await vi.advanceTimersByTimeAsync(8001);
+    expect((await apply).status).toBe('approved');
+    expect(h.events).toHaveLength(1);
+    expect(h.persisted).toHaveLength(1);
+  });
+  it('uses the policy admission deadline and never sends after late admission completes', async () => {
+    vi.useFakeTimers();
+    const h = await executorHarness();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.getRoleIds.mockImplementation(async () => {
+      await gate;
+      return [HEAD_ROLE];
+    });
+    const apply = h.apply(h.row, HEAD);
+    await vi.advanceTimersByTimeAsync(15001);
+    expect((await apply).status).toBe('failed');
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.send.mock.calls.map((call) => call[1])).toEqual(['banlist']);
+  });
+  it('checks cancellation again after authorization and before registering an echo', async () => {
+    const h = await executorHarness();
+    const abort = new AbortController();
+    const authorize = h.policy.authorize.bind(h.policy);
+    vi.spyOn(h.policy, 'authorize').mockImplementation(async (input) => {
+      const result = await authorize(input);
+      abort.abort();
+      return result;
+    });
+    const register = vi.spyOn(h.punishments, 'registerCancellableExpectedEcho');
+    const onDispatch = vi.fn();
+    expect((await h.apply(h.row, HEAD, { signal: abort.signal, onDispatch })).status).toBe(
+      'failed',
+    );
+    expect(register).not.toHaveBeenCalled();
+    expect(onDispatch).not.toHaveBeenCalled();
+    expect(h.send.mock.calls.map((call) => call[1])).toEqual(['banlist']);
   });
   it('cancels only its own expected echo after a rejected dispatch', async () => {
     const h = await executorHarness();

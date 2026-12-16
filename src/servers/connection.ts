@@ -14,10 +14,11 @@ import {
   type SendOptions,
 } from '../rcon/index.js';
 import {
+  DEFAULT_ADMIN_LIST_MAX_SINGLE_PACKET_BYTES,
   isAliveFailureResponse,
   isListenFailureResponse,
   normalizePlayerId,
-  parseAdminList,
+  parseAdminListResponse,
 } from './parsers.js';
 import {
   LISTEN_CHANNELS,
@@ -32,6 +33,10 @@ import {
 } from './types.js';
 
 export const DEFAULT_REFRESH_INTERVAL_MS = 30_000;
+export const DEFAULT_ADMIN_REFRESH_RETRY_MS = 5_000;
+export const DEFAULT_ADMIN_STALE_ALERT_FAILURES = 3;
+export const DEFAULT_ADMIN_STALE_ALERT_AFTER_MS = 60_000;
+export const DEFAULT_ADMIN_ERROR_LOG_INTERVAL_MS = 60_000;
 
 const DEFAULT_TIMERS: TimerScheduler = {
   now: () => Date.now(),
@@ -60,6 +65,12 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
   private readonly timers: TimerScheduler;
   private readonly client: RconClientLike;
   private readonly refreshIntervalMs: number;
+  private readonly adminRefreshRetryMs: number;
+  private readonly adminListMultiPacket: boolean;
+  private readonly adminListMaxSinglePacketBytes: number | null;
+  private readonly adminStaleAlertFailures: number;
+  private readonly adminStaleAlertAfterMs: number;
+  private readonly adminErrorLogIntervalMs: number;
   private readonly keepaliveEnabled: boolean;
   private readonly pingRoleIds: readonly string[];
 
@@ -80,6 +91,13 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
   private adminsInitialized = false;
   private adminsKnown = false;
   private adminsRefreshedAt: Date | null = null;
+  private pendingEmptyAdminConfirmation = false;
+  private adminListFailureCount = 0;
+  private adminListStaleSince: Date | null = null;
+  private adminListStaleAlertSent = false;
+  private lastAdminErrorMessage: string | null = null;
+  private lastAdminErrorLogAtMs: number | null = null;
+  private suppressedAdminErrorLogs = 0;
   private subscribedChannels = new Set<ListenChannel>();
 
   private lastConnectedAt: Date | null = null;
@@ -90,7 +108,8 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
 
   private downTimer: NodeJS.Timeout | null = null;
   private refreshInterval: NodeJS.Timeout | null = null;
-  private refreshInFlight: Promise<void> | null = null;
+  private adminRetryTimer: NodeJS.Timeout | null = null;
+  private refreshInFlight: { gen: number; promise: Promise<void> } | null = null;
   private refreshQueued = false;
   private periodicTickInFlight = false;
 
@@ -106,6 +125,22 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     this.logger = options.logger?.child({ serverId: options.config.id });
     this.timers = options.timers ?? DEFAULT_TIMERS;
     this.refreshIntervalMs = options.refreshIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS;
+    this.adminRefreshRetryMs =
+      options.adminRefreshRetryMs ??
+      (this.refreshIntervalMs > 0
+        ? Math.min(DEFAULT_ADMIN_REFRESH_RETRY_MS, this.refreshIntervalMs)
+        : 0);
+    this.adminListMultiPacket = options.adminListMultiPacket ?? false;
+    this.adminListMaxSinglePacketBytes =
+      options.adminListMaxSinglePacketBytes === undefined
+        ? DEFAULT_ADMIN_LIST_MAX_SINGLE_PACKET_BYTES
+        : options.adminListMaxSinglePacketBytes;
+    this.adminStaleAlertFailures =
+      options.adminStaleAlertFailures ?? DEFAULT_ADMIN_STALE_ALERT_FAILURES;
+    this.adminStaleAlertAfterMs =
+      options.adminStaleAlertAfterMs ?? DEFAULT_ADMIN_STALE_ALERT_AFTER_MS;
+    this.adminErrorLogIntervalMs =
+      options.adminErrorLogIntervalMs ?? DEFAULT_ADMIN_ERROR_LOG_INTERVAL_MS;
     this.keepaliveEnabled = options.keepaliveEnabled ?? true;
 
     const configuredPings = options.config.serverDown.pingRoles;
@@ -290,6 +325,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
 
     this.clearDownTimer();
     this.clearRefreshInterval();
+    this.clearAdminRetryTimer();
 
     this.client.off('authenticated', this.onAuthenticatedBound);
     this.client.off('disconnect', this.onDisconnectBound);
@@ -305,6 +341,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     this.players.clear();
     this.adminsKnown = false;
     this.adminsRefreshedAt = null;
+    this.resetAdminStaleTracking();
     this.refreshQueued = false;
 
     try {
@@ -322,11 +359,12 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     if (this.stopping || !this.connected) {
       return Promise.resolve();
     }
-    if (this.refreshInFlight) {
-      return this.refreshInFlight;
-    }
     const gen = this.authGeneration;
-    const promise = (async () => {
+    if (this.refreshInFlight && this.refreshInFlight.gen === gen) {
+      return this.refreshInFlight.promise;
+    }
+    const entry: { gen: number; promise: Promise<void> } = { gen, promise: Promise.resolve() };
+    entry.promise = (async () => {
       try {
         do {
           this.refreshQueued = false;
@@ -338,11 +376,13 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
           this.connected
         );
       } finally {
-        this.refreshInFlight = null;
+        if (this.refreshInFlight === entry) {
+          this.refreshInFlight = null;
+        }
       }
     })();
-    this.refreshInFlight = promise;
-    return promise;
+    this.refreshInFlight = entry;
+    return entry.promise;
   }
 
   /**
@@ -353,7 +393,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     if (this.stopping || !this.connected) {
       return;
     }
-    if (this.refreshInFlight) {
+    if (this.refreshInFlight && this.refreshInFlight.gen === this.authGeneration) {
       this.refreshQueued = true;
       return;
     }
@@ -370,9 +410,11 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     this.hasConnectedOnce = true;
     this.connected = true;
     this.subscribedChannels.clear();
+    this.clearAdminRetryTimer();
     this.players.clear();
     this.adminsKnown = false;
     this.adminsRefreshedAt = null;
+    this.resetAdminConnectionTracking();
     this.refreshQueued = false;
 
     const now = new Date(this.timers.now());
@@ -428,6 +470,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
 
     this.authGeneration += 1;
     this.clearRefreshInterval();
+    this.clearAdminRetryTimer();
     this.subscribedChannels.clear();
 
     const wasConnected = this.connected;
@@ -440,6 +483,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     // the first successful adminlist refresh on the new connection.
     this.adminsKnown = false;
     this.adminsRefreshedAt = null;
+    this.resetAdminConnectionTracking();
     this.refreshQueued = false;
 
     this.logger?.warn({ reason, wasConnected }, 'Disconnected from RCON server');
@@ -586,13 +630,45 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
 
     // 3. Admin list (and emit diff for downstream admin-list guard)
     try {
-      const adminsRaw = await this.client.send('adminlist');
+      const adminsRaw = this.adminListMultiPacket
+        ? await this.client.send('adminlist', { multiPacket: true })
+        : await this.client.send('adminlist');
       if (this.stopping || gen !== this.authGeneration) return;
-      const nextAdmins = parseAdminList(adminsRaw);
+      const parsedAdmins = parseAdminListResponse(adminsRaw, {
+        maxSinglePacketBytes: this.adminListMultiPacket ? null : this.adminListMaxSinglePacketBytes,
+      });
+      if (!parsedAdmins.ok) {
+        throw new Error(parsedAdmins.error);
+      }
+      const nextAdmins = parsedAdmins.admins;
+      const needsEmptyConfirmation =
+        nextAdmins.size === 0 && (!this.adminsInitialized || this.admins.size > 0);
+      if (needsEmptyConfirmation && !this.pendingEmptyAdminConfirmation) {
+        // Never trust a single empty reply to establish the first baseline or wipe a
+        // previously populated admin set; require a second consecutive empty reply.
+        this.pendingEmptyAdminConfirmation = true;
+        this.adminsKnown = false;
+        const nowMs = this.timers.now();
+        this.adminListStaleSince ??= new Date(nowMs);
+        this.logger?.warn(
+          { initialized: this.adminsInitialized },
+          'Received unconfirmed empty adminlist notice; keeping admin state unknown until confirmed',
+        );
+        if (this.connected) {
+          this.scheduleAdminRefreshRetry(gen);
+        }
+        return;
+      }
+
+      const wasAdminsKnown = this.adminsKnown;
+      const wasAlerted = this.adminListStaleAlertSent;
+      const previousStaleSince = this.adminListStaleSince;
       const previousAdmins = this.admins;
       this.admins = nextAdmins;
       this.adminsKnown = true;
       this.adminsRefreshedAt = new Date(this.timers.now());
+      this.clearAdminRetryTimer();
+      this.resetAdminStaleTracking();
 
       if (this.adminsInitialized) {
         const added: string[] = [];
@@ -616,9 +692,33 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
       } else {
         this.adminsInitialized = true;
       }
+
+      if (!wasAdminsKnown) {
+        this.emitSafe('adminListRecovered', {
+          serverId: this.config.id,
+          serverName: this.config.name,
+          wasAlerted,
+          staleSince: previousStaleSince,
+          admins: new Set(nextAdmins),
+        });
+      }
     } catch (err) {
+      if (this.stopping || gen !== this.authGeneration) return;
+      // Preserve last trusted admins for later reconciliation, but mark state unknown/stale
+      // without emitting synthetic removals or advancing adminsRefreshedAt.
+      this.pendingEmptyAdminConfirmation = false;
+      this.adminsKnown = false;
       const error = err instanceof Error ? err : new Error(String(err));
-      this.reportError(error, 'refresh:adminlist');
+      const nowMs = this.timers.now();
+      if (!(error instanceof RconDisconnectedError) && this.connected) {
+        this.adminListFailureCount += 1;
+        this.adminListStaleSince ??= new Date(nowMs);
+        this.reportAdminListError(error, nowMs);
+        this.maybeEmitAdminListStale(error.message, nowMs);
+        this.scheduleAdminRefreshRetry(gen);
+      } else {
+        this.reportError(error, 'refresh:adminlist');
+      }
     }
   }
 
@@ -791,6 +891,114 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
       this.timers.clearTimeout(this.downTimer);
       this.downTimer = null;
     }
+  }
+
+  private scheduleAdminRefreshRetry(gen: number): void {
+    if (this.adminRefreshRetryMs <= 0 || this.stopping || this.adminRetryTimer !== null) {
+      return;
+    }
+    this.adminRetryTimer = this.timers.setTimeout(() => {
+      this.adminRetryTimer = null;
+      if (this.stopping || gen !== this.authGeneration || !this.connected || this.adminsKnown) {
+        return;
+      }
+      void this.refreshState();
+    }, this.adminRefreshRetryMs);
+  }
+
+  private clearAdminRetryTimer(): void {
+    if (this.adminRetryTimer !== null) {
+      this.timers.clearTimeout(this.adminRetryTimer);
+      this.adminRetryTimer = null;
+    }
+  }
+
+  private resetAdminStaleTracking(): void {
+    this.resetAdminConnectionTracking();
+    this.adminListStaleSince = null;
+    this.adminListStaleAlertSent = false;
+  }
+
+  /**
+   * Per-connection reset for disconnect/re-auth. The stale episode (`adminListStaleSince`,
+   * `adminListStaleAlertSent`) survives, so the first good refresh on the new connection sends
+   * the recovered notice and a flapping server does not ping again for the same episode.
+   */
+  private resetAdminConnectionTracking(): void {
+    this.pendingEmptyAdminConfirmation = false;
+    this.adminListFailureCount = 0;
+    this.lastAdminErrorMessage = null;
+    this.lastAdminErrorLogAtMs = null;
+    this.suppressedAdminErrorLogs = 0;
+  }
+
+  private reportAdminListError(error: Error, nowMs: number): void {
+    const shouldLog =
+      this.lastAdminErrorLogAtMs === null ||
+      error.message !== this.lastAdminErrorMessage ||
+      this.adminErrorLogIntervalMs <= 0 ||
+      nowMs - this.lastAdminErrorLogAtMs >= this.adminErrorLogIntervalMs;
+
+    if (shouldLog) {
+      this.logger?.error(
+        {
+          err: error,
+          context: 'refresh:adminlist',
+          consecutiveFailures: this.adminListFailureCount,
+          suppressedLogs: this.suppressedAdminErrorLogs,
+        },
+        'Server connection error',
+      );
+      this.lastAdminErrorMessage = error.message;
+      this.lastAdminErrorLogAtMs = nowMs;
+      this.suppressedAdminErrorLogs = 0;
+    } else {
+      this.suppressedAdminErrorLogs += 1;
+    }
+
+    this.emitErrorSafe({
+      serverId: this.config.id,
+      serverName: this.config.name,
+      error,
+      context: 'refresh:adminlist',
+    });
+  }
+
+  private maybeEmitAdminListStale(lastError: string, nowMs: number): void {
+    if (this.adminListStaleAlertSent || !this.adminListStaleSince) {
+      return;
+    }
+    const hitCount =
+      this.adminStaleAlertFailures > 0 &&
+      this.adminListFailureCount >= this.adminStaleAlertFailures;
+    const hitElapsed =
+      this.adminStaleAlertAfterMs > 0 &&
+      nowMs - this.adminListStaleSince.getTime() >= this.adminStaleAlertAfterMs;
+    if (!hitCount && !hitElapsed) {
+      return;
+    }
+    this.adminListStaleAlertSent = true;
+    this.logger?.error(
+      {
+        consecutiveFailures: this.adminListFailureCount,
+        staleSince: this.adminListStaleSince.toISOString(),
+        lastError,
+      },
+      'Admin list remained stale; emitting operator alert',
+    );
+    this.emitSafe('adminListStale', {
+      serverId: this.config.id,
+      serverName: this.config.name,
+      staleSince: this.adminListStaleSince,
+      consecutiveFailures: this.adminListFailureCount,
+      lastError,
+      channelId:
+        this.config.logChannels.audit ??
+        this.config.logChannels.punishments ??
+        this.config.serverDown.channel ??
+        null,
+      pingRoleIds: this.pingRoleIds,
+    });
   }
 
   private reportError(error: Error, context: string): void {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { sanitizeRconFreeText } from '../rcon/text.js';
 import { snowflake } from './env.js';
 
 /*
@@ -254,16 +255,40 @@ const role = z.strictObject({
   servers: z.array(z.string()).optional(),
 });
 
-const timezone = z.string().refine((tz) => {
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
-}, 'must be an IANA time zone such as "UTC" or "America/New_York"');
-
 const nonNegativeInt = z.number().int().nonnegative();
+
+export const MAX_ANNOUNCEMENT_LENGTH = 200;
+/** One day maximum; stays well below Node's 32-bit `setTimeout` limit (35,791 min). */
+export const MAX_ANNOUNCEMENT_INTERVAL_MINUTES = 1440;
+export const MAX_ANNOUNCEMENT_MESSAGES = 50;
+
+const announcementTextSchema = z.string().superRefine((value, ctx) => {
+  const cleaned = sanitizeRconFreeText(value, MAX_ANNOUNCEMENT_LENGTH + 1);
+  if (cleaned.length === 0) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'must contain at least one non-delimiter RCON character',
+    });
+    return;
+  }
+  if (Array.from(cleaned).length > MAX_ANNOUNCEMENT_LENGTH) {
+    ctx.addIssue({
+      code: 'custom',
+      message: `cannot exceed ${MAX_ANNOUNCEMENT_LENGTH} characters after RCON sanitization`,
+    });
+  }
+});
+
+const serverAnnouncementsSchema = z.strictObject({
+  enabled: z.boolean().default(false),
+  intervalMinutes: positiveInt.max(MAX_ANNOUNCEMENT_INTERVAL_MINUTES).default(15),
+  order: z.enum(['sequential', 'random']).default('sequential'),
+  messages: z.array(announcementTextSchema).max(MAX_ANNOUNCEMENT_MESSAGES).default([]),
+  /** Optional welcome message (`{player}` substitutes up to 32 chars; rendered line is capped to 200 chars at send time). */
+  onJoin: announcementTextSchema.optional(),
+  onMatchStart: announcementTextSchema.optional(),
+  sendWhenEmpty: z.boolean().default(false),
+});
 
 const adminGuardServerSchema = z.strictObject({
   /** Explicit role IDs to ping; omit to use `discord.roles[].receiveMentions`. */
@@ -314,7 +339,6 @@ const serverSchema = z.strictObject({
       kickOnlineOnEnable: z.boolean().default(true),
     })
     .prefault({}),
-  punishments: z.strictObject({ save: z.boolean().default(true) }).prefault({}),
   killstreaks: z
     .strictObject({
       enabled: z.boolean().default(false),
@@ -328,6 +352,12 @@ const serverSchema = z.strictObject({
       updateIntervalSeconds: positiveInt.default(60),
       showPlayerList: z.boolean().default(true),
       hideIpPort: z.boolean().default(false),
+      /**
+       * Optional ISO 3166-1 alpha-2 country code (e.g. "US") shown as a flag in the status embed.
+       * Semantically validated by the status feature: an invalid code shows no flag and logs a
+       * configuration warning instead of failing startup.
+       */
+      country: z.string().optional(),
     })
     .prefault({}),
 
@@ -347,6 +377,9 @@ const serverSchema = z.strictObject({
       path: ['maps'],
     }),
 
+  /** Optional scheduled announcements / rotating MOTD; absent means disabled defaults in `src/features/announcements/`. */
+  announcements: serverAnnouncementsSchema.optional(),
+
   serverDown: z
     .strictObject({
       afterMinutes: positiveInt.default(5),
@@ -354,8 +387,6 @@ const serverSchema = z.strictObject({
       pingRoles: z.array(snowflake).default([]),
     })
     .prefault({}),
-
-  stats: z.strictObject({ adminActionChannel: snowflake.optional() }).prefault({}),
 
   logChannels: z
     .strictObject({
@@ -389,7 +420,6 @@ export const configSchema = z
       ownerId: snowflake.optional(),
       roles: z.array(role).default([]),
     }),
-    timezone: timezone.default('UTC'),
     ingamePrefix: z.string().min(1).max(3).default('!'),
     syncServerPunishments: z.boolean().default(false),
     adminListSaving: z.strictObject({ rollbackAdmins: z.boolean().default(false) }).prefault({}),
@@ -485,5 +515,6 @@ export type ServerFileConfig = FileConfig['servers'][number];
 export type ThresholdStep = z.infer<typeof thresholdStep>;
 export type BanLimitsConfig = FileConfig['banLimits'];
 export type ServerBanLimitsConfig = NonNullable<ServerFileConfig['banLimits']>;
+export type ServerAnnouncementsConfig = NonNullable<ServerFileConfig['announcements']>;
 export type BanLimitOverrideConfig = BanLimitsConfig['overrides'][number];
 export type GlobalPunishmentsConfig = FileConfig['globalPunishments'];
