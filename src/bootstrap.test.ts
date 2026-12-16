@@ -93,6 +93,7 @@ function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) =
     createServices: vi.fn<typeof createRuntimeServices>((appConfig, appLogger) => {
       const runtime = createRuntimeServices(appConfig, appLogger);
       vi.spyOn(runtime.policyStore, 'initialize').mockResolvedValue();
+      vi.spyOn(runtime.teleportStore, 'initialize').mockResolvedValue();
       vi.spyOn(runtime.policy, 'flushNotifications').mockResolvedValue();
       vi.spyOn(runtime.manager, 'start').mockImplementation(() => {
         order.push('rcon:start');
@@ -628,6 +629,22 @@ describe('production composition with external I/O stubbed', () => {
     expect(await store.findOpenActivity()).toHaveLength(1);
   });
 
+  it('keeps startup working and disables teleport when teleport store initialization fails on bad legacy data', async () => {
+    const { app, discordStart, deps } = setup((runtime) => {
+      vi.mocked(runtime.teleportStore.initialize).mockRejectedValue(
+        Object.assign(new Error('E11000 duplicate key on lookupKeys'), { code: 11000 }),
+      );
+    });
+    await expect(app.start()).resolves.toBeUndefined();
+    const runtime = app.services!;
+    expect(discordStart).toHaveBeenCalledOnce();
+    expect(runtime.manager.start).toHaveBeenCalledOnce();
+    expect(deps.disconnect).not.toHaveBeenCalled();
+    expect(runtime.teleport.isDisabled()).toBe(true);
+    expect(runtime.teleport.isEnabledOnServer('eu_1')).toBe(false);
+    await app.stop();
+  });
+
   it('fails startup before Discord login when policy store initialization fails', async () => {
     const { app, discordStart, deps } = setup((runtime) => {
       vi.mocked(runtime.policyStore.initialize).mockRejectedValue(new Error('policy init failed'));
@@ -756,6 +773,8 @@ describe('production composition with external I/O stubbed', () => {
       'requestadmin',
       'timeleft',
       'topkillstreak',
+      'tp',
+      'tpwith',
       'unban',
       'unmute',
       'unwarn',

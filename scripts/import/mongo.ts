@@ -182,12 +182,13 @@ export async function createMongoTarget(
   const adminActions = bindModel(connection, AdminActionModel);
 
   // Ensure collections and unique indexes exist before the first upsert.
+  // TeleportModel sets autoIndex: false, so createIndexes() is called explicitly for teleports.
   await Promise.all([
     punishments.init(),
     warns.init(),
     infractions.init(),
     whitelists.init(),
-    teleports.init(),
+    teleports.init().then(() => teleports.createIndexes()),
     adminActivities.init(),
     adminActions.init(),
   ]);

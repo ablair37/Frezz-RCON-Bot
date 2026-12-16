@@ -1,4 +1,8 @@
 import { registerMapVoteCommands, type MapVoteService } from '../../features/mapvote/index.js';
+import {
+  createTeleportInGameCommands,
+  type TeleportService,
+} from '../../features/teleport/index.js';
 import type { KillstreakTracker } from '../../features/killstreaks/index.js';
 import {
   registerInGameWarnCommands,
@@ -21,6 +25,7 @@ export interface DefaultInGameCommandOptions {
   requestAdmin: RequestAdminOptions;
   moderation: Omit<InGameModerationOptions, 'manager'>;
   link?: InGameLinkOptions;
+  teleport?: TeleportService;
   mapvote?: MapVoteService;
   warns?: WarnCommandOptions;
 }
@@ -30,6 +35,7 @@ export function registerDefaultInGameCommands(
   router: Pick<InGameCommandRouter, 'register'>,
   options: DefaultInGameCommandOptions,
 ): void {
+  for (const command of createTeleportInGameCommands(options.teleport)) router.register(command);
   registerMapVoteCommands(router, options.mapvote);
   router.register(createTimeleftCommand(options.manager));
   router.register(createRequestAdminCommand(options.requestAdmin));
