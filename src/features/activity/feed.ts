@@ -28,6 +28,8 @@ import type {
 
 export const DEFAULT_WANTED_THRESHOLD = 3;
 export const DEFAULT_MAP_CHANGE_GRACE_MS = 120_000;
+// Leave headroom after the application's initial four-second command drain.
+const SHUTDOWN_FLUSH_TIMEOUT_MS = 3000;
 
 const DEFAULT_TIMERS: ActivityTimers = {
   now: () => Date.now(),
@@ -88,6 +90,8 @@ export class ActivityFeed {
   private readonly graceMs: number;
   private readonly servers = new Map<string, ServerRuntime>();
   private running = false;
+  private generation = 0;
+  private stopping: Promise<void> | undefined;
 
   private readonly onLogin = (payload: ServerLoginEvent): void => {
     this.guard(payload.serverId, 'login', () => this.handleLogin(payload));
@@ -131,9 +135,10 @@ export class ActivityFeed {
     }
   }
 
-  /** Attaches the `ServerManager` listeners. Idempotent. */
+  /** Attaches listeners; idempotent while running. Throws until an in-flight stop completes. */
   start(): void {
     if (this.running) return;
+    if (this.stopping) throw new Error('Activity feed is still stopping');
     this.running = true;
     this.manager.on('login', this.onLogin);
     this.manager.on('logout', this.onLogout);
@@ -142,9 +147,11 @@ export class ActivityFeed {
   }
 
   /**
-   * Detaches listeners, drops held map-change leaves, and waits for queued posts to finish.
+   * Detaches listeners and drains for at most three seconds. A timeout abandons queued
+   * work; a sink call already in flight cannot be cancelled by this interface.
    */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     if (this.running) {
       this.running = false;
       this.manager.off('login', this.onLogin);
@@ -155,7 +162,42 @@ export class ActivityFeed {
     for (const state of this.servers.values()) {
       this.dropPendingLeaves(state);
     }
-    await this.flush();
+    this.stopping = this.drainForShutdown().finally(() => {
+      this.stopping = undefined;
+    });
+    return this.stopping;
+  }
+
+  private async drainForShutdown(): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timedOut = await Promise.race([
+        this.flush().then(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = this.timers.setTimeout(() => {
+            // Invalidate synchronously: a lookup may settle before the race resumes.
+            this.generation += 1;
+            resolve(true);
+          }, SHUTDOWN_FLUSH_TIMEOUT_MS);
+        }),
+      ]);
+      if (timedOut) {
+        this.logger?.warn(
+          { timeoutMs: SHUTDOWN_FLUSH_TIMEOUT_MS },
+          'Activity feed shutdown timed out; abandoning queued posts',
+        );
+      }
+    } finally {
+      if (timer !== undefined) this.timers.clearTimeout(timer);
+      // Invalidate late continuations before allowing a new lifecycle to start.
+      this.generation += 1;
+      for (const state of this.servers.values()) {
+        state.chain = Promise.resolve();
+        // Events missed while stopped make the previous presence snapshot unreliable.
+        state.present.clear();
+        state.transitionUntil = 0;
+      }
+    }
   }
 
   /** Resolves once every queued post has been delivered (or has failed). */
@@ -209,7 +251,7 @@ export class ActivityFeed {
     state.present.set(id, entry);
     const serverName = payload.serverName || state.config.name;
 
-    this.enqueue(state, async () => {
+    this.enqueue(state, async (generation) => {
       let history: BanHistory | null;
       try {
         history = await this.banHistory(id);
@@ -227,9 +269,9 @@ export class ActivityFeed {
         playFabId: id,
         history,
       };
-      await this.post(state, 'activity', 'join', id, entry, formatJoin(input));
+      await this.post(state, 'activity', 'join', id, entry, formatJoin(input), generation);
       if (this.isWanted(entry)) {
-        await this.post(state, 'wanted', 'join', id, entry, formatWantedJoin(input));
+        await this.post(state, 'wanted', 'join', id, entry, formatWantedJoin(input), generation);
       }
     });
   }
@@ -294,16 +336,16 @@ export class ActivityFeed {
     leftAt: number,
     serverName: string,
   ): void {
-    this.enqueue(state, async () => {
+    this.enqueue(state, async (generation) => {
       const input: LeaveFormatInput = {
         serverName,
         playerName: entry.name,
         playFabId: id,
         sessionMs: entry.joinedAt === null ? null : leftAt - entry.joinedAt,
       };
-      await this.post(state, 'activity', 'leave', id, entry, formatLeave(input));
+      await this.post(state, 'activity', 'leave', id, entry, formatLeave(input), generation);
       if (this.isWanted(entry)) {
-        await this.post(state, 'wanted', 'leave', id, entry, formatWantedLeave(input));
+        await this.post(state, 'wanted', 'leave', id, entry, formatWantedLeave(input), generation);
       }
     });
   }
@@ -319,10 +361,15 @@ export class ActivityFeed {
     state.pendingLeaves.clear();
   }
 
-  private enqueue(state: ServerRuntime, task: () => Promise<void>): void {
-    state.chain = state.chain.then(task).catch((error: unknown) => {
-      this.logger?.error({ err: error, serverId: state.config.id }, 'Activity feed task failed');
-    });
+  private enqueue(state: ServerRuntime, task: (generation: number) => Promise<void>): void {
+    const generation = this.generation;
+    state.chain = state.chain
+      .then(() => {
+        if (generation === this.generation) return task(generation);
+      })
+      .catch((error: unknown) => {
+        this.logger?.error({ err: error, serverId: state.config.id }, 'Activity feed task failed');
+      });
   }
 
   private async post(
@@ -332,7 +379,9 @@ export class ActivityFeed {
     playFabId: string,
     entry: PresentPlayer,
     content: string,
+    generation: number,
   ): Promise<void> {
+    if (generation !== this.generation) return;
     const channelId = channelFor(state.config, feed);
     if (channelId === null) return;
     const post: ActivityPost = {
