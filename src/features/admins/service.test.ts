@@ -11,6 +11,7 @@ import type {
   AdminManagerPort,
   AdminRosterStore,
   AdminServerConnectionLike,
+  GlobalAdminResult,
   ServerAdminResult,
 } from './types.js';
 
@@ -707,6 +708,131 @@ describe('AdminService onboarding identity linking', () => {
     expect(bindSpy).not.toHaveBeenCalled();
     expect(await linkService.findByPlayFab(PLAYFAB)).toBeNull();
     bindSpy.mockRestore();
+  });
+});
+
+describe('AdminService onboarding link deadline', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const onboarding = {
+    playFabId: PLAYFAB,
+    discordId: DISCORD_ID,
+    discordUsername: DISCORD_USERNAME,
+  };
+
+  it('bounds a hung link store so the add finishes and a later remove still runs', async () => {
+    vi.useFakeTimers();
+    const h = setup({ persistenceTimeoutMs: 25 });
+    h.linkStore.findLinkByPlayFab = () => new Promise(() => {});
+    let added: ServerAdminResult | undefined;
+    let removed: ServerAdminResult | undefined;
+    const adding = h.service.addAdmin('eu_1', onboarding).then((value) => {
+      added = value;
+    });
+    const removing = h.service.removeAdmin('eu_1', { playFabId: PLAYFAB }).then((value) => {
+      removed = value;
+    });
+
+    await vi.advanceTimersByTimeAsync(26);
+
+    expect(added).toMatchObject({
+      ok: true,
+      identityLink: { ok: false, code: 'LINK_TIMEOUT', playFabId: PLAYFAB, discordId: DISCORD_ID },
+    });
+    if (added?.identityLink?.ok !== false) throw new Error('expected LINK_TIMEOUT outcome');
+    expect(added.identityLink.error).toMatch(/timed out.*outcome.*unknown/i);
+    expect(removed).toMatchObject({ ok: true, action: 'remove' });
+    await Promise.all([adding, removing]);
+    expect(h.manager.events).toEqual([
+      `send:eu_1:addadmin ${PLAYFAB}`,
+      `cache:eu_1:${PLAYFAB}:true`,
+      `send:eu_1:removeadmin ${PLAYFAB}`,
+      `cache:eu_1:${PLAYFAB}:false`,
+    ]);
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+    expect(await h.rosterStore.findAll()).toEqual([]);
+  });
+
+  it('bounds a hung link store for a global add so a later global remove still runs', async () => {
+    vi.useFakeTimers();
+    const h = setup({ persistenceTimeoutMs: 25 });
+    h.linkStore.findLinkByPlayFab = () => new Promise(() => {});
+    let added: GlobalAdminResult | undefined;
+    let removed: GlobalAdminResult | undefined;
+    const adding = h.service.addGlobalAdmin(onboarding).then((value) => {
+      added = value;
+    });
+    const removing = h.service.removeGlobalAdmin({ playFabId: PLAYFAB }).then((value) => {
+      removed = value;
+    });
+
+    await vi.advanceTimersByTimeAsync(26);
+
+    expect(added).toMatchObject({
+      ok: true,
+      identityLink: { ok: false, code: 'LINK_TIMEOUT', playFabId: PLAYFAB, discordId: DISCORD_ID },
+    });
+    expect(added?.succeeded.map((entry) => entry.serverId)).toEqual(['eu_1', 'na_1']);
+    expect(removed).toMatchObject({ ok: true });
+    expect(removed?.succeeded.map((entry) => entry.serverId)).toEqual(['eu_1', 'na_1']);
+    await Promise.all([adding, removing]);
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+    expect(h.manager.isLiveAdmin('na_1', PLAYFAB)).toBe(false);
+    expect(await h.rosterStore.findAll()).toEqual([]);
+  });
+
+  it('cancels a timed-out link before it writes, even when the stalled read returns later', async () => {
+    vi.useFakeTimers();
+    const warn = vi.fn<(payload: unknown, message: string) => void>();
+    const h = setup({ persistenceTimeoutMs: 25, logger: { warn } as unknown as Logger });
+    let finishRead!: () => void;
+    const read = new Promise<null>((resolve) => {
+      finishRead = () => resolve(null);
+    });
+    vi.spyOn(h.linkStore, 'findLinkByPlayFab').mockImplementationOnce(() => read);
+    const upsertLink = vi.spyOn(h.linkStore, 'upsertLink');
+
+    const adding = h.service.addAdmin('eu_1', onboarding);
+    await vi.advanceTimersByTimeAsync(26);
+    expect(await adding).toMatchObject({ ok: true, identityLink: { code: 'LINK_TIMEOUT' } });
+    finishRead();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(upsertLink).not.toHaveBeenCalled();
+    expect(await h.linkService.findByPlayFab(PLAYFAB)).toBeNull();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ playFabId: PLAYFAB, discordId: DISCORD_ID }),
+      'Onboarding identity link stopped after its deadline',
+    );
+    const roster = await h.rosterStore.findByServer('eu_1');
+    expect(roster).toHaveLength(1);
+    expect(roster[0]?.discordId).toBeUndefined();
+  });
+
+  it('reports a stored link as linked when the bind fails after writing it', async () => {
+    const h = setup();
+    vi.spyOn(h.linkStore, 'deleteUnusedCodesForPlayFab').mockRejectedValueOnce(
+      new Error('code cleanup failed'),
+    );
+
+    const result = await h.service.addAdmin('eu_1', onboarding);
+
+    expect(result).toMatchObject({
+      ok: true,
+      identityLink: {
+        ok: true,
+        playFabId: PLAYFAB,
+        discordId: DISCORD_ID,
+        discordUsername: DISCORD_USERNAME,
+      },
+    });
+    expect(await h.linkService.findByPlayFab(PLAYFAB)).toMatchObject({ discordId: DISCORD_ID });
+    expect(await h.rosterStore.findByServer('eu_1')).toEqual([
+      expect.objectContaining({ discordId: DISCORD_ID, discordUsername: DISCORD_USERNAME }),
+    ]);
   });
 });
 

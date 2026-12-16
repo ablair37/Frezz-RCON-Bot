@@ -166,7 +166,9 @@ function formatIdentityLinkOutcome(link: AdminIdentityLinkOutcome): string {
     return `PlayFab ID \`${link.playFabId}\` is linked to <@${link.discordId}>${username}; existing link confirmed.`;
   }
   const error = escapeMarkdown(link.error);
-  return `Identity link failed: ${error}${error.endsWith('.') ? '' : '.'}`;
+  const prefix =
+    link.code === 'LINK_TIMEOUT' ? 'Identity link not confirmed' : 'Identity link failed';
+  return `${prefix}: ${error}${error.endsWith('.') ? '' : '.'}`;
 }
 
 export function formatServerAdminResult(result: ServerAdminResult): string {

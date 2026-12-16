@@ -732,6 +732,35 @@ describe('admin onboarding identity integration', () => {
     expect(roster[0]?.discordUsername).toBeUndefined();
   });
 
+  it('tells staff a timed-out link is unconfirmed rather than failed', async () => {
+    const { service, addAdmin } = makeService();
+    addAdmin.mockResolvedValueOnce({
+      ...serverResult('add', 'eu_1', 'EU #1', true),
+      identityLink: {
+        ok: false,
+        playFabId: PLAYFAB,
+        discordId: TARGET_USER,
+        code: 'LINK_TIMEOUT',
+        error:
+          "Identity link timed out after 5000ms; its database outcome is unknown; check the player's link before retrying",
+      },
+    });
+    const confirm = vi.fn<AdminConfirmFn>(() => Promise.resolve('confirmed'));
+    const command = createAddAdminCommand({ service, confirm });
+    const { ctx, replies } = makeContext({
+      serverId: 'eu_1',
+      playfab: PLAYFAB,
+      discordUser: { id: TARGET_USER, username: 'new_admin' },
+    });
+
+    await command.execute(ctx);
+
+    const reply = replyText(replies[0]);
+    expect(reply).toContain(`Added admin \`${PLAYFAB}\` on EU #1.`);
+    expect(reply).toContain('Identity link not confirmed: Identity link timed out after 5000ms;');
+    expect(reply).not.toContain('Identity link failed');
+  });
+
   it('does not double the period when a link failure message already ends with one', async () => {
     const harness = createIntegrationHarness();
     harness.linkStore.findLinkByPlayFab = () => Promise.reject(new Error('link store offline.'));

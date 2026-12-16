@@ -81,7 +81,9 @@ export interface AdminMutationInput {
   now?: Date;
 }
 
-export type AdminIdentityLinkErrorCode = 'PLAYFAB_CONFLICT' | 'DISCORD_CONFLICT' | 'LINK_FAILED';
+/** `LINK_TIMEOUT` means the link did not finish in time and may still be stored. */
+export type AdminIdentityLinkErrorCode =
+  'PLAYFAB_CONFLICT' | 'DISCORD_CONFLICT' | 'LINK_FAILED' | 'LINK_TIMEOUT';
 
 export interface AdminIdentityLinkSuccess {
   ok: true;

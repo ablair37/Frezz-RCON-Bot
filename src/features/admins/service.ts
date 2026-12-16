@@ -1,4 +1,5 @@
 import type { Logger } from 'pino';
+import type { PlayerLink } from '../../db/index.js';
 import {
   LinkServiceError,
   defaultPlayerLinkService,
@@ -126,14 +127,20 @@ function rosterDiscordFields(
     : {};
 }
 
-function withPersistenceDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+function withPersistenceDeadline<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  operation = 'Admin roster write',
+  onTimeout?: (error: Error) => void,
+): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
       const error = new Error(
-        `Admin roster write timed out after ${timeoutMs}ms; its database outcome is unknown`,
+        `${operation} timed out after ${timeoutMs}ms; its database outcome is unknown`,
       );
       error.name = 'AdminPersistenceTimeoutError';
+      onTimeout?.(error);
       reject(error);
     }, timeoutMs);
   });
@@ -323,8 +330,14 @@ export class AdminService {
     if (discordId === undefined) return undefined;
     let outcome: AdminIdentityLinkOutcome | undefined;
     let pending: Promise<AdminIdentityLinkOutcome> | undefined;
-    const bind = async (): Promise<AdminIdentityLinkOutcome> => {
-      let result: AdminIdentityLinkOutcome;
+    const linked = (link: PlayerLink, created: boolean): AdminIdentityLinkOutcome => ({
+      ok: true,
+      playFabId: link.playFabId,
+      discordId: link.discordId,
+      ...(link.discordUsername !== undefined ? { discordUsername: link.discordUsername } : {}),
+      created,
+    });
+    const bind = async (signal: AbortSignal): Promise<AdminIdentityLinkOutcome> => {
       try {
         const bound = await this.linkService.bindAdmin({
           playFabId,
@@ -334,53 +347,87 @@ export class AdminService {
           ...(normalized.actor?.discordId !== undefined
             ? { linkedByDiscordId: normalized.actor.discordId }
             : {}),
+          signal,
         });
-        result = {
-          ok: true,
-          playFabId: bound.link.playFabId,
-          discordId: bound.link.discordId,
-          ...(bound.link.discordUsername !== undefined
-            ? { discordUsername: bound.link.discordUsername }
-            : {}),
-          created: bound.created,
-        };
+        return linked(bound.link, bound.created);
       } catch (error) {
         if (error instanceof LinkServiceError && error.code === 'PLAYFAB_CONFLICT') {
-          result = {
+          return {
             ok: false,
             playFabId,
             discordId,
             code: 'PLAYFAB_CONFLICT',
             error: `PlayFab ID ${playFabId} is already linked to another Discord user; existing link preserved`,
           };
-        } else if (error instanceof LinkServiceError && error.code === 'DISCORD_CONFLICT') {
-          result = {
+        }
+        if (error instanceof LinkServiceError && error.code === 'DISCORD_CONFLICT') {
+          return {
             ok: false,
             playFabId,
             discordId,
             code: 'DISCORD_CONFLICT',
             error: `Discord user ${discordId} is already linked to another PlayFab ID; existing link preserved`,
           };
-        } else {
+        }
+        // The deadline has already reported this bind; nobody is waiting for a re-read.
+        if (signal.aborted) throw error;
+        // A bind can fail after its link write committed (for example during code cleanup), so
+        // report what the canonical store holds rather than a failure that did not happen.
+        const existing = await this.linkService.findByPlayFab(playFabId).catch(() => null);
+        if (existing?.discordId === discordId) {
           this.logger?.warn(
             { err: error, playFabId, discordId },
-            'Onboarding identity link failed',
+            'Onboarding identity link reported an error, but the link is stored',
           );
-          result = {
-            ok: false,
-            playFabId,
-            discordId,
-            code: 'LINK_FAILED',
-            error: errorMessage(error),
-          };
+          return linked(existing, false);
         }
+        this.logger?.warn({ err: error, playFabId, discordId }, 'Onboarding identity link failed');
+        return { ok: false, playFabId, discordId, code: 'LINK_FAILED', error: errorMessage(error) };
       }
-      outcome = result;
-      return result;
+    };
+    // The bind runs inside serialized admin turns (every server's turn for a global add), so it
+    // gets the same bound as a roster write. On timeout the bind is cancelled before it starts
+    // writing; a write already in flight may still commit, so the outcome is reported as unknown.
+    const run = async (): Promise<AdminIdentityLinkOutcome> => {
+      const controller = new AbortController();
+      const work = bind(controller.signal);
+      try {
+        outcome = await withPersistenceDeadline(
+          work,
+          this.persistenceTimeoutMs,
+          'Identity link',
+          (error) => controller.abort(error),
+        );
+      } catch (error) {
+        this.logger?.warn(
+          { err: error, playFabId, discordId },
+          'Onboarding identity link timed out',
+        );
+        void work.then(
+          (late) =>
+            this.logger?.warn(
+              { playFabId, discordId, identityLink: late },
+              'Onboarding identity link finished after its deadline',
+            ),
+          (lateError: unknown) =>
+            this.logger?.warn(
+              { err: lateError, playFabId, discordId },
+              'Onboarding identity link stopped after its deadline',
+            ),
+        );
+        outcome = {
+          ok: false,
+          playFabId,
+          discordId,
+          code: 'LINK_TIMEOUT',
+          error: `${errorMessage(error)}; check the player's link before retrying`,
+        };
+      }
+      return outcome;
     };
     return {
       resolve: () => {
-        pending ??= bind();
+        pending ??= run();
         return pending;
       },
       get outcome() {

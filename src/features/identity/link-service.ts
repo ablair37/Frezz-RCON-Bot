@@ -92,6 +92,11 @@ export interface BindAdminInput {
   linkedBy?: LinkSource;
   linkedByDiscordId?: string;
   force?: boolean;
+  /**
+   * Cancels the bind before it starts writing. Once the first write has begun the bind runs to
+   * completion, so an abort never leaves a forced replacement half applied.
+   */
+  signal?: AbortSignal;
 }
 
 export interface BindAdminResult {
@@ -568,6 +573,8 @@ export function createPlayerLinkService(options: PlayerLinkServiceOptions = {}):
         store.findLinkByPlayFab(playFabId),
         store.findLinkByDiscord(discordId),
       ]);
+      // Last point before the first write: nothing below awaits until a write has started.
+      input.signal?.throwIfAborted();
 
       const replacedLinks: PlayerLink[] = [];
 
