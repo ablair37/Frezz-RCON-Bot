@@ -143,6 +143,18 @@
         "threshold": 0.5,
         "maps": ["Contraband", "Camp", "Grad"]
       },
+      "announcements": {
+        "enabled": true,
+        "intervalMinutes": 15,
+        "order": "sequential",
+        "messages": [
+          "Welcome to Fred's Fights! Type !votemap to vote for the next map.",
+          "Need an admin? Type !requestadmin in chat."
+        ],
+        "onJoin": "Welcome {player} to Fred's Fights!",
+        "onMatchStart": "Match starting! Fight fair and have fun.",
+        "sendWhenEmpty": false
+      },
       "serverDown": {
         "afterMinutes": 5,
         "channel": "100000000000000011",
