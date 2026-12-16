@@ -6,7 +6,8 @@ and starts status updates. PlayFab profile lookup is lazy and uses the configure
 Chat webhooks are resolved once per configured channel; lookup failures are not cached.
 
 The runtime constructs the merged chat relay, status updater, killstreak tracker, admin guard,
-whitelist, admin management/activity, punishment service, moderation policy, warnings and AutoMod.
+whitelist, admin management/activity, punishment service, moderation policy, warnings, AutoMod
+and the join/leave activity feed.
 Discord moderation and admin stats are included in the default registry. Features use their
 existing per-server flags and channel settings. Warnings share one service across Discord and
 in-game commands; AutoMod loads its database word list and listens to enabled servers' chat/login events.
@@ -24,6 +25,21 @@ to every server. Replies are ephemeral. Entries support a trailing `*` for prefi
 Global punishment reconciliation remains in #84/#47. Until that service lands, AutoMod retains
 its reviewed local fallback for global ladder steps. Warning global steps use the warning
 executor's existing fan-out; they do not gain durable retry or existing-ban reconciliation here.
+
+## Join/leave activity and wanted feeds
+
+The activity feed is built only for servers that set `logChannels.activity` and/or
+`logChannels.wanted`. A server with neither gets no feed posts, and there are no other settings.
+
+- **Activity channel:** each join (with a ban-history summary) and each leave.
+- **Wanted channel:** joins and leaves of players with 3 or more `ban`/`globalban` punishment
+  rows. Rows are matched by PlayFab ID, ignoring case, so imported legacy rows count.
+- **Map changes:** after a map change starts, a leave is held for two minutes. A player who
+  rejoins the next map is not re-announced.
+- **Posting:** the bot sends posts itself, with mentions disabled. It needs View Channel and
+  Send Messages in those channels; no webhook is used.
+- **Failures:** a missing or unsendable channel is logged. It does not block other posts or
+  other servers.
 
 ## Ban escalation
 
@@ -64,7 +80,9 @@ initial state refresh before recovering persisted admin activity. After Discord 
 audit notifications receive a bounded startup sweep and another sweep five seconds after each
 completion, so queued deliveries retry even without new moderation activity.
 
-SIGINT/SIGTERM stop status updates and RCON, detach listeners, stop feature services, drain
+SIGINT/SIGTERM stop status updates and RCON, detach listeners, stop feature services (the
+activity feed detaches its listeners, drops leaves still held for a map change and finishes
+queued posts), drain
 pending warning mutations and punishment reports, stop policy audit retries and drain a final bounded batch, clear
 shared command hooks, close Discord, and finally disconnect
 MongoDB. Partial startup follows the same cleanup path. A failed cleanup is logged and does
