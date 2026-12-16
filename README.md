@@ -8,6 +8,9 @@ Discord + RCON bot for the Fred's Fights Mordhau servers. It replaces the old "S
 
 ## Setup
 
+For a first test deployment, follow [the test-server checklist](docs/TEST-SERVER.md).
+It explains the placeholder configuration, Discord permissions and expected feature results.
+
 1. Install Node.js 22 (see `.nvmrc`).
 2. Install dependencies:
    ```sh
@@ -28,6 +31,7 @@ Discord + RCON bot for the Fred's Fights Mordhau servers. It replaces the old "S
 | `npm run dev`       | Run from source, restarting on changes               |
 | `npm run build`     | Compile TypeScript to `dist/`                        |
 | `npm start`         | Run the compiled bot from `dist/`                    |
+| `npm run config:check` | Validate configuration offline, without starting the bot |
 | `npm run lint`      | ESLint, plus a Prettier formatting check             |
 | `npm run format`    | Fix formatting with Prettier                         |
 | `npm run typecheck` | Type-check without building                          |

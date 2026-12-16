@@ -31,7 +31,7 @@
   },
   "timezone": "UTC",
   "ingamePrefix": "!",
-  "syncServerPunishments": true,
+  "syncServerPunishments": false,
   "adminListSaving": { "rollbackAdmins": false },
   "killstreaks": {
     "messages": {
@@ -45,9 +45,9 @@
     "infractionDecayDays": 30,
     "thresholds": [
       { "at": 1, "action": "message", "message": "Watch your language." },
-      { "at": 3, "action": "mute", "durationMinutes": 10 },
+      { "at": 3, "action": "mute", "durationMinutes": 1 },
       { "at": 5, "action": "kick" },
-      { "at": 8, "action": "ban", "durationMinutes": 1440 }
+      { "at": 8, "action": "ban", "durationMinutes": 5 }
     ]
   },
   "warns": {
@@ -55,8 +55,7 @@
     "resetAfterDays": 30,
     "thresholds": [
       { "at": 2, "action": "kick" },
-      { "at": 3, "action": "ban", "durationMinutes": 1440 },
-      { "at": 5, "action": "globalban", "durationMinutes": 0 }
+      { "at": 3, "action": "ban", "durationMinutes": 5 }
     ]
   },
   "banLimits": {
@@ -107,8 +106,16 @@
   "servers": [
     {
       "id": "eu_1",
-      "name": "Fred's Fights EU #1",
-      "rcon": { "host": "203.0.113.10", "port": 27020 },
+      "name": "REPLACE - Test Mordhau 1",
+      "rcon": {
+        "host": "203.0.113.10",
+        "port": 27020,
+        "commandTimeoutMs": 5000,
+        "punishmentActor": {
+          "name": "REPLACE_WITH_VERIFIED_TEST_BOT_ACTOR",
+          "playFabId": "0123456789ABCDEF"
+        }
+      },
       "ignoreGlobalPunishments": false,
       "adminListSaving": true,
       "adminGuard": {
@@ -122,8 +129,14 @@
       "teleportSystem": true,
       "automod": true,
       "whitelist": { "enabled": false, "kickOnlineOnEnable": true },
+      "punishments": { "save": true },
       "killstreaks": { "enabled": true, "countBotKills": false },
-      "status": { "channel": "100000000000000010", "updateIntervalSeconds": 60 },
+      "status": {
+        "channel": "100000000000000010",
+        "updateIntervalSeconds": 60,
+        "showPlayerList": true,
+        "hideIpPort": true
+      },
       "mapVote": {
         "enabled": true,
         "voteDurationSeconds": 60,
@@ -137,6 +150,7 @@
         "channel": "100000000000000011",
         "pingRoles": ["100000000000000002"]
       },
+      "stats": { "adminActionChannel": "100000000000000024" },
       "logChannels": {
         "chat": "100000000000000012",
         "punishments": "100000000000000013",
@@ -158,11 +172,22 @@
           "windowMinutes": 10
         }
       },
-      "ingameCommands": ["timeleft", "requestadmin", "killstreak", "votemap", "tp"]
+      "ingameCommands": [
+        "timeleft",
+        "requestadmin",
+        "killstreak",
+        "topkillstreak",
+        "votemap",
+        "cancelmapvote",
+        "warn",
+        "unwarn",
+        "resetwarnings",
+        "tp"
+      ]
     },
     {
       "id": "na_1",
-      "name": "Fred's Fights NA #1",
+      "name": "REPLACE - Optional Test Mordhau 2",
       "rcon": { "host": "203.0.113.20", "port": 27020 }
     }
   ]
