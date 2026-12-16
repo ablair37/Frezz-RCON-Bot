@@ -30,6 +30,11 @@ export interface Punishment {
   /** Optional idempotency key for deduplicating retries and bot-issued echo events. */
   idempotencyKey?: string;
   /**
+   * GLOBAL rows only: the server ids where the RCON command was confirmed. Absent on legacy
+   * GLOBAL rows (treated as applied everywhere) and on per-server rows.
+   */
+  appliedServerIds?: string[];
+  /**
    * True until the AdminAction count commits; false until its best-effort report is claimed.
    * The count and true-to-false transition share a transaction. Absent (including legacy and
    * imported rows) means already handled. Retries must use the same idempotency key.
@@ -63,6 +68,7 @@ const punishmentSchema = new Schema<Punishment>(
     date: { type: Date, required: true, default: () => new Date() },
     legacyId: { type: String, trim: true },
     idempotencyKey: { type: String, trim: true },
+    appliedServerIds: { type: [String], default: undefined },
     adminActionPending: { type: Boolean },
   },
   {
@@ -77,6 +83,8 @@ punishmentSchema.index({ playFabId: 1, type: 1, date: -1 });
 // Admin history queries (both in-game PlayFab and Discord snowflake attribution).
 punishmentSchema.index({ 'admin.playFabId': 1, date: -1 });
 punishmentSchema.index({ 'admin.discordId': 1, date: -1 });
+// Ban appeal lookup by in-game name; case-insensitive, so queries must use this collation.
+punishmentSchema.index({ playerName: 1, date: -1 }, { collation: { locale: 'en', strength: 2 } });
 // Per-server audit & global timeline.
 punishmentSchema.index({ serverId: 1, date: -1 });
 punishmentSchema.index({ date: -1 });

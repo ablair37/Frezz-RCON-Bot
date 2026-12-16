@@ -11,3 +11,4 @@ export {
   type PromptOwner,
 } from './prompt.js';
 export { createEscalationTransport, createEscalationHandler } from './escalation.js';
+export { APPEAL_OPEN_ID, createAppealHandler, createAppealTransport } from './appeals.js';

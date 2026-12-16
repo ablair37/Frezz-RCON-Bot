@@ -54,6 +54,10 @@ export interface SendOptions {
   multiPacket?: boolean;
   /** Override per-command timeout in ms for this call (covers both queue wait and server response). */
   timeoutMs?: number;
+  /** Prevent writing a still-queued command once the caller stops waiting. */
+  signal?: AbortSignal;
+  /** Called synchronously once the command packet has been handed to the socket. */
+  onDispatched?: () => void;
 }
 
 export interface UnhandledRconPacket {
@@ -77,6 +81,7 @@ interface QueuedCommand {
   multiPacket: boolean;
   timeoutMs: number;
   deadline: number;
+  options: SendOptions;
   queueTimer: NodeJS.Timeout | null;
   resolve: (response: string) => void;
   reject: (error: Error) => void;
@@ -242,6 +247,7 @@ export class RconClient extends EventEmitter<RconClientEvents> {
         multiPacket,
         timeoutMs,
         deadline,
+        options,
         queueTimer: null,
         resolve,
         reject,
@@ -493,7 +499,7 @@ export class RconClient extends EventEmitter<RconClientEvents> {
       }
 
       const remainingMs = next.deadline - Date.now();
-      if (remainingMs <= 0) {
+      if (remainingMs <= 0 || next.options.signal?.aborted) {
         next.reject(
           new RconTimeoutError(
             `RCON command "${next.command}" timed out after ${next.timeoutMs}ms while queued`,
@@ -524,6 +530,11 @@ export class RconClient extends EventEmitter<RconClientEvents> {
       };
 
       socket.write(encodePacket(id, PacketType.ExecCommand, next.command));
+      try {
+        next.options.onDispatched?.();
+      } catch (error) {
+        this.emitErrorSafe(error instanceof Error ? error : new Error(String(error)));
+      }
       if (terminatorId !== null) {
         socket.write(encodePacket(terminatorId, PacketType.ResponseValue, ''));
       }

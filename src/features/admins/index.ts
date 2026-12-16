@@ -35,6 +35,10 @@ export { createMongoAdminActivityStore, createMongoAdminRosterStore } from './st
 export type {
   AdminActivityRecord,
   AdminActivityStore,
+  AdminIdentityLinkErrorCode,
+  AdminIdentityLinkFailure,
+  AdminIdentityLinkOutcome,
+  AdminIdentityLinkSuccess,
   AdminManagerPort,
   AdminMutationAction,
   AdminMutationInput,
