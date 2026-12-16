@@ -1,7 +1,10 @@
 import { createTeleportCommands } from '../../features/teleport/commands.js';
+import { automodCommand } from '../../features/automod/commands.js';
 import { addAdminCommand } from './addadmin.js';
+import { createWarnCommands } from '../../features/warns/commands.js';
 import { whitelistCommand } from '../../features/whitelist/command.js';
 import { killstreaksCommand } from './killstreaks.js';
+import { adminActionsCommand } from '../../features/stats/index.js';
 import { adminsCommand } from './admins.js';
 import { globalAddAdminCommand } from './globaladdadmin.js';
 import { globalRemoveAdminCommand } from './globalremoveadmin.js';
@@ -14,6 +17,16 @@ import {
   serverCommand,
 } from './info/index.js';
 import { linkCommand } from './link.js';
+import {
+  banCommand,
+  kickCommand,
+  killCommand,
+  muteCommand,
+  renameCommand,
+  sayCommand,
+  unbanCommand,
+  unmuteCommand,
+} from './moderation/index.js';
 import { rconCommand } from './owner/index.js';
 import { removeAdminCommand } from './removeadmin.js';
 import type { SlashCommand } from './types.js';
@@ -66,6 +79,7 @@ export {
   type KillstreaksCommandSource,
 } from './killstreaks.js';
 export { createRemoveAdminCommand, removeAdminCommand } from './removeadmin.js';
+export * from './moderation/index.js';
 export type {
   AutocompleteContext,
   CommandContext,
@@ -77,9 +91,12 @@ export type {
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
 export const commands: readonly SlashCommand[] = [
   ...createTeleportCommands(),
+  ...createWarnCommands(),
+  automodCommand,
   killstreaksCommand,
   whitelistCommand,
   ...historyCommands,
+  adminActionsCommand,
   adminsCommand,
   addAdminCommand,
   removeAdminCommand,
@@ -92,4 +109,12 @@ export const commands: readonly SlashCommand[] = [
   infoCommand,
   pingCommand,
   rconCommand,
+  banCommand,
+  kickCommand,
+  muteCommand,
+  unbanCommand,
+  unmuteCommand,
+  killCommand,
+  renameCommand,
+  sayCommand,
 ];

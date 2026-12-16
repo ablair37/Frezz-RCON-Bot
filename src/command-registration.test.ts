@@ -16,6 +16,17 @@ const discordFactories: Record<string, string[]> = {
   createTeleportAddCommand: ['teleportadd'],
   createTeleportEditCommand: ['teleportedit'],
   createTeleportRemoveCommand: ['teleportremove'],
+  createAutoModCommand: ['automod'],
+  createAdminActionsCommand: ['adminactions'],
+  createBanCommand: ['ban'],
+  createKickCommand: ['kick'],
+  createKillCommand: ['kill'],
+  createMuteCommand: ['mute'],
+  createRenameCommand: ['rename'],
+  createSayCommand: ['say'],
+  createUnbanCommand: ['unban'],
+  createUnmuteCommand: ['unmute'],
+  createWarnCommands: ['warn', 'unwarn', 'resetwarnings'],
   createAddAdminCommand: ['addadmin'],
   createAdminsCommand: ['admins'],
   createRemoveAdminCommand: ['removeadmin'],
@@ -37,6 +48,8 @@ const ingameFactories: Record<string, string[]> = {
   createTeleportInGameCommands: ['tp', 'tpwith'],
   createTpCommand: ['tp'],
   createTpWithCommand: ['tpwith'],
+  createInGameWarnCommands: ['warn', 'unwarn'],
+  registerInGameWarnCommands: ['warn', 'unwarn'],
   createInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
   registerInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
   createTimeleftCommand: ['timeleft'],
@@ -47,6 +60,8 @@ const ingameFactories: Record<string, string[]> = {
   registerDefaultInGameCommands: [
     'tp',
     'tpwith',
+    'warn',
+    'unwarn',
     'timeleft',
     'requestadmin',
     'link',
@@ -62,6 +77,8 @@ const ingameFactories: Record<string, string[]> = {
 };
 
 const internalRegistrars = {
+  targetedBuilder:
+    'Builds slash-command options for the registered moderation factories; not a command handler.',
   registerGuildCommands:
     'Discord REST publisher consumes an existing registry; it does not define commands.',
 };
