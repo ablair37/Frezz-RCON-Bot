@@ -1,4 +1,5 @@
 import { MapVoteService } from './features/mapvote/index.js';
+import { escapeDiscordText } from './features/moderation/report.js';
 import { escapeMarkdown } from 'discord.js';
 import type { Logger } from 'pino';
 import type { AppConfig } from './config/index.js';
@@ -11,7 +12,23 @@ import {
   setDefaultRconServerManager,
   setDefaultRconAuditSink,
   setDefaultKillstreaksSource,
+  setDefaultModerationDeps,
+  setDefaultModerationAuditSink,
+  createDiscordModerationAuditSink,
 } from './discord/commands/index.js';
+import {
+  AutoModService,
+  setDefaultAutoModService,
+  MongoWordListStore,
+  MongoInfractionStore,
+} from './features/automod/index.js';
+import {
+  WarnService,
+  MongoWarnStore,
+  createRconWarnExecutor,
+  createWarnReporter,
+  setDefaultWarnCommandOptions,
+} from './features/warns/index.js';
 import { AdminGuard, formatAdminGuardAlert } from './features/adminguard/index.js';
 import { AdminService, isAdminCommandSuccessResponse } from './features/admins/index.js';
 import { createPolicyNotifications } from './policy-notifications.js';
@@ -57,12 +74,27 @@ import {
 
 /** Construct the production graph without opening connections. */
 export function createRuntimeServices(config: AppConfig, logger: Logger) {
+  const pending = new Set<Promise<unknown>>();
+  let acceptingCommands = false;
   const manager = new ServerManager({
     servers: config.servers,
     discordRoles: config.discord.roles,
     logger,
   });
-  const discord = createDiscordBot({ config, logger, commands });
+  const discord = createDiscordBot({
+    config,
+    logger,
+    commands: commands.map((command) => ({
+      ...command,
+      execute(ctx) {
+        if (!acceptingCommands)
+          return ctx.reply('The bot is stopping; try again after it restarts.');
+        const task = Promise.resolve().then(() => command.execute(ctx));
+        track(task, 'Discord command');
+        return task;
+      },
+    })),
+  });
   const resolveWebhook = createWebhookResolver(discord.client);
   const playfab = createPlayFabService({
     playFabCustomId: config.env.PLAYFAB_CUSTOM_ID,
@@ -188,34 +220,93 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     postAudit: createPolicyWebhookPoster((channelId) => resolveWebhook(channelId)),
   });
   const policyNotifications = createPolicyNotifications(policy, logger);
+  const getEchoAdmin = (serverId: string) => {
+    const actor = config.servers.find((server) => server.id === serverId)?.rcon.punishmentActor;
+    if (!actor)
+      throw new Error('Configure the verified RCON punishment actor before enabling moderation');
+    return { source: 'console' as const, ...actor };
+  };
+  const commandPunishments: DefaultInGameCommandOptions['moderation']['punishments'] = {
+    recordPunishment: punishments.recordPunishment.bind(punishments),
+    registerExpectedEcho(input) {
+      const cancel = punishments.registerExpectedEcho({
+        ...input,
+        admin: getEchoAdmin(input.serverId),
+      });
+      guard.noteBotPunishment(input.serverId, {
+        action: toBroadcastAction(input.type),
+        targetId: input.targetId,
+      });
+      return cancel;
+    },
+  };
+  const checkLimits = createPunishmentPolicyCheck(policy);
   const moderation: DefaultInGameCommandOptions['moderation'] = {
     config,
     logger,
-    punishments: {
-      recordPunishment: punishments.recordPunishment.bind(punishments),
-      registerExpectedEcho(input) {
-        const cancel = punishments.registerExpectedEcho(input);
-        guard.noteBotPunishment(input.serverId, {
-          action: toBroadcastAction(input.type),
-          targetId: input.targetId,
-        });
-        return cancel;
+    punishments: commandPunishments,
+    getEchoAdmin,
+    checkLimits,
+  };
+  const warns = new WarnService({
+    settings: config.warns,
+    store: new MongoWarnStore(),
+    execute: createRconWarnExecutor({
+      servers: config.servers,
+      manager,
+      punishments: commandPunishments,
+    }),
+    report: createWarnReporter({
+      punishments,
+      post: async (serverId, payload) => {
+        await sendChannelMessage(
+          discord.client,
+          config.servers.find((server) => server.id === serverId)?.logChannels.warns,
+          { content: payload.content, allowedMentions: { parse: [] } },
+        );
+      },
+    }),
+  });
+  const warnOptions = {
+    service: warns,
+    players: (serverId: string) =>
+      manager
+        .getOnlinePlayers(serverId)
+        .map((player) => ({ id: player.playFabId, name: player.name })),
+  };
+  const automod = new AutoModService({
+    config,
+    manager: {
+      on: manager.on.bind(manager),
+      off: manager.off.bind(manager),
+      isLiveAdmin: manager.isLiveAdmin.bind(manager),
+      send(serverId, command, options) {
+        if (/^(kick|ban|mute)\s/i.test(command)) getEchoAdmin(serverId);
+        return manager.send(serverId, command, options);
       },
     },
-    getEchoAdmin(serverId) {
-      const actor = config.servers.find((server) => server.id === serverId)?.rcon.punishmentActor;
-      if (!actor)
-        throw new Error('Configure the verified RCON punishment actor before enabling moderation');
-      return { source: 'console', ...actor };
+    words: new MongoWordListStore(),
+    infractions: new MongoInfractionStore(),
+    punishments: commandPunishments,
+    logger,
+    alertSink: async (alert) => {
+      await sendChannelMessage(discord.client, alert.channelId, {
+        content:
+          `AutoMod ${alert.kind}: ${escapeDiscordText(alert.playerName)} (${alert.playFabId})\n${alert.action ?? 'No action'}: ${alert.outcome}\n${escapeDiscordText(alert.detail ?? alert.matchedWords.join(', '))}`.slice(
+            0,
+            2000,
+          ),
+        allowedMentions: { parse: [] },
+      });
     },
-    checkLimits: createPunishmentPolicyCheck(policy),
-  };
+  });
   const mapvote = new MapVoteService({ servers: config.servers, manager, logger });
   registerDefaultInGameCommands(router, {
     mapvote,
     manager,
     killstreaks,
     moderation,
+    warns: warnOptions,
     requestAdmin: {
       config,
       logger,
@@ -223,7 +314,6 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
   });
 
-  const pending = new Set<Promise<unknown>>();
   function track(operation: Promise<unknown>, label: string): void {
     const task = operation
       .catch((error: unknown) => {
@@ -275,14 +365,33 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     policy,
     policyStore,
     policyNotifications,
+    warns,
+    automod,
+    stopCommandIntake() {
+      acceptingCommands = false;
+    },
     installHooks() {
+      acceptingCommands = true;
       setDefaultInfoServerManager(manager);
       setDefaultRconServerManager(manager);
       setDefaultAdminService(admins);
       setDefaultKillstreaksSource(killstreaks);
       setDefaultWhitelistService(whitelist);
+      setDefaultWarnCommandOptions(warnOptions);
+      setDefaultAutoModService(automod);
+      setDefaultModerationDeps({
+        manager,
+        punishments: commandPunishments,
+        checkLimits,
+        getEchoAdmin,
+        auditSink: createDiscordModerationAuditSink(discord.client.rest),
+      });
       return () => {
         mapvote.stop();
+        setDefaultWarnCommandOptions(undefined);
+        setDefaultAutoModService(undefined);
+        setDefaultModerationDeps({});
+        setDefaultModerationAuditSink(undefined);
         setDefaultWhitelistService(undefined);
         setDefaultKillstreaksSource(undefined);
         setDefaultAdminService(undefined);
@@ -309,6 +418,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     async drain() {
       await Promise.allSettled([...pending]);
+      await warns.flush();
       await punishments.flush();
     },
   };
@@ -341,6 +451,7 @@ export function createApplication(
     if (stopRequested) throw new Error('Application stopped during startup');
   }
   async function clean() {
+    services?.stopCommandIntake();
     const failures: unknown[] = [];
     while (cleanup.length) {
       const entry = cleanup.pop()!;
@@ -377,6 +488,9 @@ export function createApplication(
       checkRunning();
       cleanup.push({ name: 'admin guard', stop: () => runtime.guard.stop() });
       runtime.guard.start();
+      cleanup.push({ name: 'automod', stop: () => runtime.automod.stop() });
+      await runtime.automod.start();
+      checkRunning();
       cleanup.push({ name: 'whitelist', stop: () => runtime.whitelist.stop() });
       runtime.whitelist.start();
       cleanup.push({ name: 'event listeners', stop: runtime.attach() });

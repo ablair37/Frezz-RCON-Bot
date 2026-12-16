@@ -244,7 +244,7 @@ export class PunishmentService {
     if (!(await this.store.claimReport(idempotencyKey))) {
       return { duplicate, punishment: saved, adminActionRecorded: false };
     }
-    this.scheduleReport(persisted.punishment);
+    if (!input.suppressReport) this.scheduleReport(persisted.punishment);
     return {
       duplicate,
       punishment: persisted.punishment,
@@ -259,6 +259,11 @@ export class PunishmentService {
    * Returns an idempotent cancellation function for failed/abandoned RCON operations.
    */
   registerExpectedEcho(input: ExpectedEchoInput): () => void {
+    return this.registerCancellableExpectedEcho(input);
+  }
+
+  /** Cancel only this expectation if its command is rejected before a broadcast arrives. */
+  registerCancellableExpectedEcho(input: ExpectedEchoInput): () => void {
     const serverId = normalizeRequiredText(input.serverId, 'serverId');
     const type = normalizePunishmentType(input.type);
     const action = toBroadcastAction(type);
