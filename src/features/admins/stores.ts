@@ -136,5 +136,12 @@ export function createMongoAdminActivityStore(): AdminActivityStore {
         .exec();
       return docs.map(toActivityRecord);
     },
+    async findActivityForPlayer(playFabId) {
+      const docs = await AdminActivityModel.find({ playFabId })
+        .sort({ date: 1, serverId: 1, startedAt: 1 })
+        .lean<AdminActivity[]>()
+        .exec();
+      return docs.map(toActivityRecord);
+    },
   };
 }
