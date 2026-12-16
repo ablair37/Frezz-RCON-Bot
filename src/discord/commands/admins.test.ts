@@ -29,7 +29,6 @@ const server = {
   saveAdminActivity: true,
   teleportSystem: false,
   automod: false,
-  punishments: { save: true },
   killstreaks: { enabled: false, countBotKills: false },
   status: { updateIntervalSeconds: 60, showPlayerList: true, hideIpPort: false },
   mapVote: {
@@ -41,7 +40,6 @@ const server = {
     maps: [],
   },
   serverDown: { afterMinutes: 5, pingRoles: [] },
-  stats: {},
   logChannels: {},
   ingameCommands: [],
 } as unknown as ServerConfig;

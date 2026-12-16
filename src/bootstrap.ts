@@ -1,4 +1,9 @@
 import { MapVoteService } from './features/mapvote/index.js';
+import {
+  MongoTeleportStore,
+  TeleportService,
+  setDefaultTeleportService,
+} from './features/teleport/index.js';
 import { escapeDiscordText } from './features/moderation/report.js';
 import { escapeMarkdown, MessageFlags } from 'discord.js';
 import { createEscalationHandler, createEscalationTransport } from './discord/components/index.js';
@@ -84,6 +89,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
   const pending = new Set<Promise<unknown>>();
   const pendingEvents = new Set<Promise<unknown>>();
   let acceptingCommands = false;
+  let teleportReady = false;
   let intakeStopped = false;
   for (const server of config.servers) {
     if (
@@ -284,6 +290,13 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     store: new MongoStatusMessageStore(),
     logger,
   });
+  const teleportStore = new MongoTeleportStore();
+  const teleport = new TeleportService({
+    store: teleportStore,
+    manager,
+    servers: config.servers,
+    logger,
+  });
   const router = new InGameCommandRouter({ config, manager, logger });
   const policyStore = new MongoModerationPolicyStore();
   async function getRoleIds(discordId: string) {
@@ -409,6 +422,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     manager,
     killstreaks,
     moderation,
+    teleport,
     warns: warnOptions,
     requestAdmin: {
       config,
@@ -481,8 +495,25 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     policy,
     policyStore,
     policyNotifications,
+    teleportStore,
+    teleport,
     warns,
     automod,
+    async initializeTeleport() {
+      try {
+        await teleportStore.initialize();
+        teleportReady = true;
+        setDefaultTeleportService(teleport);
+      } catch (error) {
+        teleportReady = false;
+        teleport.disable();
+        setDefaultTeleportService(undefined);
+        logger.error(
+          { err: error },
+          'Teleport store initialization failed; disabling teleport features so startup can continue',
+        );
+      }
+    },
     async initializeEscalations() {
       if (handleEscalation) await EscalationModel.createIndexes();
     },
@@ -498,6 +529,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     installHooks() {
       acceptingCommands = true;
+      if (teleportReady) setDefaultTeleportService(teleport);
       setDefaultInfoServerManager(manager);
       setDefaultRconServerManager(manager);
       setDefaultAdminService(admins);
@@ -513,6 +545,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         auditSink: createDiscordModerationAuditSink(discord.client.rest),
       });
       return () => {
+        setDefaultTeleportService(undefined);
         mapvote.stop();
         setDefaultWarnCommandOptions(undefined);
         setDefaultAutoModService(undefined);
@@ -527,6 +560,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       };
     },
     attach() {
+      const detachTeleport = teleportReady ? teleport.attach(manager) : () => undefined;
       mapvote.attach(manager);
       manager.on('chat', onChatCommand);
       const detachKillstreaks = killstreaks.attach(manager);
@@ -534,6 +568,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       manager.on('serverDown', onDown);
       manager.on('serverUp', onUp);
       return () => {
+        detachTeleport();
         mapvote.stop();
         manager.off('chat', onChatCommand);
         detachKillstreaks();
@@ -626,6 +661,7 @@ export function createApplication(
       cleanup.push({ name: 'discord', stop: () => runtime.discord.stop() });
       cleanup.push({ name: 'command hooks', stop: runtime.installHooks() });
       await runtime.policyStore.initialize();
+      await runtime.initializeTeleport();
       checkRunning();
       await runtime.initializeEscalations();
       checkRunning();
