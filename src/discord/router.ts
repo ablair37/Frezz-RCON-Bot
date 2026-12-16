@@ -5,6 +5,7 @@ import {
   type Interaction,
   type InteractionEditReplyOptions,
   type MessageComponentInteraction,
+  type ModalSubmitInteraction,
 } from 'discord.js';
 import type { Logger } from 'pino';
 import type { AppConfig, ServerConfig } from '../config/index.js';
@@ -27,7 +28,7 @@ export const MESSAGES = {
   unknownServer: 'Unknown server. Pick one from the list.',
   failed: 'Something went wrong. Nothing more was done; the error was logged.',
   noReply: 'Done.',
-  expired: 'These buttons have expired. Run the command again.',
+  expired: 'These controls have expired. Run the command again.',
 } as const;
 
 export interface RouterDeps {
@@ -51,6 +52,7 @@ export function createInteractionHandler(
       if (interaction.isChatInputCommand()) await handleCommand(interaction, deps);
       else if (interaction.isAutocomplete()) await handleAutocomplete(interaction, deps);
       else if (interaction.isMessageComponent()) await handleComponent(interaction);
+      else if (interaction.isModalSubmit()) await ephemeral(interaction, MESSAGES.expired);
     } catch (error) {
       // handleCommand already answers its own errors; this catches failures in answering.
       deps.logger.error(
@@ -62,7 +64,7 @@ export function createInteractionHandler(
 }
 
 async function ephemeral(
-  interaction: ChatInputCommandInteraction | MessageComponentInteraction,
+  interaction: ChatInputCommandInteraction | MessageComponentInteraction | ModalSubmitInteraction,
   content: string,
 ): Promise<void> {
   await interaction.reply({ content, flags: MessageFlags.Ephemeral, allowedMentions: NO_MENTIONS });

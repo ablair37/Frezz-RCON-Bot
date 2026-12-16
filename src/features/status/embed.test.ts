@@ -42,7 +42,6 @@ function makeServer(overrides: ServerOverrides = {}): ServerConfig {
     teleportSystem: false,
     automod: false,
     whitelist: { enabled: false, kickOnlineOnEnable: true },
-    punishments: { save: true },
     killstreaks: { enabled: false, countBotKills: false },
     status: {
       ...(channel ? { channel } : {}),
@@ -60,7 +59,6 @@ function makeServer(overrides: ServerOverrides = {}): ServerConfig {
       maps: [],
     },
     serverDown: { afterMinutes: 5, pingRoles: [] },
-    stats: {},
     logChannels: {},
     ingameCommands: [],
   };

@@ -1,3 +1,4 @@
+import { sanitizeRconFreeText } from '../rcon/text.js';
 import type { Logger } from 'pino';
 import {
   TokenBucket,
@@ -50,11 +51,7 @@ export function sanitizeSayMessage(message: string, maxLength = DEFAULT_MAX_SAY_
     throw new RangeError('maxLength must be a positive integer');
   }
 
-  const cleaned = message
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const cleaned = sanitizeRconFreeText(message, Number.MAX_SAFE_INTEGER);
   if (cleaned === '') {
     return '';
   }

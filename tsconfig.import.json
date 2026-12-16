@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "dist/import",
+    "noEmit": false,
+    "sourceMap": true
+  },
+  "include": ["scripts/import/**/*.ts"],
+  "exclude": ["node_modules", "dist", "coverage", "scripts/**/*.test.ts", "scripts/**/*.spec.ts"]
+}
