@@ -3,7 +3,7 @@ import { PunishmentModel } from '../../db/models/index.js';
 import type { PersistedPunishment } from './types.js';
 
 export type EscalationStatus =
-  'pending' | 'processing' | 'approved' | 'denied' | 'failed' | 'unknown' | 'expired';
+  'pending' | 'processing' | 'approved' | 'denied' | 'failed' | 'unknown' | 'expired' | 'resolved';
 export interface MessageLocation {
   channelId: string;
   messageId: string;
@@ -25,6 +25,11 @@ export interface EscalationRequest {
   active: boolean;
   source: MessageLocation;
   notification?: MessageLocation;
+  processingAt?: Date;
+  resolvedAt?: Date;
+  resolvedById?: string;
+  resolvedByName?: string;
+  resolutionReason?: string;
   reviewerId?: string;
   reviewerName?: string;
   denialReason?: string;
@@ -62,12 +67,26 @@ const schema = new Schema<EscalationRequest>(
     expiresAt: Date,
     status: {
       type: String,
-      enum: ['pending', 'processing', 'approved', 'denied', 'failed', 'unknown', 'expired'],
+      enum: [
+        'pending',
+        'processing',
+        'approved',
+        'denied',
+        'failed',
+        'unknown',
+        'expired',
+        'resolved',
+      ],
       required: true,
     },
     active: { type: Boolean, required: true },
     source: location,
     notification: location,
+    processingAt: Date,
+    resolvedAt: Date,
+    resolvedById: String,
+    resolvedByName: String,
+    resolutionReason: { type: String, maxlength: 1000 },
     reviewerId: String,
     reviewerName: String,
     denialReason: { type: String, maxlength: 1000 },
