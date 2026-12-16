@@ -1,3 +1,4 @@
+import { createTeleportCommands } from '../../features/teleport/commands.js';
 import { addAdminCommand } from './addadmin.js';
 import { whitelistCommand } from '../../features/whitelist/command.js';
 import { killstreaksCommand } from './killstreaks.js';
@@ -75,6 +76,7 @@ export type {
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
 export const commands: readonly SlashCommand[] = [
+  ...createTeleportCommands(),
   killstreaksCommand,
   whitelistCommand,
   ...historyCommands,

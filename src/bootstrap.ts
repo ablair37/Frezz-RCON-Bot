@@ -1,3 +1,8 @@
+import {
+  MongoTeleportStore,
+  TeleportService,
+  setDefaultTeleportService,
+} from './features/teleport/index.js';
 import { escapeMarkdown } from 'discord.js';
 import type { Logger } from 'pino';
 import type { AppConfig } from './config/index.js';
@@ -170,6 +175,13 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     store: new MongoStatusMessageStore(),
     logger,
   });
+  const teleportStore = new MongoTeleportStore();
+  const teleport = new TeleportService({
+    store: teleportStore,
+    manager,
+    servers: config.servers,
+    logger,
+  });
   const router = new InGameCommandRouter({ config, manager, logger });
   const policyStore = new MongoModerationPolicyStore();
   const policy = new ModerationPolicy({
@@ -213,6 +225,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     manager,
     killstreaks,
     moderation,
+    teleport,
     requestAdmin: {
       config,
       logger,
@@ -271,13 +284,17 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     policy,
     policyStore,
     policyNotifications,
+    teleportStore,
+    teleport,
     installHooks() {
+      setDefaultTeleportService(teleport);
       setDefaultInfoServerManager(manager);
       setDefaultRconServerManager(manager);
       setDefaultAdminService(admins);
       setDefaultKillstreaksSource(killstreaks);
       setDefaultWhitelistService(whitelist);
       return () => {
+        setDefaultTeleportService(undefined);
         setDefaultWhitelistService(undefined);
         setDefaultKillstreaksSource(undefined);
         setDefaultAdminService(undefined);
@@ -287,12 +304,14 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       };
     },
     attach() {
+      const detachTeleport = teleport.attach(manager);
       const detachRouter = router.attach(manager);
       const detachKillstreaks = killstreaks.attach(manager);
       manager.on('punishment', onPunishment);
       manager.on('serverDown', onDown);
       manager.on('serverUp', onUp);
       return () => {
+        detachTeleport();
         detachRouter();
         detachKillstreaks();
         manager.off('punishment', onPunishment);
@@ -355,6 +374,7 @@ export function createApplication(
       cleanup.push({ name: 'discord', stop: () => runtime.discord.stop() });
       cleanup.push({ name: 'command hooks', stop: runtime.installHooks() });
       await runtime.policyStore.initialize();
+      await runtime.teleportStore.initialize();
       checkRunning();
       await runtime.discord.start();
       checkRunning();

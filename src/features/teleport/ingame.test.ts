@@ -22,7 +22,8 @@ class FakeInGameManager extends EventEmitter implements TeleportServerManager {
   readonly states = new Map<string, Pick<ServerLiveState, 'connected' | 'map' | 'players'>>();
   readonly players = new Map<string, OnlinePlayer[]>();
   readonly admins = new Map<string, Set<string>>();
-  sendHandler: (serverId: string, command: string) => Promise<string> = () => Promise.resolve('OK');
+  sendHandler: (serverId: string, command: string) => Promise<string> = (serverId, command) =>
+    Promise.resolve(command === 'info' ? `Map: ${this.states.get(serverId)?.map ?? ''}` : 'OK');
 
   send(serverId: string, command: string): Promise<string> {
     this.sent.push({ serverId, command });
@@ -294,5 +295,42 @@ describe('in-game !tp and !tpwith commands', () => {
       cmd.includes(PF_PLAYER) ? Promise.resolve('Player not found') : Promise.resolve('OK');
     await router.handleChat('eu_1', chatLine(PF_ADMIN, 'AdminBob', '!tpwith Sir Knight 1 2 3'));
     expect(saysFrom(manager).at(-1)).toContain('failed to teleport Sir Knight');
+  });
+});
+
+describe('teleport review regressions', () => {
+  it.each(['tp', 'tpwith'])(
+    'rejects ambiguous unquoted splits in !%s and accepts quoting',
+    async (command) => {
+      const { store, manager, router } = setupHarness();
+      manager.players.set('eu_1', [
+        makeOnlinePlayer(PF_ADMIN, 'Admin'),
+        makeOnlinePlayer(PF_PLAYER, 'Bob'),
+        makeOnlinePlayer(PF_PLAYER_2, 'Bob North'),
+      ]);
+      for (const name of ['North Gate', 'Gate'])
+        await store.create(
+          { map: 'Contraband', name, coordinates: { x: 1, y: 2, z: 3 } },
+          FIXED_NOW,
+        );
+      await router.handleChat('eu_1', chatLine(PF_ADMIN, 'Admin', `!${command} Bob North Gate`));
+      expect(teleportsFrom(manager)).toEqual([]);
+      expect(saysFrom(manager).at(-1)).toContain('Ambiguous');
+      await router.handleChat('eu_1', chatLine(PF_ADMIN, 'Admin', `!${command} "Bob North" Gate`));
+      expect(teleportsFrom(manager).at(-1)).toContain(PF_PLAYER_2);
+    },
+  );
+  it('accepts Steam64 IDs for self, target, and tpwith dispatch', async () => {
+    const { manager, router } = setupHarness();
+    const steam = '76561198000000001';
+    manager.players.set('eu_1', [
+      makeOnlinePlayer(PF_ADMIN, 'AdminBob'),
+      makeOnlinePlayer(steam, 'Steam User'),
+    ]);
+    await router.handleChat('eu_1', chatLine(steam, 'Steam User', '!tp 1 2 3'));
+    await router.handleChat('eu_1', chatLine(PF_ADMIN, 'AdminBob', `!tp ${steam} 1 2 3`));
+    await router.handleChat('eu_1', chatLine(PF_ADMIN, 'AdminBob', `!tpwith ${steam} 1 2 3`));
+    expect(teleportsFrom(manager)).toHaveLength(4);
+    expect(teleportsFrom(manager).filter((cmd) => cmd.includes(steam))).toHaveLength(3);
   });
 });

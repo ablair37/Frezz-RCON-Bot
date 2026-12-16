@@ -1,4 +1,5 @@
 export {
+  setDefaultTeleportService,
   createTeleportAddCommand,
   createTeleportCommands,
   createTeleportEditCommand,

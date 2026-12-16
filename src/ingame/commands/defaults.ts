@@ -1,3 +1,7 @@
+import {
+  createTeleportInGameCommands,
+  type TeleportService,
+} from '../../features/teleport/index.js';
 import type { KillstreakTracker } from '../../features/killstreaks/index.js';
 import type { InGameCommandRouter } from '../router.js';
 import { registerKillstreakCommands } from './killstreaks.js';
@@ -16,6 +20,7 @@ export interface DefaultInGameCommandOptions {
   requestAdmin: RequestAdminOptions;
   moderation: Omit<InGameModerationOptions, 'manager'>;
   link?: InGameLinkOptions;
+  teleport?: TeleportService;
 }
 
 /** Register once before attaching the router. Server allow-lists and live admin checks still apply. */
@@ -23,6 +28,7 @@ export function registerDefaultInGameCommands(
   router: Pick<InGameCommandRouter, 'register'>,
   options: DefaultInGameCommandOptions,
 ): void {
+  for (const command of createTeleportInGameCommands(options.teleport)) router.register(command);
   router.register(createTimeleftCommand(options.manager));
   router.register(createRequestAdminCommand(options.requestAdmin));
   router.register(createInGameLinkCommand(options.link));

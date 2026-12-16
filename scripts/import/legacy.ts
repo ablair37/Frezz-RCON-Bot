@@ -732,6 +732,7 @@ export function mapTeleportLocationsJson(
         nameKey: locationName.toLowerCase(),
         aliases,
         aliasKeys,
+        lookupKeys: [...new Set([locationName.toLowerCase(), ...aliasKeys])],
         coordinates,
         updatedAt,
       });

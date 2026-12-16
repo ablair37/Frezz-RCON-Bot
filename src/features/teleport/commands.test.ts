@@ -1,3 +1,4 @@
+import { setDefaultTeleportService } from './commands.js';
 import { EventEmitter } from 'node:events';
 import { pino } from 'pino';
 import { describe, expect, it, vi } from 'vitest';
@@ -144,6 +145,24 @@ function makeAutocompleteContext(
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe('teleport Discord slash commands', () => {
+  it('uses the installed runtime service and becomes unavailable after cleanup', async () => {
+    const service = new TeleportService({ store: new MemoryTeleportStore() });
+    const command = createTeleportLocationsCommand();
+    setDefaultTeleportService(service);
+    try {
+      await service.addLocation({ map: 'Grad', name: 'Tower', coordinates: { x: 1, y: 2, z: 3 } });
+      const ctx = makeCommandContext({ roleIds: null });
+      await command.execute(ctx.ctx);
+      expect(String(ctx.replies[0])).toContain('Grad');
+    } finally {
+      setDefaultTeleportService(undefined);
+    }
+    const stopped = makeCommandContext({ roleIds: null });
+    await command.execute(stopped.ctx);
+    expect(stopped.replies[0]).toContain('not available');
+    expect(await command.autocomplete?.(makeAutocompleteContext('map', ''))).toEqual([]);
+  });
+
   it('registers all 4 commands with expected access and visibility', () => {
     const service = new TeleportService({ store: new MemoryTeleportStore() });
     const cmds = createTeleportCommands(service);

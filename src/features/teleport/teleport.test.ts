@@ -42,7 +42,8 @@ class FakeTeleportManager extends EventEmitter implements TeleportServerManager 
   readonly states = new Map<string, Pick<ServerLiveState, 'connected' | 'map' | 'players'>>();
   readonly players = new Map<string, OnlinePlayer[]>();
   readonly admins = new Map<string, Set<string>>();
-  sendHandler: (serverId: string, command: string) => Promise<string> = () => Promise.resolve('OK');
+  sendHandler: (serverId: string, command: string) => Promise<string> = (serverId, command) =>
+    Promise.resolve(command === 'info' ? `Map: ${this.states.get(serverId)?.map ?? ''}` : 'OK');
   refreshHandler?: (serverId: string) => Promise<void>;
 
   send(serverId: string, command: string): Promise<string> {
@@ -357,14 +358,11 @@ describe('TeleportService', () => {
 
     // Simulate failed refresh (RCON error): must return null and NOT cache a stale map.
     manager.states.set('eu_1', { connected: true, map: null, players: new Map() });
-    manager.refreshHandler = () => Promise.reject(new Error('timeout'));
+    manager.sendHandler = () => Promise.reject(new Error('timeout'));
     expect(await service.getCurrentMap('eu_1')).toBeNull();
 
     // Subsequent match start updates live state -> picks up the new map cleanly.
-    manager.refreshHandler = () => {
-      manager.states.set('eu_1', { connected: true, map: 'Grad', players: new Map() });
-      return Promise.resolve();
-    };
+    manager.sendHandler = () => Promise.resolve('Map: Grad');
     const inProgress: ServerMatchStateEvent = {
       serverId: 'eu_1',
       serverName: 'EU #1',
@@ -463,5 +461,131 @@ describe('TeleportService', () => {
       { serverId: 'eu_1', command: `teleportplayer ${PF_ADMIN} x=10.5,y=-20.25,z=300.125` },
       { serverId: 'eu_1', command: `teleportplayer ${PF_PLAYER} x=10.5,y=-20.25,z=300.125` },
     ]);
+  });
+});
+
+describe('teleport review regressions', () => {
+  it('rejects stale cached maps after a swallowed refresh failure and reconnect', async () => {
+    const manager = new FakeTeleportManager();
+    manager.states.set('eu_1', { connected: true, map: 'Contraband', players: new Map() });
+    manager.refreshHandler = () => Promise.resolve();
+    manager.sendHandler = () => Promise.reject(new Error('info timed out'));
+    const service = new TeleportService({
+      store: new MemoryTeleportStore(),
+      manager,
+      servers: makeServers(),
+    });
+    service.attach();
+    expect(await service.getCurrentMap('eu_1')).toBeNull();
+    manager.sendHandler = () => Promise.resolve('Map: Grad');
+    expect(await service.getCurrentMap('eu_1')).toBe('Grad');
+    manager.emit('stateChange', {
+      serverId: 'eu_1',
+      connected: true,
+      state: manager.getServerState('eu_1'),
+    });
+    manager.sendHandler = () => Promise.reject(new Error('info timed out'));
+    expect(await service.getCurrentMap('eu_1')).toBeNull();
+  });
+  it('does not publish a map response from an older connection', async () => {
+    const manager = new FakeTeleportManager();
+    manager.states.set('eu_1', { connected: true, map: 'Contraband', players: new Map() });
+    let release!: (value: string) => void;
+    manager.sendHandler = () =>
+      new Promise((resolve) => {
+        release = resolve;
+      });
+    const service = new TeleportService({ store: new MemoryTeleportStore(), manager });
+    service.attach();
+    const old = service.getCurrentMap('eu_1');
+    manager.emit('stateChange', {
+      serverId: 'eu_1',
+      connected: true,
+      state: manager.getServerState('eu_1'),
+    });
+    manager.sendHandler = () => Promise.resolve('Map: Grad');
+    expect(await service.getCurrentMap('eu_1')).toBe('Grad');
+    release('Map: Contraband');
+    expect(await old).toBeNull();
+    expect(await service.getCurrentMap('eu_1')).toBe('Grad');
+  });
+  it('escapes masked links in teleport display text', () => {
+    const text = escapeDiscordText('[Official](https://example.com) @everyone');
+    expect(text).not.toContain('](https');
+    expect(text).not.toContain('@everyone');
+  });
+  it.each([
+    [
+      { name: 'Tower', aliases: ['Shared'] },
+      { name: 'Arena', aliases: ['shared'] },
+    ],
+    [
+      { name: 'Tower', aliases: ['Shared'] },
+      { name: 'Shared', aliases: [] },
+    ],
+  ])('maps a concurrent namespace collision to a conflict', async (a, b) => {
+    // Both preflight lookups miss. The collection/index boundary decides the winner.
+    vi.spyOn(TeleportModel, 'findOne').mockImplementation(
+      () =>
+        ({
+          lean() {
+            return this;
+          },
+          exec: () => Promise.resolve(null),
+        }) as never,
+    );
+    const claimed = new Set<string>();
+    vi.spyOn(TeleportModel, 'create').mockImplementation((input: unknown) => {
+      const doc = input as { mapKey: string; lookupKeys: string[] };
+      const keys = doc.lookupKeys.map((key) => `${doc.mapKey}:${key}`);
+      if (keys.some((key) => claimed.has(key)))
+        return Promise.reject(Object.assign(new Error('duplicate'), { code: 11000 }));
+      keys.forEach((key) => claimed.add(key));
+      return Promise.resolve(input) as never;
+    });
+    const store = new MongoTeleportStore();
+    const results = await Promise.allSettled(
+      [a, b].map((input) =>
+        store.create({ map: 'Contraband', ...input, coordinates: { x: 1, y: 2, z: 3 } }, FIXED_NOW),
+      ),
+    );
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find((result) => result.status === 'rejected')).toMatchObject({
+      reason: expect.any(TeleportConflictError),
+    });
+    expect(TeleportModel.schema.indexes()).toContainEqual([
+      { mapKey: 1, lookupKeys: 1 },
+      expect.objectContaining({ unique: true }),
+    ]);
+  });
+  it('backfills namespace keys before building indexes and propagates legacy collisions', async () => {
+    const backfill = vi.spyOn(TeleportModel.collection, 'updateMany').mockResolvedValue({
+      acknowledged: true,
+      matchedCount: 2,
+      modifiedCount: 2,
+      upsertedCount: 0,
+      upsertedId: null,
+    });
+    const indexes = vi
+      .spyOn(TeleportModel, 'createIndexes')
+      .mockRejectedValue(new Error('duplicate legacy alias'));
+    await expect(new MongoTeleportStore().initialize()).rejects.toThrow('duplicate legacy alias');
+    expect(backfill).toHaveBeenCalledWith({}, [
+      { $set: { lookupKeys: { $setUnion: [['$nameKey'], { $ifNull: ['$aliasKeys', []] }] } } },
+    ]);
+    expect(backfill.mock.invocationCallOrder[0]).toBeLessThan(indexes.mock.invocationCallOrder[0]!);
+  });
+  it('normalizes the shared namespace and rejects partial query updates', async () => {
+    const doc = new TeleportModel({
+      map: ' Contraband ',
+      name: ' Tower ',
+      aliases: [' Roof '],
+      coordinates: { x: 0, y: 0, z: 0 },
+    });
+    await doc.validate();
+    expect(doc.lookupKeys).toEqual(['tower', 'roof']);
+    await expect(
+      TeleportModel.updateOne({ nameKey: 'tower' }, { $set: { aliases: ['Arena'] } }),
+    ).rejects.toThrow('both name and aliases');
   });
 });

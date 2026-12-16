@@ -80,6 +80,7 @@ function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) =
     createServices: vi.fn<typeof createRuntimeServices>((appConfig, appLogger) => {
       const runtime = createRuntimeServices(appConfig, appLogger);
       vi.spyOn(runtime.policyStore, 'initialize').mockResolvedValue();
+      vi.spyOn(runtime.teleportStore, 'initialize').mockResolvedValue();
       vi.spyOn(runtime.policy, 'flushNotifications').mockResolvedValue();
       vi.spyOn(runtime.manager, 'start').mockImplementation(() => {
         order.push('rcon:start');
@@ -160,6 +161,16 @@ describe('production composition with external I/O stubbed', () => {
       { playFabId: id, startedAt },
     ]);
     expect(await store.findOpenActivity()).toHaveLength(1);
+  });
+
+  it('fails startup before Discord login when teleport namespace initialization fails', async () => {
+    const { app, discordStart, deps } = setup((runtime) => {
+      vi.mocked(runtime.teleportStore.initialize).mockRejectedValue(new Error('duplicate alias'));
+    });
+    await expect(app.start()).rejects.toThrow('duplicate alias');
+    expect(discordStart).not.toHaveBeenCalled();
+    expect(app.services!.manager.start).not.toHaveBeenCalled();
+    expect(deps.disconnect).toHaveBeenCalledOnce();
   });
 
   it('fails startup before Discord login when policy store initialization fails', async () => {
@@ -289,6 +300,8 @@ describe('production composition with external I/O stubbed', () => {
       'requestadmin',
       'timeleft',
       'topkillstreak',
+      'tp',
+      'tpwith',
       'unban',
       'unmute',
     ]);

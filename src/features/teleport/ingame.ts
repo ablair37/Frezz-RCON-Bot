@@ -6,6 +6,7 @@ import {
 import type { TeleportService } from './service.js';
 import {
   TeleportError,
+  TeleportValidationError,
   type TeleportLocationRecord,
   type TeleportPlayerResolution,
   type TeleportWithResult,
@@ -92,6 +93,19 @@ function findBestPlayerLocationSplit(
     return null;
   }
 
+  const distinct = new Set(
+    matches.flatMap((match) =>
+      match.resolution.kind === 'found'
+        ? [JSON.stringify([match.resolution.player.playFabId, match.location.nameKey])]
+        : [],
+    ),
+  );
+  if (distinct.size > 1) {
+    throw new TeleportValidationError(
+      'Ambiguous player and location. Quote the player or location, or use an exact player ID.',
+    );
+  }
+
   matches.sort(
     (a, b) =>
       resolutionRank(a.resolution) - resolutionRank(b.resolution) || a.splitIndex - b.splitIndex,
@@ -165,8 +179,8 @@ function formatTeleportWithOutcome(
  * - `!tp <location>` or `!tp <x> <y> <z>` teleports the caller.
  * - `!tp <player> <location | x y z>` teleports another player (admins only).
  */
-export function createTpCommand(service: TeleportService): InGameCommandDefinition {
-  const scopedServers = service.hasConfiguredServers()
+export function createTpCommand(service?: TeleportService): InGameCommandDefinition {
+  const scopedServers = service?.hasConfiguredServers()
     ? { servers: service.getEnabledServerIds() }
     : {};
 
@@ -176,6 +190,10 @@ export function createTpCommand(service: TeleportService): InGameCommandDefiniti
     adminOnly: false,
     ...scopedServers,
     async handler(ctx) {
+      if (!service) {
+        await ctx.reply('Teleport service is not available.');
+        return;
+      }
       if (!service.isEnabledOnServer(ctx.serverId)) {
         await ctx.reply('Teleport system is not enabled on this server.');
         return;
@@ -297,8 +315,8 @@ export function createTpCommand(service: TeleportService): InGameCommandDefiniti
  * Admin-only in-game `!tpwith` / `!teleportwith` command:
  * teleports both the admin caller and the target player to a saved location or float coordinates.
  */
-export function createTpWithCommand(service: TeleportService): InGameCommandDefinition {
-  const scopedServers = service.hasConfiguredServers()
+export function createTpWithCommand(service?: TeleportService): InGameCommandDefinition {
+  const scopedServers = service?.hasConfiguredServers()
     ? { servers: service.getEnabledServerIds() }
     : {};
 
@@ -308,6 +326,10 @@ export function createTpWithCommand(service: TeleportService): InGameCommandDefi
     adminOnly: true,
     ...scopedServers,
     async handler(ctx) {
+      if (!service) {
+        await ctx.reply('Teleport service is not available.');
+        return;
+      }
       if (!ctx.isAdmin) {
         await ctx.reply(NON_ADMIN_REPLY);
         return;
@@ -409,7 +431,7 @@ function resolutionName(split: SplitMatch): string {
 
 /** Returns all in-game teleport commands (`!tp` and `!tpwith`). */
 export function createTeleportInGameCommands(
-  service: TeleportService,
+  service?: TeleportService,
 ): readonly InGameCommandDefinition[] {
   return [createTpCommand(service), createTpWithCommand(service)];
 }

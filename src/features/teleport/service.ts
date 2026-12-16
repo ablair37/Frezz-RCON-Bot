@@ -73,6 +73,15 @@ export class TeleportService {
   private readonly serversConfigured: boolean;
   private readonly trackedMaps = new Map<string, string>();
   private readonly staleServers = new Set<string>();
+  private readonly mapRevisions = new Map<string, number>();
+
+  private invalidateMap(serverId: string): number {
+    const revision = (this.mapRevisions.get(serverId) ?? 0) + 1;
+    this.mapRevisions.set(serverId, revision);
+    this.trackedMaps.delete(serverId);
+    this.staleServers.add(serverId);
+    return revision;
+  }
 
   constructor(options: TeleportServiceOptions) {
     this.store = options.store;
@@ -122,8 +131,7 @@ export class TeleportService {
       const { serverId } = payload;
       const state = payload.event.state;
       if (state === 'leaving_map') {
-        this.trackedMaps.delete(serverId);
-        this.staleServers.add(serverId);
+        this.invalidateMap(serverId);
         return;
       }
       if (state === 'in_progress' || state === 'waiting_to_start') {
@@ -139,18 +147,8 @@ export class TeleportService {
 
     const onStateChange = (payload: ServerStateChangeEvent): void => {
       const { serverId } = payload;
-      if (!payload.connected) {
-        this.trackedMaps.delete(serverId);
-        this.staleServers.add(serverId);
-        return;
-      }
-      const map = payload.state.map?.trim();
-      if (map) {
-        this.trackedMaps.set(serverId, map);
-        this.staleServers.delete(serverId);
-      } else {
-        this.staleServers.add(serverId);
-      }
+      // A connection event may carry the previous connection's cached map.
+      this.invalidateMap(serverId);
     };
 
     manager.on('matchstate', onMatchState);
@@ -164,57 +162,38 @@ export class TeleportService {
       detached = true;
       manager.off?.('matchstate', onMatchState);
       manager.off?.('stateChange', onStateChange);
+      for (const serverId of this.mapRevisions.keys()) this.invalidateMap(serverId);
     };
   }
 
   /**
-   * Refreshes the current map from the server manager (`refreshServer` or RCON `info`).
+   * Refreshes the current map directly from a successful RCON `info` response.
    * Never caches failures: on error or missing map, clears the cached map and returns `null`.
    */
   async refreshCurrentMap(
     serverId: string,
     manager: TeleportServerManager | undefined = this.manager,
   ): Promise<string | null> {
-    if (!manager) {
-      this.trackedMaps.delete(serverId);
-      return null;
-    }
-
-    const initialState = manager.getServerState(serverId);
-    if (initialState && !initialState.connected) {
-      this.trackedMaps.delete(serverId);
-      this.staleServers.add(serverId);
-      return null;
-    }
-
+    const revision = this.invalidateMap(serverId);
+    if (!manager || manager.getServerState(serverId)?.connected === false) return null;
     try {
-      if (manager.refreshServer) {
-        await manager.refreshServer(serverId);
-        const refreshedMap = manager.getServerState(serverId)?.map?.trim();
-        if (refreshedMap) {
-          this.trackedMaps.set(serverId, refreshedMap);
-          this.staleServers.delete(serverId);
-          return refreshedMap;
-        }
-      }
-
+      // refreshServer absorbs query failures and can retain an old map. Only a
+      // successful info response from this connection establishes freshness.
       const infoRaw = await manager.send(serverId, 'info');
-      const parsed = parseServerInfo(infoRaw);
-      const map = parsed.map?.trim();
+      if (
+        this.mapRevisions.get(serverId) !== revision ||
+        manager.getServerState(serverId)?.connected === false
+      )
+        return null;
+      const map = parseServerInfo(infoRaw).map?.trim();
       if (map) {
         this.trackedMaps.set(serverId, map);
         this.staleServers.delete(serverId);
         return map;
       }
     } catch (error) {
-      this.logger?.warn(
-        { err: error instanceof Error ? error : new Error(String(error)), serverId },
-        'Failed to query current map via RCON',
-      );
+      this.logger?.warn({ err: error, serverId }, 'Failed to query current map via RCON');
     }
-
-    this.trackedMaps.delete(serverId);
-    this.staleServers.add(serverId);
     return null;
   }
 
@@ -235,11 +214,6 @@ export class TeleportService {
     }
 
     if (!this.staleServers.has(serverId)) {
-      const liveMap = state?.map?.trim();
-      if (liveMap) {
-        this.trackedMaps.set(serverId, liveMap);
-        return liveMap;
-      }
       const cached = this.trackedMaps.get(serverId);
       if (cached) {
         return cached;

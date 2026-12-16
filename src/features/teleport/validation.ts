@@ -1,4 +1,4 @@
-import { escapeMarkdown } from 'discord.js';
+import { escapeDiscordText as escapeModerationText } from '../moderation/report.js';
 import { isValidDiscordId, isValidPlayFabId, type Coordinates } from '../../db/index.js';
 import { TeleportValidationError } from './types.js';
 
@@ -150,12 +150,13 @@ export function formatCoordinates(coords: Coordinates): string {
   return `X=${formatCoordinate(coords.x)}, Y=${formatCoordinate(coords.y)}, Z=${formatCoordinate(coords.z)}`;
 }
 
-/** Validates and upper-cases a PlayFab ID, rejecting Discord snowflakes. */
+/** Validates a PlayFab ID or legacy 17-digit Steam64 ID, rejecting other snowflakes. */
 export function normalizePlayFabId(raw: string): string {
   if (typeof raw !== 'string') {
     throw new TeleportValidationError('PlayFab ID must be a string.');
   }
   const trimmed = raw.trim();
+  if (/^\d{17}$/.test(trimmed)) return trimmed;
   if (isValidDiscordId(trimmed)) {
     throw new TeleportValidationError('Discord IDs cannot be used as PlayFab IDs.');
   }
@@ -188,10 +189,5 @@ export function sanitizeRconText(value: string): string {
 
 /** Escapes Discord markdown and neutralizes `@everyone`/`@here` and `<@...>` mentions. */
 export function escapeDiscordText(value: string): string {
-  const oneLine = value.replace(/\r?\n/g, ' ');
-  return escapeMarkdown(oneLine)
-    .replace(/~/g, '\\~')
-    .replace(/\|\|/g, '\\|\\|')
-    .replace(/@(everyone|here)\b/gi, (match) => `@\u200b${match.slice(1)}`)
-    .replace(/<([@#][!&]?)(\d+)>/g, '<$1\u200b$2>');
+  return escapeModerationText(value.replace(/\r?\n/g, ' '));
 }

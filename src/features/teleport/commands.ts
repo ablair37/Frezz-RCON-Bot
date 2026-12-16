@@ -7,6 +7,12 @@ import type {
 import { confirm } from '../../discord/components/prompt.js';
 import { canUseCommand, memberRoleIds, type MemberLike } from '../../discord/permissions.js';
 import type { TeleportService } from './service.js';
+
+let defaultTeleportService: TeleportService | undefined;
+export function setDefaultTeleportService(service: TeleportService | undefined): void {
+  defaultTeleportService = service;
+}
+
 import { TeleportError, type TeleportLocationRecord } from './types.js';
 import {
   escapeDiscordText,
@@ -128,7 +134,7 @@ function formatDiscordLocation(loc: TeleportLocationRecord, index: number): stri
 
 /** `/teleportlocations [map]` — public command listing configured maps or locations on a map. */
 export function createTeleportLocationsCommand(
-  service: TeleportService,
+  injectedService?: TeleportService,
   options: TeleportCommandOptions = {},
 ): SlashCommand {
   const builder = new SlashCommandBuilder()
@@ -147,6 +153,8 @@ export function createTeleportLocationsCommand(
     access: 'public',
     visibility: options.publicLocations === false ? 'ephemeral' : 'public',
     async autocomplete(ctx) {
+      const service = injectedService ?? defaultTeleportService;
+      if (!service) return [];
       const focused = focusedStringValue(ctx);
       if (focused.name !== 'map') {
         return [];
@@ -154,6 +162,11 @@ export function createTeleportLocationsCommand(
       return mapAutocomplete(service, focused.value);
     },
     async execute(ctx) {
+      const service = injectedService ?? defaultTeleportService;
+      if (!service) {
+        await ctx.reply('Teleport service is not available.');
+        return;
+      }
       const rawMap = ctx.interaction.options.getString('map');
       const trimmedMap = rawMap?.trim() ?? '';
 
@@ -230,7 +243,7 @@ export function createTeleportLocationsCommand(
 }
 
 /** `/teleportadd` — role-restricted owner CRUD command to create a teleport location. */
-export function createTeleportAddCommand(service: TeleportService): SlashCommand {
+export function createTeleportAddCommand(injectedService?: TeleportService): SlashCommand {
   const builder = new SlashCommandBuilder()
     .setName('teleportadd')
     .setDescription('Add a teleport location for a map')
@@ -265,6 +278,8 @@ export function createTeleportAddCommand(service: TeleportService): SlashCommand
     access: 'restricted',
     visibility: 'ephemeral',
     async autocomplete(ctx) {
+      const service = injectedService ?? defaultTeleportService;
+      if (!service) return [];
       const focused = focusedStringValue(ctx);
       if (focused.name !== 'map') {
         return [];
@@ -272,6 +287,11 @@ export function createTeleportAddCommand(service: TeleportService): SlashCommand
       return mapAutocomplete(service, focused.value);
     },
     async execute(ctx) {
+      const service = injectedService ?? defaultTeleportService;
+      if (!service) {
+        await ctx.reply('Teleport service is not available.');
+        return;
+      }
       if (!isRestrictedCommandAllowed(ctx, 'teleportadd')) {
         await ctx.reply('You do not have permission to use `/teleportadd`.');
         return;
@@ -307,7 +327,7 @@ export function createTeleportAddCommand(service: TeleportService): SlashCommand
 }
 
 /** `/teleportedit` — role-restricted owner CRUD command to update coordinates, name, or aliases. */
-export function createTeleportEditCommand(service: TeleportService): SlashCommand {
+export function createTeleportEditCommand(injectedService?: TeleportService): SlashCommand {
   const builder = new SlashCommandBuilder()
     .setName('teleportedit')
     .setDescription('Edit an existing teleport location')
@@ -348,6 +368,8 @@ export function createTeleportEditCommand(service: TeleportService): SlashComman
     access: 'restricted',
     visibility: 'ephemeral',
     async autocomplete(ctx) {
+      const service = injectedService ?? defaultTeleportService;
+      if (!service) return [];
       const focused = focusedStringValue(ctx);
       if (focused.name === 'map') {
         return mapAutocomplete(service, focused.value);
@@ -359,6 +381,11 @@ export function createTeleportEditCommand(service: TeleportService): SlashComman
       return [];
     },
     async execute(ctx) {
+      const service = injectedService ?? defaultTeleportService;
+      if (!service) {
+        await ctx.reply('Teleport service is not available.');
+        return;
+      }
       if (!isRestrictedCommandAllowed(ctx, 'teleportedit')) {
         await ctx.reply('You do not have permission to use `/teleportedit`.');
         return;
@@ -446,7 +473,7 @@ export function createTeleportEditCommand(service: TeleportService): SlashComman
 }
 
 /** `/teleportremove` — role-restricted owner CRUD command to delete a teleport location. */
-export function createTeleportRemoveCommand(service: TeleportService): SlashCommand {
+export function createTeleportRemoveCommand(injectedService?: TeleportService): SlashCommand {
   const builder = new SlashCommandBuilder()
     .setName('teleportremove')
     .setDescription('Remove a teleport location from a map')
@@ -466,6 +493,8 @@ export function createTeleportRemoveCommand(service: TeleportService): SlashComm
     access: 'restricted',
     visibility: 'ephemeral',
     async autocomplete(ctx) {
+      const service = injectedService ?? defaultTeleportService;
+      if (!service) return [];
       const focused = focusedStringValue(ctx);
       if (focused.name === 'map') {
         return mapAutocomplete(service, focused.value);
@@ -477,6 +506,11 @@ export function createTeleportRemoveCommand(service: TeleportService): SlashComm
       return [];
     },
     async execute(ctx) {
+      const service = injectedService ?? defaultTeleportService;
+      if (!service) {
+        await ctx.reply('Teleport service is not available.');
+        return;
+      }
       if (!isRestrictedCommandAllowed(ctx, 'teleportremove')) {
         await ctx.reply('You do not have permission to use `/teleportremove`.');
         return;
@@ -535,7 +569,7 @@ export function createTeleportRemoveCommand(service: TeleportService): SlashComm
 
 /** Returns all Discord teleport slash commands. */
 export function createTeleportCommands(
-  service: TeleportService,
+  service?: TeleportService,
   options: TeleportCommandOptions = {},
 ): readonly SlashCommand[] {
   return [

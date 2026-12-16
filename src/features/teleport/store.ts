@@ -100,6 +100,19 @@ function describeCollision(
  * (no `$regex` or dot-path keys), safely handling spaces, dots, and mixed casing.
  */
 export class MongoTeleportStore implements TeleportStore {
+  /** Backfill existing rows before building the unique namespace index. Startup fails
+   * on legacy collisions rather than accepting writes with ambiguous destinations. */
+  async initialize(): Promise<void> {
+    await TeleportModel.collection.updateMany({}, [
+      {
+        $set: {
+          lookupKeys: { $setUnion: [['$nameKey'], { $ifNull: ['$aliasKeys', []] }] },
+        },
+      },
+    ]);
+    await TeleportModel.createIndexes();
+  }
+
   async listMaps(): Promise<string[]> {
     const docs = await TeleportModel.find({}, { map: 1, mapKey: 1 }).lean().exec();
     const byKey = new Map<string, string>();
@@ -170,6 +183,7 @@ export class MongoTeleportStore implements TeleportStore {
         nameKey,
         aliases,
         aliasKeys,
+        lookupKeys: allKeys,
         coordinates,
         updatedAt: new Date(now.getTime()),
       });
@@ -231,6 +245,7 @@ export class MongoTeleportStore implements TeleportStore {
     existing.nameKey = nextNameKey;
     existing.aliases = nextAliases;
     existing.aliasKeys = nextAliasKeys;
+    existing.lookupKeys = allKeys;
     existing.coordinates = nextCoordinates;
     existing.updatedAt = new Date(now.getTime());
 
