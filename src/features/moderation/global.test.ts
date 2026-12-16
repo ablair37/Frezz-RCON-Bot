@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { destinationState, type DestinationReceipt } from './destination-state.js';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { PunishmentModel } from '../../db/models/index.js';
 import {
   GlobalPunishmentService,
@@ -29,6 +30,38 @@ import type {
   RecordPunishmentInput,
 } from './types.js';
 
+// Replace only storage I/O. The service still selects confirmed vs uncertain protection.
+beforeEach(() => {
+  const receipts: DestinationReceipt[] = [];
+  vi.spyOn(destinationState, 'save').mockImplementation((batch) => {
+    receipts.push(...batch);
+    return Promise.resolve();
+  });
+  vi.spyOn(destinationState, 'latestConfirmed').mockImplementation((id, server, kind) =>
+    Promise.resolve(
+      receipts
+        .filter(
+          (r) => r.serverId === server && r.playFabId === id && r.kind === kind && !r.uncertain,
+        )
+        .at(-1) ?? null,
+    ),
+  );
+  vi.spyOn(destinationState, 'possibleEnds').mockImplementation((id, server, kind, since, now) =>
+    Promise.resolve(
+      receipts.filter(
+        (r) =>
+          r.serverId === server &&
+          r.playFabId === id &&
+          r.action === kind &&
+          r.uncertain &&
+          (!since || r.date >= since) &&
+          (!r.endsAt || r.endsAt > now),
+      ),
+    ),
+  );
+});
+afterEach(() => vi.restoreAllMocks());
+
 const PLAYER = 'aabbccddeeff0011';
 const ID = PLAYER.toUpperCase();
 const NOW = Date.parse('2026-12-15T12:00:00Z');
@@ -51,6 +84,8 @@ function setup(
   opts: {
     reply?: (serverId: string, command: string) => Promise<string>;
     disconnected?: string[];
+    onQueue?: (options: SendOptions) => void;
+    now?: () => number;
     /** 'default' leaves the option unset so the service uses MongoActivePunishmentLookup. */
     activeLookup?: ActivePunishmentLookup | 'default';
     recordFails?: boolean;
@@ -62,6 +97,8 @@ function setup(
   const echoes: unknown[] = [];
   const manager: GlobalServerManagerLike = {
     send: (serverId, command, options) => {
+      if (opts.onQueue) opts.onQueue(options!);
+      else options?.onDispatched?.();
       sent.push({ serverId, command, ...(options ? { options } : {}) });
       return opts.reply ? opts.reply(serverId, command) : Promise.resolve(OK);
     },
@@ -88,7 +125,7 @@ function setup(
     ...(opts.activeLookup === 'default'
       ? {}
       : { activeLookup: opts.activeLookup ?? { activeUntil: () => Promise.resolve(null) } }),
-    now: () => NOW,
+    now: opts.now ?? (() => NOW),
   });
   return { service, sent, records, echoes };
 }
@@ -340,6 +377,39 @@ describe('GlobalPunishmentService.apply', () => {
     });
   });
 
+  it.each(['client', 'fan-out'])(
+    'excludes a queued command when its %s deadline expires',
+    async (deadline) => {
+      let queued: SendOptions | undefined;
+      const t = setup({
+        cfg: { ...config, servers: [config.servers[0]!] },
+        onQueue: (options) => {
+          queued = options;
+        },
+        reply: () =>
+          deadline === 'client'
+            ? Promise.reject(new RconTimeoutError('queued'))
+            : new Promise<string>(() => {}),
+      });
+      const result = await t.service.apply({
+        type: 'globalban',
+        idempotencyKey: KEY,
+        playFabId: ID,
+        durationMinutes: 60,
+        admin: ADMIN,
+      });
+      expect(result).toMatchObject({
+        uncertain: 0,
+        recorded: false,
+        results: [{ outcome: 'timeout' }],
+      });
+      expect(t.echoes).toEqual([]);
+      expect(t.records).toEqual([]);
+      expect(destinationState.save).toHaveBeenCalledWith([]);
+      if (deadline === 'fan-out') expect(queued?.signal?.aborted).toBe(true);
+    },
+  );
+
   it('never overrides the RCON client command timeout (that would drop the connection)', async () => {
     // A real ServerConfig carries its own RCON command timeout; it must be left alone.
     const server = { id: 'eu1', name: 'EU 1', rcon: { commandTimeoutMs: 10_000 } };
@@ -526,6 +596,22 @@ describe('GlobalPunishmentService.apply', () => {
     expect(t.sent).toEqual([]);
   });
 
+  it('reports a destination write failure without replaying the fan-out', async () => {
+    vi.mocked(destinationState.save).mockRejectedValueOnce(new Error('db down'));
+    const t = setup();
+    const result = await t.service.syncFromServer({
+      sourceServerId: 'eu1',
+      action: 'unban',
+      playFabId: ID,
+      idempotencyKey: KEY,
+      admin: ADMIN,
+    });
+    expect(result).toMatchObject({ succeeded: 2, statePersisted: false });
+    expect(formatGlobalResult(result!)).toContain('destination state could not be saved');
+    expect(t.sent).toHaveLength(2);
+    expect(t.records).toEqual([]);
+  });
+
   it('reports applied-but-not-recorded', async () => {
     const t = setup({ recordFails: true });
     const result = await t.service.apply({
@@ -700,6 +786,73 @@ describe('per-server applied outcomes and the default active-punishment lookup',
     expect(ban.results.find((x) => x.serverId === 'eu2')?.outcome).toBe('ok');
   });
 
+  it.each(['ban', 'mute'] as const)(
+    'keeps a synced %s on its destination until a confirmed release',
+    async (action) => {
+      fakePunishments([]);
+      let now = NOW;
+      const t = setup({ activeLookup: 'default', now: () => now });
+      const sync = {
+        action,
+        sourceServerId: 'eu1',
+        playFabId: ID,
+        idempotencyKey: KEY,
+        durationMinutes: 30,
+        admin: ADMIN,
+      };
+      await t.service.syncFromServer(sync);
+      const short = {
+        type: action === 'ban' ? ('globalban' as const) : ('globalmute' as const),
+        playFabId: ID,
+        idempotencyKey: 'short',
+        durationMinutes: 10,
+        admin: ADMIN,
+      };
+      now += 1000;
+      const first = await t.service.apply(short);
+      expect(first.results.find((r) => r.serverId === 'eu2')?.skipReason).toBe('longer_existing');
+      now += 1000;
+      await t.service.syncFromServer({
+        ...sync,
+        action: action === 'ban' ? 'unban' : 'unmute',
+        idempotencyKey: 'release',
+      });
+      now += 1000;
+      const afterRelease = await t.service.apply({ ...short, idempotencyKey: 'new' });
+      expect(afterRelease.results.find((r) => r.serverId === 'eu2')?.outcome).toBe('ok');
+    },
+  );
+
+  it('protects a possibly applied ban and does not clear it on an uncertain unban', async () => {
+    fakePunishments([]);
+    let now = NOW;
+    const t = setup({
+      cfg: { ...config, servers: [config.servers[0]!] },
+      activeLookup: 'default',
+      now: () => now,
+      reply: () => Promise.reject(new RconTimeoutError('no acknowledgement')),
+    });
+    const ban = {
+      type: 'globalban' as const,
+      idempotencyKey: KEY,
+      playFabId: ID,
+      durationMinutes: 60,
+      admin: ADMIN,
+    };
+    const first = await t.service.apply(ban);
+    expect(first).toMatchObject({ succeeded: 0, uncertain: 1 });
+    expect(t.records[0]?.appliedServerIds).toEqual([]);
+    now += 1000;
+    await t.service.apply({ ...ban, type: 'globalunban', idempotencyKey: 'release' });
+    const short = await t.service.apply({ ...ban, durationMinutes: 10, idempotencyKey: 'short' });
+    expect(short.results[0]?.skipReason).toBe('longer_existing');
+    expect(t.sent).toHaveLength(2);
+    now += 61 * 60_000;
+    expect(
+      (await t.service.apply({ ...ban, durationMinutes: 10, idempotencyKey: 'later' })).uncertain,
+    ).toBe(1);
+  });
+
   it('still treats legacy GLOBAL rows (no per-server outcomes) as applying everywhere', async () => {
     fakePunishments([
       {
@@ -762,7 +915,8 @@ describe('echo suppression against real RCON broadcasts', () => {
     const service = new GlobalPunishmentService({
       config,
       manager: {
-        send: (serverId) => {
+        send: (serverId, _command, options) => {
+          options?.onDispatched?.();
           sent.push(serverId);
           return Promise.resolve(OK);
         },
@@ -812,12 +966,11 @@ describe('echo suppression against real RCON broadcasts', () => {
     const service = new GlobalPunishmentService({
       config,
       manager: {
-        send: (serverId) =>
-          serverId === 'eu2'
-            ? Promise.resolve('Could not ban player')
-            : serverId === 'na2'
-              ? Promise.reject(new Error('Server "na2" is not started'))
-              : Promise.resolve(OK),
+        send: (serverId, _command, options) => {
+          if (serverId === 'na2') return Promise.reject(new Error('Server "na2" is not started'));
+          options?.onDispatched?.();
+          return Promise.resolve(serverId === 'eu2' ? 'Could not ban player' : OK);
+        },
       },
       recorder,
       activeLookup: { activeUntil: () => Promise.resolve(null) },
@@ -847,7 +1000,12 @@ describe('echo suppression against real RCON broadcasts', () => {
     const recorder = new PunishmentService({ store, clock: { now: () => NOW } });
     const service = new GlobalPunishmentService({
       config,
-      manager: { send: () => Promise.resolve(OK) },
+      manager: {
+        send: (_id, _command, options) => {
+          options?.onDispatched?.();
+          return Promise.resolve(OK);
+        },
+      },
       recorder,
       now: () => NOW,
     });

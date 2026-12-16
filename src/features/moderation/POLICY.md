@@ -63,6 +63,13 @@ key, so a retry of the same operation never writes a second row. Both methods
 reject a missing key before any RCON command is sent. Unban/unmute are not
 policy-limited; give them a command-generated UUID instead.
 
+Both paths persist per-destination delivery evidence in `punishment_destinations`
+under the operation key and server ID. This protects synced bans and mutes without
+adding a second punishment or admin action. A socket write without confirmation
+can protect a restriction, but cannot prove a release. Queue expiry before the
+socket write produces no delivery evidence. Check the reported destination-state
+warning before acting again if a database write fails.
+
 The application entrypoint currently does not compose live services. This module
 exports the policy, command adapter and webhook poster for that composition;
 it does not start Discord/RCON/Mongo or retrofit unmerged command branches on import.

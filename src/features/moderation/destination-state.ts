@@ -1,0 +1,85 @@
+import mongoose, { Schema, type Model } from 'mongoose';
+import type { ServerAction } from './global.js';
+
+/** Delivery evidence only. These documents are never counted as additional admin actions. */
+export interface DestinationReceipt {
+  operationId: string;
+  serverId: string;
+  playFabId: string;
+  kind: 'ban' | 'mute';
+  action: ServerAction;
+  date: Date;
+  /** Missing for releases. Zero-duration punishments have no expiry. */
+  endsAt?: Date;
+  uncertain: boolean;
+}
+
+const schema = new Schema<DestinationReceipt>(
+  {
+    operationId: { type: String, required: true },
+    serverId: { type: String, required: true },
+    playFabId: { type: String, required: true },
+    kind: { type: String, required: true },
+    action: { type: String, required: true },
+    date: { type: Date, required: true },
+    endsAt: Date,
+    uncertain: { type: Boolean, required: true },
+  },
+  { collection: 'punishment_destinations', versionKey: false },
+);
+schema.index({ operationId: 1, serverId: 1 }, { unique: true });
+schema.index({ playFabId: 1, serverId: 1, kind: 1, uncertain: 1, date: -1 });
+const model: Model<DestinationReceipt> =
+  (mongoose.models.PunishmentDestination as Model<DestinationReceipt> | undefined) ??
+  mongoose.model('PunishmentDestination', schema);
+
+export const destinationState = {
+  async save(receipts: DestinationReceipt[]): Promise<void> {
+    if (!receipts.length) return;
+    await model.bulkWrite(
+      receipts.map(({ operationId, serverId, uncertain, ...fields }) => ({
+        updateOne: {
+          filter: { operationId, serverId },
+          // A late or repeated uncertain observation cannot downgrade confirmed delivery.
+          // Preserve the original dispatch time and expiry on replay.
+          update: { $setOnInsert: fields, $min: { uncertain } },
+          upsert: true,
+        },
+      })),
+      { ordered: false },
+    );
+  },
+  async latestConfirmed(
+    playFabId: string,
+    serverId: string,
+    kind: 'ban' | 'mute',
+  ): Promise<DestinationReceipt | null> {
+    return model
+      .findOne({ playFabId, serverId, kind, uncertain: false })
+      .sort({ date: -1, _id: -1 })
+      .lean()
+      .exec();
+  },
+  async possibleEnds(
+    playFabId: string,
+    serverId: string,
+    kind: 'ban' | 'mute',
+    since: Date | undefined,
+    now: Date,
+  ): Promise<Pick<DestinationReceipt, 'endsAt'>[]> {
+    // An uncertain release cannot erase a known punishment. Only restrictions can extend it.
+    return model
+      .find({
+        playFabId,
+        serverId,
+        kind,
+        action: kind,
+        uncertain: true,
+        ...(since ? { date: { $gte: since } } : {}),
+        $or: [{ endsAt: { $exists: false } }, { endsAt: { $gt: now } }],
+      })
+      .select({ endsAt: 1, _id: 0 })
+      .lean()
+      .exec();
+  },
+};

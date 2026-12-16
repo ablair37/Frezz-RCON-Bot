@@ -1,3 +1,4 @@
+import { destinationState, type DestinationReceipt } from './destination-state.js';
 import type { PunishmentType } from '../../db/models/index.js';
 import { PunishmentModel } from '../../db/models/index.js';
 import { RconTimeoutError, type SendOptions } from '../../rcon/index.js';
@@ -92,6 +93,8 @@ export interface ServerResult {
    * punishment may have applied. Absent when the deadline passed before anything was sent.
    */
   uncertain?: true;
+  /** Local socket write time; absent if the command never left the queue. */
+  dispatchedAt?: Date;
 }
 
 export interface GlobalResult {
@@ -112,6 +115,8 @@ export interface GlobalResult {
    * already registered, so the server broadcast would otherwise go unlogged).
    */
   recorded: boolean;
+  /** False if destination evidence could not be saved; never blindly replay this operation. */
+  statePersisted?: false;
 }
 
 export interface GlobalPunishmentInput {
@@ -211,10 +216,10 @@ export function outlasts(existing: ActiveUntil, newEnd: ActiveUntil): boolean {
 class TimeoutError extends Error {
   constructor(
     ms: number,
-    readonly dispatched: boolean,
+    readonly dispatchedAt?: Date,
   ) {
     super(
-      dispatched
+      dispatchedAt
         ? `no reply within ${ms}ms (sent; it may have applied)`
         : `timed out after ${ms}ms before sending`,
     );
@@ -228,7 +233,8 @@ class TimeoutError extends Error {
  */
 interface Attempt {
   expired: boolean;
-  dispatched: boolean;
+  controller: AbortController;
+  dispatchedAt?: Date;
 }
 
 /**
@@ -237,12 +243,13 @@ interface Attempt {
  * timeout there drops the connection), it only stops waiting for it.
  */
 function withDeadline<T>(work: (attempt: Attempt) => Promise<T>, ms: number): Promise<T> {
-  const attempt: Attempt = { expired: false, dispatched: false };
+  const attempt: Attempt = { expired: false, controller: new AbortController() };
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
       attempt.expired = true;
-      reject(new TimeoutError(ms, attempt.dispatched));
+      attempt.controller.abort();
+      reject(new TimeoutError(ms, attempt.dispatchedAt));
     }, ms);
   });
   return Promise.race([work(attempt), timeout]).finally(() => clearTimeout(timer));
@@ -341,6 +348,7 @@ export class GlobalPunishmentService {
     const idempotencyKey = requireIdempotencyKey(input.idempotencyKey);
     const reason = sanitizeRconText(input.reason, MAX_REASON_LENGTH);
 
+    const startedAt = new Date(this.now());
     const results = await this.fanOut({
       action,
       echoType: input.type,
@@ -350,6 +358,8 @@ export class GlobalPunishmentService {
       exclude: null,
     });
     const summary = summarize('global', input.type, playFabId, results);
+
+    await this.saveDestinations(summary, idempotencyKey, action, duration);
 
     // An uncertain send counts: its echo is registered, so its broadcast would not be logged.
     if (summary.succeeded > 0 || summary.uncertain > 0) {
@@ -363,7 +373,7 @@ export class GlobalPunishmentService {
           ...(duration !== undefined ? { durationMinutes: duration } : {}),
           ...(reason ? { reason } : {}),
           admin: input.admin,
-          date: new Date(this.now()),
+          date: startedAt,
           idempotencyKey,
           // Only confirmed servers: the lookup must not treat this row as active elsewhere.
           appliedServerIds: results.filter((r) => r.outcome === 'ok').map((r) => r.serverId),
@@ -402,7 +412,42 @@ export class GlobalPunishmentService {
       reason: sanitizeRconText(input.reason, MAX_REASON_LENGTH),
       exclude: input.sourceServerId,
     });
-    return summarize('sync', GLOBAL_TYPE[input.action], playFabId, results);
+    const summary = summarize('sync', GLOBAL_TYPE[input.action], playFabId, results);
+    await this.saveDestinations(summary, input.idempotencyKey.trim(), input.action, duration);
+    return summary;
+  }
+
+  private async saveDestinations(
+    summary: GlobalResult,
+    operationId: string,
+    action: ServerAction,
+    duration: number | undefined,
+  ): Promise<void> {
+    const receipts: DestinationReceipt[] = [];
+    for (const result of summary.results) {
+      if (!result.dispatchedAt || (result.outcome !== 'ok' && !result.uncertain)) continue;
+      receipts.push({
+        operationId,
+        serverId: result.serverId,
+        playFabId: summary.playFabId,
+        kind: action === 'ban' || action === 'unban' ? 'ban' : 'mute',
+        action,
+        date: result.dispatchedAt,
+        ...(duration
+          ? { endsAt: new Date(result.dispatchedAt.getTime() + duration * 60_000) }
+          : {}),
+        uncertain: result.uncertain === true,
+      });
+    }
+    try {
+      await destinationState.save(receipts);
+    } catch (error) {
+      summary.statePersisted = false;
+      this.logger.error(
+        { operationId, errorName: nameOf(error) },
+        'Could not persist punishment destination state',
+      );
+    }
   }
 
   private validateDuration(action: ServerAction, value: number | undefined): number | undefined {
@@ -454,16 +499,15 @@ export class GlobalPunishmentService {
             ...base,
             outcome: 'timeout',
             detail: error.message,
-            ...(error.dispatched ? { uncertain: true } : {}),
+            ...(error.dispatchedAt ? { uncertain: true, dispatchedAt: error.dispatchedAt } : {}),
           } as const;
         }
         if (error instanceof RconTimeoutError) {
-          // The RCON client's own command timeout: the command was sent, the reply never came.
+          // The client can expire a command while queued, before any socket write.
           return {
             ...base,
             outcome: 'timeout',
             detail: detailOf(messageOf(error)),
-            uncertain: true,
           } as const;
         }
         return { ...base, outcome: 'failed', detail: detailOf(messageOf(error)) } as const;
@@ -491,33 +535,43 @@ export class GlobalPunishmentService {
       }
     }
     // The caller already reported a timeout for this server: never send a late, unaudited command.
-    if (attempt.expired) throw new TimeoutError(this.perServerTimeoutMs, false);
+    if (attempt.expired) throw new TimeoutError(this.perServerTimeoutMs);
     let cancelEcho: (() => void) | undefined;
-    try {
-      const cancel = this.recorder.registerExpectedEcho({
-        serverId: server.id,
-        type: job.echoType,
-        targetId: job.playFabId,
-        // RCON commands carry no admin identity: Mordhau broadcasts them as `Admin RCON (RCON)`
-        // (src/rcon/fixtures/mordhau-lines.ts), so the echo must match that, not the issuer.
-        admin: RCON_ECHO_ADMIN,
-      });
-      if (typeof cancel === 'function') cancelEcho = cancel;
-    } catch (error) {
-      this.logger.warn(
-        { event: 'global_echo_register_failed', serverId: server.id, errorName: nameOf(error) },
-        'Could not register expected echo; the server broadcast may be logged separately',
-      );
-    }
-    attempt.dispatched = true;
-    // No `timeoutMs` override: the per-server deadline only stops waiting (see `withDeadline`).
+    const onDispatched = () => {
+      attempt.dispatchedAt = new Date(this.now());
+      try {
+        const cancel = this.recorder.registerExpectedEcho({
+          serverId: server.id,
+          type: job.echoType,
+          targetId: job.playFabId,
+          // RCON commands carry no admin identity: Mordhau broadcasts them as `Admin RCON (RCON)`
+          // (src/rcon/fixtures/mordhau-lines.ts), so the echo must match that, not the issuer.
+          admin: RCON_ECHO_ADMIN,
+        });
+        if (typeof cancel === 'function') cancelEcho = cancel;
+      } catch (error) {
+        this.logger.warn(
+          { event: 'global_echo_register_failed', serverId: server.id, errorName: nameOf(error) },
+          'Could not register expected echo; the server broadcast may be logged separately',
+        );
+      }
+    };
     let reply: string;
     try {
-      reply = await this.manager.send(server.id, command);
+      reply = await this.manager.send(server.id, command, {
+        signal: attempt.controller.signal,
+        onDispatched,
+      });
     } catch (error) {
-      // A command timeout is uncertain (it may still apply), so its echo stays registered;
-      // any other send error means nothing was applied, so a later real broadcast is logged.
-      if (!(error instanceof RconTimeoutError)) cancelEcho?.();
+      if (attempt.dispatchedAt) {
+        return {
+          ...base,
+          outcome: error instanceof RconTimeoutError ? 'timeout' : 'failed',
+          uncertain: true,
+          dispatchedAt: attempt.dispatchedAt,
+          detail: detailOf(messageOf(error)),
+        };
+      }
       throw error;
     }
     const text = typeof reply === 'string' ? reply : '';
@@ -530,7 +584,12 @@ export class GlobalPunishmentService {
       };
     }
     const detail = detailOf(text);
-    return { ...base, outcome: 'ok', ...(detail ? { detail } : {}) };
+    return {
+      ...base,
+      outcome: 'ok',
+      dispatchedAt: attempt.dispatchedAt ?? new Date(this.now()),
+      ...(detail ? { detail } : {}),
+    };
   }
 }
 
@@ -632,7 +691,12 @@ export function formatGlobalResult(
   const footer: string[] = [];
   if (result.uncertain > 0) {
     footer.push(
-      `Note: ${result.uncertain} server(s) got the command but did not answer in time; it may have applied there.`,
+      `Note: ${result.uncertain} command(s) were written to a socket without confirmation and may have applied.`,
+    );
+  }
+  if (result.statePersisted === false) {
+    footer.push(
+      'Warning: destination state could not be saved. Verify affected servers before another action.',
     );
   }
   // A sync records nothing itself: the source punishment was already logged.
@@ -709,7 +773,33 @@ export class MongoActivePunishmentLookup implements ActivePunishmentLookup {
       .sort({ date: -1 })
       .lean()
       .exec()) as ActiveRow | null;
-    return activeUntilFromRow(row, this.now());
+    const now = this.now();
+    const confirmed = await destinationState.latestConfirmed(playFabId, serverId, kind);
+    let since = row?.date;
+    let active = activeUntilFromRow(row, now);
+    if (confirmed && (!since || confirmed.date >= since)) {
+      since = confirmed.date;
+      active =
+        confirmed.action !== kind
+          ? null
+          : confirmed.endsAt === undefined
+            ? 'permanent'
+            : confirmed.endsAt.getTime() > now
+              ? confirmed.endsAt
+              : null;
+    }
+    const possible = await destinationState.possibleEnds(
+      playFabId,
+      serverId,
+      kind,
+      since,
+      new Date(now),
+    );
+    for (const receipt of possible) {
+      const end = receipt.endsAt ?? 'permanent';
+      if (active === null || outlasts(end, active)) active = end;
+    }
+    return active;
   }
 }
 
