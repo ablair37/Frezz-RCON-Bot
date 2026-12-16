@@ -31,7 +31,7 @@ import {
 
 /** RCON responses that explicitly report failure/rejection. */
 const ADMIN_FAILURE_RE =
-  /\b(unknown\s+command|invalid|failed|failure|error|denied|not\s+permitted|permission|cannot|can't|could\s+not|not\s+found|no\s+such|not\s+an?\s+admin|unable|refused|rejected)\b/i;
+  /\b(unknown\s+command|invalid|failed|failure|error|denied|not\s+permitted|not\s+processed|permission|cannot|can't|could\s+not|not\s+found|no\s+such|not\s+an?\s+admin|unable|refused|rejected)\b/i;
 
 const ADD_SUCCESS_RE = /\b(add(?:ed)?|grant(?:ed)?|success(?:fully)?|ok|done)\b/i;
 const REMOVE_SUCCESS_RE =
@@ -68,6 +68,8 @@ export interface AdminServiceOptions {
   logger?: Logger;
   /** Concurrency for global admin fan-out. Default: 5. */
   concurrency?: number;
+  /** Maximum wait for a roster write. Default: 5 seconds. Does not cancel the underlying write. */
+  persistenceTimeoutMs?: number;
 }
 
 interface NormalizedMutation {
@@ -124,6 +126,22 @@ function rosterDiscordFields(
     : {};
 }
 
+function withPersistenceDeadline<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(
+        `Admin roster write timed out after ${timeoutMs}ms; its database outcome is unknown`,
+      );
+      error.name = 'AdminPersistenceTimeoutError';
+      reject(error);
+    }, timeoutMs);
+  });
+  // Promise.race keeps observing the store promise even after the deadline, so a late rejection
+  // is handled. Only this bounded result may proceed to a cache update or compensation.
+  return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
+}
+
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   limit: number,
@@ -162,6 +180,7 @@ export class AdminService {
   private readonly logger: Logger | undefined;
   private readonly concurrency: number;
   private readonly mutationTails = new Map<string, Promise<void>>();
+  private readonly persistenceTimeoutMs: number;
 
   constructor(options: AdminServiceOptions) {
     this.manager = options.manager;
@@ -172,6 +191,14 @@ export class AdminService {
     this.concurrency = options.concurrency ?? 5;
     if (!Number.isInteger(this.concurrency) || this.concurrency < 1) {
       throw new RangeError('AdminService concurrency must be a positive integer');
+    }
+    this.persistenceTimeoutMs = options.persistenceTimeoutMs ?? 5000;
+    if (
+      !Number.isInteger(this.persistenceTimeoutMs) ||
+      this.persistenceTimeoutMs < 1 ||
+      this.persistenceTimeoutMs > 2_147_483_647
+    ) {
+      throw new RangeError('AdminService persistenceTimeoutMs must be a positive timer interval');
     }
     this.activity =
       options.tracker ??
@@ -438,8 +465,15 @@ export class AdminService {
       identityLink = await options.binder.resolve();
     }
 
+    // The confirmed game removal wins immediately; a slow database or failed rollback must
+    // never keep granting cached permissions to an admin who has already been removed.
+    if (action === 'remove') this.manager.setLiveAdmin(serverId, normalized.playFabId, false);
+
     try {
-      await this.persistRoster(action, serverId, server, normalized, identityLink);
+      await withPersistenceDeadline(
+        this.persistRoster(action, serverId, server, normalized, identityLink),
+        this.persistenceTimeoutMs,
+      );
     } catch (error) {
       let rolledBack = false;
       try {
@@ -452,13 +486,30 @@ export class AdminService {
       } catch {
         // Inverse command failed; rolledBack stays false.
       }
+      if (action === 'remove' && rolledBack) {
+        this.manager.setLiveAdmin(serverId, normalized.playFabId, true);
+      }
+      const mismatch =
+        'Database and game may disagree; reconcile the admin roster' +
+        (action === 'remove' && !rolledBack ? '; cached admin access remains revoked' : '');
+      this.logger?.error(
+        {
+          event: 'admin_roster_persistence_failed',
+          err: error,
+          action,
+          serverId,
+          playFabId: normalized.playFabId,
+          rolledBack,
+        },
+        mismatch,
+      );
       return {
         ...this.failureResult(
           action,
           normalized.playFabId,
           serverId,
           server.name,
-          `Admin roster persistence failed after RCON success: ${errorMessage(error)}`,
+          `Admin roster persistence failed after RCON success: ${errorMessage(error)}. ${mismatch}`,
           response.trim(),
         ),
         rolledBack,
@@ -466,7 +517,7 @@ export class AdminService {
       };
     }
 
-    this.manager.setLiveAdmin(serverId, normalized.playFabId, action === 'add');
+    if (action === 'add') this.manager.setLiveAdmin(serverId, normalized.playFabId, true);
     await this.updateActivitySession(action, serverId, server, normalized);
 
     return {
