@@ -53,6 +53,23 @@ whole replication operation. Do not recursively re-admit each destination.
 A direct console action has already happened when its broadcast arrives: policy
 can stop subsequent bot replication, but cannot undo/prevent that original action.
 
+`GlobalPunishmentService` (`global.ts`) is the dispatcher for both cases. Wrap
+each logical operation in exactly one `policy.execute` with
+`serverIds: service.policyServerIds()` (global) or
+`service.policyServerIds(sourceServerId)` (sync, includes the source), and call
+`service.apply(...)` / `service.syncFromServer(...)` inside it with
+`idempotencyKey: admission.id`. `apply` writes the single GLOBAL row with that
+key, so a retry of the same operation never writes a second row. Both methods
+reject a missing key before any RCON command is sent. Unban/unmute are not
+policy-limited; give them a command-generated UUID instead.
+
+Both paths persist per-destination delivery evidence in `punishment_destinations`
+under the operation key, server ID, and confirmation status. This protects synced bans and mutes without
+adding a second punishment or admin action. A socket write without confirmation
+can protect a restriction, but cannot prove a release. Queue expiry before the
+socket write produces no delivery evidence. Check the reported destination-state
+warning before acting again if a database write fails.
+
 The application entrypoint currently does not compose live services. This module
 exports the policy, command adapter and webhook poster for that composition;
 it does not start Discord/RCON/Mongo or retrofit unmerged command branches on import.
@@ -115,3 +132,32 @@ at-least-once after a crash; the audit UUID identifies duplicate notifications.
 Validation uses fake RCON/webhook boundaries and transactional-store tests. A live
 replica-set smoke test of concurrent admission and webhook delivery remains a
 deployment check. No production moderation or external notification is used by tests.
+
+
+## Global delivery ordering and reconciliation
+
+Global and synchronized operations are serialized per player through destination-state and
+GLOBAL-row persistence. Other players still fan out independently. `syncFromServer` requires
+`occurredAt`, the original source event timestamp retained across retries; callers must not
+substitute the retry time. A sync older than a newer observed operation or any newer persisted
+receipt (confirmed or uncertain) is skipped, so after a restart an old release still cannot clear
+a newer restriction whose reply timed out. This service is the single runtime owner of
+global/sync operations.
+
+Every receipt, GLOBAL-row and late-reconciliation write is bounded by `persistenceTimeoutMs`
+(default 10 s), so a hung database call cannot stall a player's queue or `flush()`. A timed-out
+receipt write is treated like a failed one (see below); a timed-out GLOBAL-row write is reported
+as not recorded, but is still observed: if it lands later, destinations confirmed in the meantime
+are added to that row's `appliedServerIds` (no second record or admin count). In-memory ordering for a player is dropped once that player has no queued work
+and the event is older than 10 minutes; persisted receipts provide the ordering after that.
+
+An outer timeout returns promptly, while a later definitive reply or matching punishment
+broadcast settles that attempt. Confirmed delivery updates its destination receipt and the
+GLOBAL row's `appliedServerIds` without incrementing punishment/admin counts. A definitive
+failure removes only that attempt's uncertain receipt; a newer retry is preserved. Call
+`flush()` to drain reconciliation already observed during shutdown. Persisted uncertainty after
+process exit still needs reconciliation; durable reconnect retries remain tracked in #47.
+
+If saving destination evidence fails, the result warns and this service refuses subsequent
+operations for that player. Reconcile affected servers before restarting the service. This
+prevents a transient storage failure from silently allowing a shorter follow-up restriction.
