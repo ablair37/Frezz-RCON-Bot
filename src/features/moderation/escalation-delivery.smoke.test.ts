@@ -77,10 +77,15 @@ describe('escalation delivery Mongo compare-and-set', () => {
         Array.from({ length: 30 }, async (_, index) => {
           const id = `race-${batch}-${index}`;
           await store.create(row(id));
-          const [saved, retired] = await Promise.all([
-            store.transition(id, 'delivering', { status: 'pending', notification: NOTICE }),
-            store.failDelivery(id, NOW),
-          ]);
+          const save = () =>
+            store.transition(id, 'delivering', { status: 'pending', notification: NOTICE });
+          const retire = () => store.failDelivery(id, NOW);
+          const [saved, retired] =
+            index % 2 === 0
+              ? await Promise.all([save(), retire()])
+              : await Promise.all([retire(), save()]).then(
+                  ([retired, saved]) => [saved, retired] as const,
+                );
           expect(Number(saved !== null) + Number(retired !== null)).toBe(1);
           expect(await store.get(id)).toMatchObject(
             saved

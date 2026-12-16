@@ -783,6 +783,36 @@ describe('escalation moderation pipeline', () => {
 });
 
 describe('durable escalation delivery', () => {
+  it('requires a current grant for Deny cleanup and accepts a duration-only reviewer', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.cfg.banLimits.overrides[0]!.permanent = false;
+    Object.assign(h.store.rows.get(row.id)!, {
+      status: 'failed',
+      active: false,
+      requestedMinutes: 0,
+      deliveryFailed: true,
+      deliveryNeedsUpdate: true,
+    });
+    const before = await h.store.get(row.id);
+    await expect(h.service.prepareReview(row.id, MOD, NOTICE, false)).rejects.toThrow(
+      'override grant is required',
+    );
+    await expect(h.service.prepareReview(row.id, HEAD, NOTICE, true)).rejects.toThrow(
+      'override grant is required',
+    );
+    expect(await h.store.get(row.id)).toEqual(before);
+    expect(h.update).not.toHaveBeenCalled();
+    await h.service.prepareReview(row.id, HEAD, NOTICE, false);
+    expect(await h.store.get(row.id)).toMatchObject({
+      status: 'failed',
+      active: false,
+      deliveryNeedsUpdate: false,
+    });
+    expect(h.update).toHaveBeenCalledOnce();
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
   it('requires a current grant before a button expires a pending request', async () => {
     const h = harness();
     const row = await h.submit();
