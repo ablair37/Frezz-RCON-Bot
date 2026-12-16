@@ -363,3 +363,38 @@ describe('components', () => {
     }
   });
 });
+
+describe('modal fallback', () => {
+  it.each([false, true])('answers an unhandled modal (custom handler: %s)', async (custom) => {
+    const interaction = {
+      ...component('retired-modal'),
+      isMessageComponent: () => false,
+      isModalSubmit: () => true,
+    };
+    const handler = createInteractionHandler({
+      registry: new CommandRegistry([]),
+      config,
+      logger,
+      ...(custom ? { componentHandler: () => Promise.resolve(false) } : {}),
+    });
+    await handler(interaction as unknown as Interaction);
+    expect(interaction.reply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ content: MESSAGES.expired, flags: MessageFlags.Ephemeral }),
+    );
+  });
+  it('does not answer a modal already handled by its feature', async () => {
+    const interaction = {
+      ...component('active-modal'),
+      isMessageComponent: () => false,
+      isModalSubmit: () => true,
+    };
+    const handler = createInteractionHandler({
+      registry: new CommandRegistry([]),
+      config,
+      logger,
+      componentHandler: () => Promise.resolve(true),
+    });
+    await handler(interaction as unknown as Interaction);
+    expect(interaction.reply).not.toHaveBeenCalled();
+  });
+});
