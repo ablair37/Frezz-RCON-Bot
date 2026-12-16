@@ -76,3 +76,8 @@ policy needs a separate temporary permission hold, distinct alert wording, and t
 owner's queue slot to integrate it. This change deliberately does not edit `src/bootstrap.ts`.
 
 The separate permission-hold design is tracked in [#181](https://github.com/ablair37/Frezz-RCON-Bot/issues/181).
+
+The existing bootstrap wrapper can cancel an authorization reservation after a transport
+timeout, causing AdminGuard to mistake the applied change for an unauthorized one and reverse
+it. [#184](https://github.com/ablair37/Frezz-RCON-Bot/issues/184) tracks that separate composition
+bug and its bootstrap queue slot. Preserving the last confirmed cache here does not fix it.
