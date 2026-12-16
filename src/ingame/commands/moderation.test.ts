@@ -220,6 +220,16 @@ describe('in-game moderation execution', () => {
   });
 
   it.each([
+    ['kick', 'Command succeeded.', 'Test Player'],
+    ['ban', 'Request processed successfully.', `${TARGET} -d 10`],
+  ] as const)('accepts the shared %s acknowledgement %j', async (action, response, args) => {
+    const h = harness();
+    h.manager.send.mockResolvedValueOnce(response);
+    await h.run(action, args);
+    expect(h.punishments.recordPunishment).toHaveBeenCalledOnce();
+  });
+
+  it.each([
     '',
     TARGET,
     `${TARGET} -d`,
