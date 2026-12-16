@@ -123,7 +123,7 @@
       "automod": true,
       "whitelist": { "enabled": false, "kickOnlineOnEnable": true },
       "killstreaks": { "enabled": true, "countBotKills": false },
-      "status": { "channel": "100000000000000010", "updateIntervalSeconds": 60 },
+      "status": { "channel": "100000000000000010", "updateIntervalSeconds": 60, "country": "US" },
       "mapVote": {
         "enabled": true,
         "voteDurationSeconds": 60,

@@ -89,6 +89,33 @@ describe('parseConfig', () => {
     expect(config.servers[0]?.logChannels.audit).toBe('100000000000000021');
     expect(config.servers[0]?.logChannels.overrides).toBe('100000000000000022');
     expect(config.servers[0]?.logChannels.escalation).toBe('100000000000000023');
+    expect(config.servers[0]?.status.country).toBe('US');
+  });
+
+  it('accepts an optional status.country string and rejects non-string values', () => {
+    const raw = minimalConfig();
+    raw.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        status: { country: 'us' },
+      },
+    ];
+    expect(parseConfig(raw, validEnv).servers[0]?.status.country).toBe('us');
+
+    const bad = minimalConfig();
+    bad.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        status: { country: 123 },
+      },
+    ];
+    expect(problemsFor(bad)).toEqual([
+      expect.stringMatching(/^config\.json servers\[0\]\.status\.country: /),
+    ]);
   });
 
   it('accepts optional owner IDs from config and env and rejects malformed ones', () => {

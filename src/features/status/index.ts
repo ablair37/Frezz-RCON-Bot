@@ -1,3 +1,4 @@
+export { countryFlag, normalizeCountryCode, type CountryFlag } from './country.js';
 export { createDiscordStatusApi, type StatusDiscordApi, type StatusMessageRef } from './discord.js';
 export {
   buildStatusEmbed,

@@ -328,6 +328,12 @@ const serverSchema = z.strictObject({
       updateIntervalSeconds: positiveInt.default(60),
       showPlayerList: z.boolean().default(true),
       hideIpPort: z.boolean().default(false),
+      /**
+       * Optional ISO 3166-1 alpha-2 country code (e.g. "US") shown as a flag in the status embed.
+       * Semantically validated by the status feature: an invalid code shows no flag and logs a
+       * configuration warning instead of failing startup.
+       */
+      country: z.string().optional(),
     })
     .prefault({}),
 
