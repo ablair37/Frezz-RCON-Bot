@@ -34,7 +34,7 @@ describe('parseConfig', () => {
   it('accepts a minimal config and fills in defaults', () => {
     const config = parseConfig(minimalConfig(), validEnv);
 
-    expect(config.timezone).toBe('UTC');
+    expect(config).not.toHaveProperty('timezone');
     expect(config.ingamePrefix).toBe('!');
     expect(config.env.CONFIG_PATH).toBe('config.json');
     expect(config.env.STEAM_API_KEY).toBeUndefined();
@@ -245,10 +245,18 @@ describe('parseConfig', () => {
     expect(parseConfig(good, validEnv).warns.thresholds.map((s) => s.at)).toEqual([1, 5]);
   });
 
-  it('rejects an unknown time zone', () => {
-    expect(problemsFor({ ...minimalConfig(), timezone: 'Mars/Olympus' })).toEqual([
-      'config.json timezone: must be an IANA time zone such as "UTC" or "America/New_York"',
-    ]);
+  it.each(['UTC', 'America/New_York'])('rejects the retired timezone setting %s', (timezone) => {
+    expect(() => parseConfig({ ...minimalConfig(), timezone }, validEnv)).toThrow(ConfigError);
+  });
+  it.each([
+    { punishments: { save: false } },
+    { punishments: { save: true } },
+    { stats: { adminActionChannel: '100000000000000001' } },
+  ])('rejects retired server settings %j', (setting) => {
+    const raw = minimalConfig();
+    const servers = raw.servers as Record<string, unknown>[];
+    Object.assign(servers[0]!, setting);
+    expect(() => parseConfig(raw, validEnv)).toThrow(ConfigError);
   });
 
   it('accepts per-server banLimits overrides and explicit role/user/PlayFab overrides', () => {

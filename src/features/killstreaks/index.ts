@@ -1,3 +1,4 @@
+export { createKillstreakChannelSender, type KillstreakChannelPost } from './discord.js';
 export {
   DEFAULT_DISCORD_STREAK_LIMIT,
   formatAllKillstreaks,
