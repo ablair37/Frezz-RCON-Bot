@@ -40,4 +40,31 @@ describe('admin reply bounds', () => {
       '..',
     );
   });
+
+  it('keeps a failed identity link visible when global details are shortened', () => {
+    const results = Array.from({ length: 10 }, () => ({ ...failure }));
+    const text = formatGlobalAdminResult({
+      action: 'remove',
+      playFabId: failure.playFabId,
+      ok: false,
+      results,
+      succeeded: [],
+      failed: results,
+      identityLink: {
+        ok: false,
+        playFabId: failure.playFabId,
+        discordId: '100000000000000001',
+        code: 'DISCORD_CONFLICT',
+        error: 'Existing link preserved',
+      },
+    });
+    expect(text).toContain('Identity link failed');
+    expect(text.length).toBeLessThanOrEqual(2000);
+  });
+
+  it('does not repeat the mismatch warning in a short single-server failure', () => {
+    expect(formatServerAdminResult(failure).match(/Database and game may disagree/g)).toHaveLength(
+      1,
+    );
+  });
 });

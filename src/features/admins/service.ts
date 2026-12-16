@@ -602,7 +602,7 @@ export class AdminService {
       } else if (priorAdmin === (action === 'add')) {
         // Repeating an existing state did not grant/revoke membership. An inverse would
         // destroy the state we are supposed to preserve.
-        this.manager.setLiveAdmin(serverId, normalized.playFabId, priorAdmin);
+        // Do not write the old snapshot back: a poll may have refreshed it during the wait.
         rollbackNote = '; existing admin membership preserved without an inverse command';
       } else {
         rolledBack = false;

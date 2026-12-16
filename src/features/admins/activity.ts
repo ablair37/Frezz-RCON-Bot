@@ -235,7 +235,7 @@ export class AdminActivityTracker {
     const key = sessionKey(serverId, playFabId);
     const session = this.active.get(key);
 
-    if (session) {
+    if (session && session.startedAt <= endedAt) {
       // Detach before waiting on storage. A later add/login must be able to start a new
       // session, and this older close must never delete that replacement.
       this.active.delete(key);

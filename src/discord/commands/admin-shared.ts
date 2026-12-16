@@ -199,9 +199,8 @@ export function formatServerAdminResult(result: ServerAdminResult): string {
         ? ' RCON rollback failed; server state may still be changed.'
         : '';
   const error = escapeMarkdown(result.error ?? 'unknown error');
-  return boundedReply(
-    `${reconciliationWarning([result])}Failed to ${result.action} admin \`${result.playFabId}\` ${scope} ${serverName}: ${error}${error.endsWith('.') ? '' : '.'}${rollback}${linkNote}`,
-  );
+  const message = `Failed to ${result.action} admin \`${result.playFabId}\` ${scope} ${serverName}: ${error}${error.endsWith('.') ? '' : '.'}${rollback}${linkNote}`;
+  return boundedReply((message.length > 2000 ? reconciliationWarning([result]) : '') + message);
 }
 
 export function formatGlobalAdminResult(result: GlobalAdminResult): string {
@@ -223,7 +222,7 @@ export function formatGlobalAdminResult(result: GlobalAdminResult): string {
     return `• ${serverName}: failed — ${escapeMarkdown(serverResult.error ?? 'unknown error')}${rollback}`;
   });
   if (result.identityLink !== undefined) {
-    lines.push(formatIdentityLinkOutcome(result.identityLink));
+    lines.unshift(formatIdentityLinkOutcome(result.identityLink));
   }
   return boundedReply(
     [headline, reconciliationWarning(result.results).trim(), ...lines].filter(Boolean).join('\n'),

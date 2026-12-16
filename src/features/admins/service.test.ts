@@ -347,6 +347,48 @@ describe('AdminService mutation follow-ups (#163)', () => {
     ]);
   });
 
+  it('preserves a newer login session that starts while removal persistence is pending', async () => {
+    const h = setup();
+    await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    const gate = held();
+    const entered = held();
+    const remove = h.rosterStore.remove.bind(h.rosterStore);
+    vi.spyOn(h.rosterStore, 'remove').mockImplementationOnce(async (server, player) => {
+      entered.release();
+      await gate.promise;
+      return remove(server, player);
+    });
+    const removing = h.service.removeAdmin('eu_1', {
+      playFabId: PLAYFAB,
+      now: new Date('2026-01-01T10:00:00Z'),
+    });
+    await entered.promise;
+    // An external grant/poll followed by login opens a new session before this close begins.
+    h.manager.setLiveAdmin('eu_1', PLAYFAB, true);
+    await h.service.activity.startSession({
+      serverId: 'eu_1',
+      playFabId: PLAYFAB,
+      startedAt: new Date('2026-01-01T10:01:00Z'),
+    });
+    gate.release();
+    await removing;
+    expect(h.service.activity.getActiveSessions()).toEqual([
+      expect.objectContaining({ startedAt: new Date('2026-01-01T10:01:00Z') }),
+    ]);
+    expect(await h.activityStore.findOpenActivity()).toHaveLength(1);
+  });
+
+  it('preserves a poll update during failed persistence of a redundant add', async () => {
+    const h = setup();
+    await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(() => {
+      h.manager.setLiveAdmin('eu_1', PLAYFAB, false);
+      return Promise.reject(new Error('DB rejected'));
+    });
+    expect((await h.service.addAdmin('eu_1', { playFabId: PLAYFAB })).ok).toBe(false);
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+  });
+
   it('reconciles again when a timed-out repair lands after a newer add', async () => {
     vi.useFakeTimers();
     const h = setup({ persistenceTimeoutMs: 25 });
