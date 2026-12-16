@@ -298,8 +298,19 @@ export class AdminActivityTracker {
     for (const row of openRows) {
       const playFabId = requirePlayFabId(row.playFabId);
       const online = options.isAdminOnline?.(row.serverId, playFabId) === true;
-      if (online) {
-        const key = sessionKey(row.serverId, playFabId);
+      const key = sessionKey(row.serverId, playFabId);
+      const live = this.active.get(key);
+      if (online && live && live.startedAt.getTime() !== row.startedAt.getTime()) {
+        // A live event (login, admin added, reconnect) started a newer session while recovery
+        // ran. Close this persisted row where the live one begins, without overlapping it,
+        // so it is not stranded open (#125).
+        const endedAt = Math.max(
+          row.startedAt.getTime(),
+          Math.min(now.getTime(), live.startedAt.getTime()),
+        );
+        closedSeconds += await this.closeRecord(row, new Date(endedAt));
+        closed += 1;
+      } else if (online) {
         if (!this.active.has(key)) {
           this.active.set(key, {
             serverId: row.serverId,
