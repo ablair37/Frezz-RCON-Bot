@@ -157,6 +157,23 @@ export interface ServerAdminListDiffEvent extends ServerEventBase {
   previous: ReadonlySet<string>;
 }
 
+export interface ServerAdminListStaleEvent extends ServerEventBase {
+  staleSince: Date;
+  consecutiveFailures: number;
+  lastError: string;
+  channelId: string | null;
+  pingRoleIds: readonly string[];
+}
+
+export interface ServerAdminListRecoveredEvent extends ServerEventBase {
+  /** True when a stale-admin operator alert had already been emitted before recovery. */
+  wasAlerted: boolean;
+  /** Timestamp when admin state became stale/unknown, or null for an initial healthy load. */
+  staleSince: Date | null;
+  /** Current trusted admin set after recovery. */
+  admins: ReadonlySet<string>;
+}
+
 export interface ServerDownEvent extends ServerEventBase {
   downSince: Date;
   afterMinutes: number;
@@ -188,6 +205,8 @@ export interface ServerManagerEvents {
   rawBroadcast: [payload: ServerRawBroadcastEvent];
   stateChange: [payload: ServerStateChangeEvent];
   adminListDiff: [payload: ServerAdminListDiffEvent];
+  adminListStale: [payload: ServerAdminListStaleEvent];
+  adminListRecovered: [payload: ServerAdminListRecoveredEvent];
   serverDown: [payload: ServerDownEvent];
   serverUp: [payload: ServerUpEvent];
   error: [payload: ServerErrorEvent];
@@ -202,8 +221,18 @@ export interface ServerConnectionOptions {
   timers?: TimerScheduler;
   /** Interval for periodic keepalive + adminlist/playerlist/info refresh in ms. Default: 30_000. 0 disables. */
   refreshIntervalMs?: number;
-  /** Retry delay in ms after a failed/rejected `adminlist` refresh. Default: min(5_000, refreshIntervalMs) when periodic refresh is enabled, else 0. */
+  /** Retry delay in ms after a failed/rejected or unconfirmed-empty `adminlist` refresh. Default: min(5_000, refreshIntervalMs) when periodic refresh is enabled, else 0. */
   adminRefreshRetryMs?: number;
+  /** Use multi-packet RCON collection for `adminlist`. Default: false (verify terminator echo on live Mordhau before enabling). */
+  adminListMultiPacket?: boolean;
+  /** Single-packet UTF-8 byte-length cutoff above which an `adminlist` reply is rejected as potentially truncated (ignored when `adminListMultiPacket` is true). Default: 3900. */
+  adminListMaxSinglePacketBytes?: number | null;
+  /** Consecutive failed `adminlist` refreshes before emitting `adminListStale`. Default: 3. 0 disables count trigger. */
+  adminStaleAlertFailures?: number;
+  /** Elapsed ms continuously stale/failing before emitting `adminListStale`. Default: 60_000. 0 disables time trigger. */
+  adminStaleAlertAfterMs?: number;
+  /** Minimum interval in ms between repeated identical `refresh:adminlist` error logs. Default: 60_000. 0 disables rate-limiting. */
+  adminErrorLogIntervalMs?: number;
   /** Whether to send `alive` keepalive ping on each periodic refresh. Default: true. */
   keepaliveEnabled?: boolean;
   /** Extra options passed through to `RconClient` (timeouts, backoff, etc.). */
@@ -223,8 +252,18 @@ export interface ServerManagerOptions {
   timers?: TimerScheduler;
   /** Interval for periodic keepalive + state refresh in ms. Default: 30_000. 0 disables. */
   refreshIntervalMs?: number;
-  /** Retry delay in ms after a failed/rejected `adminlist` refresh. Default: min(5_000, refreshIntervalMs) when periodic refresh is enabled, else 0. */
+  /** Retry delay in ms after a failed/rejected or unconfirmed-empty `adminlist` refresh. Default: min(5_000, refreshIntervalMs) when periodic refresh is enabled, else 0. */
   adminRefreshRetryMs?: number;
+  /** Use multi-packet RCON collection for `adminlist`. Default: false. */
+  adminListMultiPacket?: boolean;
+  /** Single-packet UTF-8 byte-length cutoff above which an `adminlist` reply is rejected as potentially truncated. Default: 3900. */
+  adminListMaxSinglePacketBytes?: number | null;
+  /** Consecutive failed `adminlist` refreshes before emitting `adminListStale`. Default: 3. 0 disables count trigger. */
+  adminStaleAlertFailures?: number;
+  /** Elapsed ms continuously stale/failing before emitting `adminListStale`. Default: 60_000. 0 disables time trigger. */
+  adminStaleAlertAfterMs?: number;
+  /** Minimum interval in ms between repeated identical `refresh:adminlist` error logs. Default: 60_000. 0 disables rate-limiting. */
+  adminErrorLogIntervalMs?: number;
   /** Whether to send `alive` keepalive ping on periodic refresh. Default: true. */
   keepaliveEnabled?: boolean;
   /** Extra options forwarded to every `RconClient`. */

@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ADMINLIST_FIXTURES,
+  PLAYFAB_ID_15,
+  PLAYFAB_ID_A,
+  PLAYFAB_ID_B,
+  STEAM_ID_C,
+} from '../rcon/fixtures/mordhau-lines.js';
+import {
+  DEFAULT_ADMIN_LIST_MAX_SINGLE_PACKET_BYTES,
   isAliveFailureResponse,
   isListenFailureResponse,
   normalizePlayerId,
@@ -61,38 +69,62 @@ describe('parseAdminList', () => {
 });
 
 describe('parseAdminListResponse', () => {
-  it('accepts populated lists, including admin names containing error keywords and optional headers', () => {
+  it('accepts populated lists, including Mordhau fixtures, error-word admin names, and optional headers', () => {
     const raw = [
       'Admins:',
-      '909275ECE8F12345, Error404',
-      'aabbccddeeff0011, InvalidKnight',
+      '909275ECE8F12345, Error',
+      'aabbccddeeff0011, Invalid Knight',
       '76561198012345678',
     ].join('\n');
 
     expect(parseAdminListResponse(raw)).toEqual({
       ok: true,
+      blank: false,
       admins: new Set(['909275ECE8F12345', 'AABBCCDDEEFF0011', '76561198012345678']),
+    });
+
+    expect(parseAdminListResponse(ADMINLIST_FIXTURES.populatedBareIds)).toEqual({
+      ok: true,
+      blank: false,
+      admins: new Set([PLAYFAB_ID_A, PLAYFAB_ID_B, PLAYFAB_ID_15]),
+    });
+    expect(parseAdminListResponse(ADMINLIST_FIXTURES.populatedWithNames)).toEqual({
+      ok: true,
+      blank: false,
+      admins: new Set([PLAYFAB_ID_A, PLAYFAB_ID_B, STEAM_ID_C]),
+    });
+    expect(parseAdminListResponse(ADMINLIST_FIXTURES.populatedWithErrorWordNames)).toEqual({
+      ok: true,
+      blank: false,
+      admins: new Set([PLAYFAB_ID_A, PLAYFAB_ID_B]),
     });
   });
 
-  it('accepts legitimate empty admin lists', () => {
-    for (const empty of [
-      '',
-      '   \r\n\0',
+  it('accepts legitimate empty admin lists and distinguishes blank from explicit notices', () => {
+    for (const blank of [ADMINLIST_FIXTURES.emptyBlank, '   \r\n\0']) {
+      expect(parseAdminListResponse(blank)).toEqual({ ok: true, blank: true, admins: new Set() });
+    }
+    for (const notice of [
+      ADMINLIST_FIXTURES.emptyMordhau,
       'No admins\n\0',
+      'No admins.',
       'There are no admins\r\n',
       'There are no admins currently configured.\r\n',
       'Admin list is empty.',
     ]) {
-      expect(parseAdminListResponse(empty)).toEqual({ ok: true, admins: new Set() });
+      expect(parseAdminListResponse(notice)).toEqual({
+        ok: true,
+        blank: false,
+        admins: new Set(),
+      });
     }
   });
 
   it('rejects explicit RCON error responses, even if mixed with IDs or empty notices', () => {
     for (const errReply of [
-      'Error: not authenticated',
+      ADMINLIST_FIXTURES.errorNotAuthenticated,
       'Not connected',
-      'Unknown command: adminlist',
+      ADMINLIST_FIXTURES.errorUnknownCommand,
       'Command not processed successfully',
       'Permission denied',
       '909275ECE8F12345\nError: connection lost',
@@ -105,8 +137,11 @@ describe('parseAdminListResponse', () => {
     }
   });
 
-  it('rejects malformed, unrecognized, or contradictory adminlist responses', () => {
+  it('rejects malformed, loosely worded empty, unrecognized, or contradictory adminlist responses', () => {
     for (const malformed of [
+      ADMINLIST_FIXTURES.ambiguousStartupEmpty,
+      'No admins: retry later',
+      'Admins (3):\n909275ECE8F12345',
       '100000000000000001',
       'short123\nnot-an-id\n',
       'Admins:',
@@ -118,6 +153,44 @@ describe('parseAdminListResponse', () => {
         ok: false,
         reason: 'malformed_response',
       });
+    }
+  });
+
+  it('rejects truncated replies: near-max single-packet bodies, mid-ID cuts, short fragments, embedded NUL, and split UTF-8', () => {
+    expect(parseAdminListResponse(ADMINLIST_FIXTURES.truncatedShortFragment)).toMatchObject({
+      ok: false,
+      reason: 'truncated_response',
+    });
+    expect(parseAdminListResponse(ADMINLIST_FIXTURES.truncatedSplitUtf8)).toMatchObject({
+      ok: false,
+      reason: 'truncated_response',
+    });
+    expect(parseAdminListResponse(`${PLAYFAB_ID_A}\0${PLAYFAB_ID_B}`)).toMatchObject({
+      ok: false,
+      reason: 'truncated_response',
+    });
+
+    // Near-max single-packet reply cut mid-16-char ID leaving a 14-char hex fragment must be rejected.
+    const fullIds: string[] = [];
+    for (let i = 0; i < 235; i += 1) {
+      fullIds.push(`ABCDEF012345${i.toString(16).toUpperCase().padStart(4, '0')}`);
+    }
+    const nearMaxWithCutId = `${fullIds.join('\n')}\n0123456789ABCD`;
+    expect(Buffer.byteLength(nearMaxWithCutId, 'utf8')).toBeGreaterThanOrEqual(
+      DEFAULT_ADMIN_LIST_MAX_SINGLE_PACKET_BYTES,
+    );
+    expect(parseAdminListResponse(nearMaxWithCutId)).toMatchObject({
+      ok: false,
+      reason: 'truncated_response',
+    });
+
+    // Same large list is accepted when multi-packet collection explicitly lifts the single-packet cap.
+    const multiPacketResult = parseAdminListResponse(fullIds.join('\n'), {
+      maxSinglePacketBytes: null,
+    });
+    expect(multiPacketResult).toMatchObject({ ok: true, blank: false });
+    if (multiPacketResult.ok) {
+      expect(multiPacketResult.admins.size).toBe(fullIds.length);
     }
   });
 });

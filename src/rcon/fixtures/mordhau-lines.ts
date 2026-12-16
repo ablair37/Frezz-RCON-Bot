@@ -172,3 +172,26 @@ export const MATCH_DURATION_FIXTURES = {
   unparseableGarbage: 'Error: unknown command',
   empty: '   ',
 } as const;
+
+export const ADMINLIST_FIXTURES = {
+  // Documented real Mordhau empty reply (confirmed in review): `No admins found in admin list`
+  emptyMordhau: 'No admins found in admin list\n',
+  emptyBlank: '',
+  // Documented bare PlayFab IDs (16-char and 15-char)
+  populatedBareIds: `${PLAYFAB_ID_A}\n${PLAYFAB_ID_B}\n${PLAYFAB_ID_15}\n`,
+  // Alternative `ID, Name` and Steam64 formats, including nasty names and error keywords
+  populatedWithNames: [
+    `${PLAYFAB_ID_A}, Alice`,
+    `${PLAYFAB_ID_B}, ${NASTY_NAME_ALL}`,
+    `${STEAM_ID_C}, Charlie`,
+  ].join('\n'),
+  populatedWithErrorWordNames: [`${PLAYFAB_ID_A}, Error`, `${PLAYFAB_ID_B}, Invalid Knight`].join(
+    '\n',
+  ),
+  // Ambiguous / error / truncated replies that must be rejected
+  ambiguousStartupEmpty: 'No admins loaded yet, server still starting',
+  errorNotAuthenticated: 'Error: not authenticated',
+  errorUnknownCommand: 'Unknown command: adminlist',
+  truncatedShortFragment: `${PLAYFAB_ID_A}\n0123456789ABC`,
+  truncatedSplitUtf8: `${PLAYFAB_ID_A}, Alice\n${PLAYFAB_ID_B}, Bob\uFFFD`,
+} as const;

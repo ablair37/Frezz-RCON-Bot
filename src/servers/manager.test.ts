@@ -1,7 +1,14 @@
 import { EventEmitter } from 'node:events';
+import type { Logger } from 'pino';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerConfig } from '../config/index.js';
-import { AdminGuard, type AdminGuardAlert } from '../features/adminguard/index.js';
+import {
+  AdminGuard,
+  formatAdminGuardAlert,
+  type AdminGuardAlert,
+} from '../features/adminguard/index.js';
+import { AdminActivityTracker } from '../features/admins/index.js';
+import { createInMemoryAdminActivityStore } from '../features/admins/fixtures/in-memory-stores.js';
 import {
   RconDisconnectedError,
   parseBroadcast,
@@ -18,6 +25,8 @@ import {
   ServerManager,
   type RconClientLike,
   type ServerAdminListDiffEvent,
+  type ServerAdminListRecoveredEvent,
+  type ServerAdminListStaleEvent,
   type ServerChatEvent,
   type ServerDownEvent,
   type ServerErrorEvent,
@@ -1051,13 +1060,15 @@ describe('ServerManager', () => {
       clientFactory: (opts) =>
         new FakeRconClient(opts, (cmd) => {
           if (cmd.startsWith('listen ')) return 'Listening';
-          if (cmd === 'adminlist') return '';
+          if (cmd === 'adminlist') return 'No admins found in admin list\n';
           return 'OK';
         }),
     });
 
     await manager.start();
     await flushMicrotasks();
+    // Confirm the initial empty adminlist with a second read.
+    await manager.refreshServer('eu_1');
 
     expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBe(false);
     expect(manager.setLiveAdmin('eu_1', PLAYFAB_ADMIN_1.toLowerCase(), true)).toBe(true);
@@ -1140,8 +1151,15 @@ describe('ServerManager', () => {
     expect(recovered.adminsRefreshedAt!.getTime()).toBeGreaterThan(initialRefreshedAt);
     expect(diffs).toHaveLength(0);
 
-    // Legitimate empty list after recovery DOES remove the admin and emit a real diff without error.
+    // First empty reply after a populated list must NOT wipe immediately; it stays unknown until confirmed.
     adminlistReply = 'There are no admins';
+    await manager.refreshServer('eu_1');
+    expect(server.getState().adminsKnown).toBe(false);
+    expect(server.getState().admins).toEqual(new Set([PLAYFAB_ADMIN_1]));
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBeNull();
+    expect(diffs).toHaveLength(0);
+
+    // Second consecutive legitimate empty reply confirms empty and emits the real removal diff without error.
     await manager.refreshServer('eu_1');
     expect(server.getState().adminsKnown).toBe(true);
     expect(server.getState().admins.size).toBe(0);
@@ -1284,6 +1302,443 @@ describe('ServerManager', () => {
     ).toEqual([]);
 
     guard.stop();
+    await manager.stop();
+  });
+
+  it.each(['', 'No admins loaded yet, server still starting'])(
+    'treats a blank or ambiguous initial adminlist reply (%j) as unknown and prevents AdminGuard removeadmin rollbacks',
+    async (firstReply) => {
+      const clients = new Map<string, FakeRconClient>();
+      const diffs: ServerAdminListDiffEvent[] = [];
+      const alerts: AdminGuardAlert[] = [];
+      let adminlistReply = firstReply;
+
+      const manager = new ServerManager({
+        servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1', adminListSaving: true })],
+        refreshIntervalMs: 0,
+        clientFactory: (opts, cfg) => {
+          const fake = new FakeRconClient(opts, (cmd) => {
+            if (cmd.startsWith('listen ')) return 'Listening';
+            if (cmd === 'info') return 'Map: Contraband';
+            if (cmd === 'playerlist') return '';
+            if (cmd === 'adminlist') return adminlistReply;
+            return 'OK';
+          });
+          clients.set(cfg.id, fake);
+          return fake;
+        },
+      });
+      manager.on('adminListDiff', (diff) => diffs.push(diff));
+
+      const guard = new AdminGuard({
+        config: {
+          adminListSaving: { rollbackAdmins: true },
+          servers: [{ id: 'eu_1', name: 'EU #1', adminListSaving: true }],
+        },
+        manager,
+        alertSink: (alert) => {
+          alerts.push(alert);
+        },
+      });
+      guard.start();
+
+      await manager.start();
+      await flushMicrotasks();
+
+      const fake = clients.get('eu_1')!;
+      const server = manager.getServer('eu_1')!;
+      expect(server.getState().adminsKnown).toBe(false);
+      expect(server.getState().adminsRefreshedAt).toBeNull();
+      expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBeNull();
+
+      // Next healthy reply sets the baseline cleanly with zero alerts and zero removeadmin commands.
+      adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
+      await manager.refreshServer('eu_1');
+      await flushMicrotasks();
+
+      expect(server.getState().adminsKnown).toBe(true);
+      expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBe(true);
+      expect(diffs).toHaveLength(0);
+      expect(alerts).toHaveLength(0);
+      expect(
+        fake.sentCommands.filter((c) => c.startsWith('addadmin ') || c.startsWith('removeadmin ')),
+      ).toEqual([]);
+
+      // Populated -> single blank "" must mark state unknown and NOT fire addadmin rollback.
+      adminlistReply = '';
+      await manager.refreshServer('eu_1');
+      await flushMicrotasks();
+
+      expect(server.getState().adminsKnown).toBe(false);
+      expect(server.getState().admins).toEqual(new Set([PLAYFAB_ADMIN_1]));
+      expect(diffs).toHaveLength(0);
+      expect(alerts).toHaveLength(0);
+      expect(
+        fake.sentCommands.filter((c) => c.startsWith('addadmin ') || c.startsWith('removeadmin ')),
+      ).toEqual([]);
+
+      // Recovery back to populated list clears stale state with zero diffs or rollbacks.
+      adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
+      await manager.refreshServer('eu_1');
+      await flushMicrotasks();
+
+      expect(server.getState().adminsKnown).toBe(true);
+      expect(diffs).toHaveLength(0);
+      expect(alerts).toHaveLength(0);
+
+      guard.stop();
+      await manager.stop();
+    },
+  );
+
+  it('rejects near-max truncated single-packet adminlist replies and supports opt-in multiPacket collection', async () => {
+    const largeIds: string[] = [];
+    for (let i = 0; i < 235; i += 1) {
+      largeIds.push(`ABCDEF012345${i.toString(16).toUpperCase().padStart(4, '0')}`);
+    }
+    const truncatedBody = `${largeIds.join('\n')}\n0123456789ABCD`;
+
+    // 1. Default single-packet mode rejects near-max body and keeps last trusted set.
+    const diffs: ServerAdminListDiffEvent[] = [];
+    let reply = `${PLAYFAB_ADMIN_1}\n`;
+    const singleManager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1' })],
+      refreshIntervalMs: 0,
+      clientFactory: (opts) =>
+        new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'adminlist') return reply;
+          return 'OK';
+        }),
+    });
+    singleManager.on('adminListDiff', (diff) => diffs.push(diff));
+    await singleManager.start();
+    await flushMicrotasks();
+
+    reply = truncatedBody;
+    await singleManager.refreshServer('eu_1');
+    expect(singleManager.getServerState('eu_1')?.adminsKnown).toBe(false);
+    expect(singleManager.getServerState('eu_1')?.admins).toEqual(new Set([PLAYFAB_ADMIN_1]));
+    expect(diffs).toHaveLength(0);
+    await singleManager.stop();
+
+    // 2. Opt-in multiPacket mode passes multiPacket: true and accepts the full large list.
+    const observedOptions: (SendOptions | undefined)[] = [];
+    const multiManager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1' })],
+      refreshIntervalMs: 0,
+      adminListMultiPacket: true,
+      clientFactory: (opts) =>
+        new FakeRconClient(opts, (cmd, sendOpts) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'adminlist') {
+            observedOptions.push(sendOpts);
+            return largeIds.join('\n');
+          }
+          return 'OK';
+        }),
+    });
+    await multiManager.start();
+    await flushMicrotasks();
+
+    expect(observedOptions).toEqual([{ multiPacket: true }]);
+    expect(multiManager.getServerState('eu_1')?.adminsKnown).toBe(true);
+    expect(multiManager.getServerState('eu_1')?.admins.size).toBe(largeIds.length);
+    await multiManager.stop();
+  });
+
+  it('alerts Discord via AdminGuard once when admin state stays stale, rate-limits repeated error logs, and notifies recovery', async () => {
+    const staleEvents: ServerAdminListStaleEvent[] = [];
+    const recoveredEvents: ServerAdminListRecoveredEvent[] = [];
+    const alerts: AdminGuardAlert[] = [];
+    const errorLogCalls: unknown[][] = [];
+
+    const fakeLogger = {
+      child: () => fakeLogger,
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: (...args: unknown[]) => {
+        errorLogCalls.push(args);
+      },
+      debug: vi.fn(),
+    } as unknown as Logger;
+
+    let adminlistReply = 'Admins (3):\n1122334455667788';
+    const manager = new ServerManager({
+      servers: [
+        makeServerConfig({
+          id: 'eu_1',
+          name: 'EU #1',
+          adminListSaving: false,
+          logChannels: { audit: '100000000000000021' },
+          serverDown: { afterMinutes: 5, pingRoles: ['100000000000000002'] },
+        }),
+      ],
+      logger: fakeLogger,
+      refreshIntervalMs: 30_000,
+      adminRefreshRetryMs: 5_000,
+      adminStaleAlertFailures: 3,
+      adminStaleAlertAfterMs: 60_000,
+      adminErrorLogIntervalMs: 60_000,
+      clientFactory: (opts) =>
+        new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'alive') return 'Alive';
+          if (cmd === 'info') return 'Map: Contraband';
+          if (cmd === 'playerlist') return '';
+          if (cmd === 'adminlist') return adminlistReply;
+          return 'OK';
+        }),
+    });
+    manager.on('adminListStale', (evt) => staleEvents.push(evt));
+    manager.on('adminListRecovered', (evt) => recoveredEvents.push(evt));
+
+    const guard = new AdminGuard({
+      config: {
+        servers: [
+          {
+            id: 'eu_1',
+            name: 'EU #1',
+            adminListSaving: false,
+            logChannels: { audit: '100000000000000021' },
+          },
+        ],
+      },
+      manager,
+      alertSink: (alert) => {
+        alerts.push(alert);
+      },
+    });
+    guard.start();
+
+    // Failure 1 on connect: logs error once, does NOT alert yet.
+    await manager.start();
+    await flushMicrotasks();
+    expect(staleEvents).toHaveLength(0);
+    expect(alerts).toHaveLength(0);
+    expect(errorLogCalls).toHaveLength(1);
+
+    // Failure 2 (retry after 5s): error log rate-limited (still 1), still below threshold of 3.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(staleEvents).toHaveLength(0);
+    expect(alerts).toHaveLength(0);
+    expect(errorLogCalls).toHaveLength(1);
+
+    // Failure 3 (retry after 5s): hits stale threshold -> emits adminListStale ONCE & posts Discord alert.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(staleEvents).toHaveLength(1);
+    expect(staleEvents[0]).toMatchObject({
+      serverId: 'eu_1',
+      consecutiveFailures: 3,
+      channelId: '100000000000000021',
+      pingRoleIds: ['100000000000000002'],
+    });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toMatchObject({
+      kind: 'admin_list_stale',
+      channelId: '100000000000000021',
+      mentions: ['<@&100000000000000002>'],
+    });
+    expect(formatAdminGuardAlert(alerts[0]!)).toContain('Admin list is stale/untrusted');
+
+    // Failure 4 & 5: must NOT repeat the stale alert or spam error logs.
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(staleEvents).toHaveLength(1);
+    expect(alerts).toHaveLength(1);
+    // Error log count: 1 initial refresh:adminlist error + 1 stale alert log (repeated failures suppressed).
+    expect(errorLogCalls).toHaveLength(2);
+
+    // Recovery: clears stale state and sends non-pinging admin_list_recovered alert.
+    adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushMicrotasks();
+    expect(recoveredEvents).toHaveLength(1);
+    expect(recoveredEvents[0]?.wasAlerted).toBe(true);
+    expect(alerts).toHaveLength(2);
+    expect(alerts[1]).toMatchObject({
+      kind: 'admin_list_recovered',
+      mentions: [],
+    });
+    expect(formatAdminGuardAlert(alerts[1]!)).toContain('Admin list recovered');
+
+    guard.stop();
+    await manager.stop();
+  });
+
+  it('recovers AdminGuard rollbacks skipped during unknown admin state when adminlist recovers unchanged', async () => {
+    const PLAYFAB_ADMIN_3 = 'AABBCCDDEEFF0022';
+    const clients = new Map<string, FakeRconClient>();
+    const alerts: AdminGuardAlert[] = [];
+    let adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
+    let firstRollbackDeferred: Deferred<string> | null = null;
+    let pausedAdmin2Once = false;
+
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1', adminListSaving: true })],
+      refreshIntervalMs: 0,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'info') return 'Map: Contraband';
+          if (cmd === 'playerlist') return '';
+          if (cmd === 'adminlist') return adminlistReply;
+          if (cmd === `removeadmin ${PLAYFAB_ADMIN_2}` && !pausedAdmin2Once) {
+            pausedAdmin2Once = true;
+            firstRollbackDeferred = makeDeferred<string>();
+            return firstRollbackDeferred.promise;
+          }
+          return 'OK';
+        });
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+
+    const guard = new AdminGuard({
+      config: {
+        adminListSaving: { rollbackAdmins: true },
+        servers: [
+          {
+            id: 'eu_1',
+            name: 'EU #1',
+            adminListSaving: true,
+            adminGuard: { rollbackCooldownMs: 0 },
+          },
+        ],
+      },
+      manager,
+      alertSink: (alert) => {
+        alerts.push(alert);
+      },
+    });
+    guard.start();
+
+    await manager.start();
+    await flushMicrotasks();
+    // Let initial connect reconciliation settle so steady-state recheck path is exercised.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+
+    const fake = clients.get('eu_1')!;
+
+    // Two unauthorized admins appear; rollback of ADMIN_2 starts and pauses in-flight.
+    adminlistReply = `${PLAYFAB_ADMIN_1}\n${PLAYFAB_ADMIN_2}\n${PLAYFAB_ADMIN_3}\n`;
+    await manager.refreshServer('eu_1');
+    await flushMicrotasks();
+    expect(firstRollbackDeferred).not.toBeNull();
+
+    // While ADMIN_2 rollback is in-flight, adminlist refresh fails -> adminsKnown becomes false!
+    adminlistReply = 'Error: not authenticated';
+    await manager.refreshServer('eu_1');
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(false);
+
+    // Complete ADMIN_2 rollback: ADMIN_3 gets skipped as ambiguous_state because adminsKnown is false.
+    firstRollbackDeferred!.resolve('OK');
+    await flushMicrotasks();
+    expect(fake.sentCommands.filter((c) => c.startsWith('removeadmin '))).toEqual([
+      `removeadmin ${PLAYFAB_ADMIN_2}`,
+    ]);
+    expect(
+      alerts.some(
+        (a) => a.adminId === PLAYFAB_ADMIN_3 && a.rollback.skippedReason === 'ambiguous_state',
+      ),
+    ).toBe(true);
+
+    // Adminlist recovers with the UNCHANGED cached set (no new adminListDiff emitted):
+    // AdminGuard must still reconcile and remove ADMIN_3!
+    const diffsDuringRecovery: ServerAdminListDiffEvent[] = [];
+    manager.on('adminListDiff', (diff) => diffsDuringRecovery.push(diff));
+    adminlistReply = `${PLAYFAB_ADMIN_1}\n${PLAYFAB_ADMIN_2}\n${PLAYFAB_ADMIN_3}\n`;
+    await manager.refreshServer('eu_1');
+    await vi.advanceTimersByTimeAsync(500);
+    await flushMicrotasks();
+
+    expect(diffsDuringRecovery).toHaveLength(0);
+    expect(fake.sentCommands.filter((c) => c === `removeadmin ${PLAYFAB_ADMIN_3}`)).toHaveLength(1);
+
+    guard.stop();
+    await manager.stop();
+  });
+
+  it('reconciles AdminActivityTracker sessions when adminlist recovers unchanged after an admin logs in during unknown state', async () => {
+    const clients = new Map<string, FakeRconClient>();
+    let adminlistReply = 'Error: not authenticated';
+    let playerlistReply = '';
+
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1', saveAdminActivity: true })],
+      refreshIntervalMs: 0,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'info') return 'Map: Contraband';
+          if (cmd === 'playerlist') return playerlistReply;
+          if (cmd === 'adminlist') return adminlistReply;
+          return 'OK';
+        });
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+
+    const store = createInMemoryAdminActivityStore();
+    const tracker = new AdminActivityTracker({
+      store,
+      now: () => new Date('2026-01-01T12:00:00Z'),
+    });
+    const detach = tracker.attachServerManager(manager);
+
+    // 1. Initial connection fails adminlist -> state is unknown.
+    await manager.start();
+    await flushMicrotasks();
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(false);
+
+    // Admin logs in while adminlist is unknown -> login handler defers (0 active sessions).
+    const fake = clients.get('eu_1')!;
+    playerlistReply = `${PLAYFAB_ADMIN_1}, AdminOne, 25 ms, Team 1\n`;
+    fake.simulateBroadcast(`Login: 2026.01.01-12.00.00: AdminOne (${PLAYFAB_ADMIN_1}) logged in`);
+    await flushMicrotasks();
+    expect(tracker.getActiveSessions()).toHaveLength(0);
+
+    // First valid adminlist establishes baseline (no diff emitted!) -> adminListRecovered starts the session.
+    adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
+    await manager.refreshServer('eu_1');
+    await flushMicrotasks();
+    expect(tracker.getActiveSessions().map((s) => s.playFabId)).toEqual([PLAYFAB_ADMIN_1]);
+
+    // 2. Later failed refresh -> ADMIN_2 logs in while unknown -> unchanged recovery starts ADMIN_2's session.
+    adminlistReply = `${PLAYFAB_ADMIN_1}\n${PLAYFAB_ADMIN_2}\n`;
+    await manager.refreshServer('eu_1');
+    await flushMicrotasks();
+
+    adminlistReply = 'Error: not authenticated';
+    await manager.refreshServer('eu_1');
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(false);
+
+    playerlistReply = `${PLAYFAB_ADMIN_1}, AdminOne, 25 ms, Team 1\n${PLAYFAB_ADMIN_2}, AdminTwo, 30 ms, Team 2\n`;
+    fake.simulateBroadcast(`Login: 2026.01.01-12.05.00: AdminTwo (${PLAYFAB_ADMIN_2}) logged in`);
+    await flushMicrotasks();
+    expect(tracker.getActiveSessions().map((s) => s.playFabId)).toEqual([PLAYFAB_ADMIN_1]);
+
+    // Recovery with unchanged list emits no diff, yet adminListRecovered reconciles ADMIN_2 into an active session.
+    const diffsDuringRecovery: ServerAdminListDiffEvent[] = [];
+    manager.on('adminListDiff', (diff) => diffsDuringRecovery.push(diff));
+    adminlistReply = `${PLAYFAB_ADMIN_1}\n${PLAYFAB_ADMIN_2}\n`;
+    await manager.refreshServer('eu_1');
+    await flushMicrotasks();
+    expect(diffsDuringRecovery).toHaveLength(0);
+    expect(
+      tracker
+        .getActiveSessions()
+        .map((s) => s.playFabId)
+        .sort(),
+    ).toEqual([PLAYFAB_ADMIN_1, PLAYFAB_ADMIN_2].sort());
+
+    detach();
+    await tracker.stop();
     await manager.stop();
   });
 });

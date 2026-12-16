@@ -44,6 +44,27 @@ export function formatAdminGuardAlert(alert: AdminGuardAlert): string {
   }
 
   const server = escapeDiscordText(alert.serverName);
+  if (alert.kind === 'admin_list_stale') {
+    lines.push(
+      `[Admin guard] Admin list is stale/untrusted on ${server}: admin-dependent protections (AdminGuard, whitelist kicks, AutoMod bypass, in-game admin commands) are degraded until adminlist recovers.`,
+    );
+    if (alert.reason) {
+      lines.push(`Details: ${escapeDiscordText(alert.reason)}`);
+    }
+    lines.push(`At ${alert.timestamp}.`);
+    return lines.join('\n');
+  }
+  if (alert.kind === 'admin_list_recovered') {
+    lines.push(
+      `[Admin guard] Admin list recovered on ${server}: live admin checks are active again.`,
+    );
+    if (alert.reason) {
+      lines.push(`Details: ${escapeDiscordText(alert.reason)}`);
+    }
+    lines.push(`At ${alert.timestamp}.`);
+    return lines.join('\n');
+  }
+
   const admin = alert.adminName
     ? `${escapeDiscordText(alert.adminName)} (${escapeDiscordText(alert.adminId)})`
     : escapeDiscordText(alert.adminId);
