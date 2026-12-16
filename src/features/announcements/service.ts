@@ -8,7 +8,9 @@ import type {
 } from '../../servers/index.js';
 import {
   AnnouncementError,
+  MAX_ANNOUNCEMENT_INTERVAL_MINUTES,
   MAX_ANNOUNCEMENT_LENGTH,
+  MAX_ANNOUNCEMENT_MESSAGES,
   resolveAnnouncementsConfig,
   validateAnnouncementMessage,
   type AnnouncementServerConfig,
@@ -20,6 +22,7 @@ import {
 
 const MINUTE_MS = 60_000;
 const DEFAULT_STOP_TIMEOUT_MS = 3_000;
+const DEFAULT_JOIN_COOLDOWN_MS = 60_000;
 const MAX_JOIN_PLAYER_NAME = 32;
 
 interface ServerRuntimeState {
@@ -32,6 +35,7 @@ interface ServerRuntimeState {
   lastRandomIndex: number | null;
   timer: NodeJS.Timeout | null;
   mutationTail: Promise<unknown>;
+  lastJoinWelcomeAt: Map<string, number>;
 }
 
 /**
@@ -48,6 +52,7 @@ export class AnnouncementService implements AnnouncementsServiceLike {
   private readonly store: AnnouncementStore;
   private readonly logger: Logger | undefined;
   private readonly random: () => number;
+  private readonly joinCooldownMs: number;
   private readonly inFlight = new Set<Promise<void>>();
 
   private started = false;
@@ -70,6 +75,12 @@ export class AnnouncementService implements AnnouncementsServiceLike {
     this.store = options.store;
     this.logger = options.logger?.child({ component: 'AnnouncementService' });
     this.random = options.random ?? Math.random;
+    this.joinCooldownMs =
+      options.joinCooldownMs !== undefined &&
+      Number.isFinite(options.joinCooldownMs) &&
+      options.joinCooldownMs >= 0
+        ? options.joinCooldownMs
+        : DEFAULT_JOIN_COOLDOWN_MS;
 
     for (const server of options.servers) {
       if (this.servers.has(server.id)) {
@@ -86,6 +97,7 @@ export class AnnouncementService implements AnnouncementsServiceLike {
         lastRandomIndex: null,
         timer: null,
         mutationTail: Promise.resolve(),
+        lastJoinWelcomeAt: new Map(),
       });
     }
   }
@@ -98,14 +110,28 @@ export class AnnouncementService implements AnnouncementsServiceLike {
 
     const serverIds = [...this.servers.keys()];
     const saved = await this.store.getAll(serverIds);
-    for (const state of this.servers.values()) {
-      const record = saved.get(state.serverId);
-      if (record) {
-        state.messages = [...record.messages];
-      }
-      state.loadedFromStore = true;
-      state.nextIndex = 0;
-      state.lastRandomIndex = null;
+    if (this.stopped) {
+      return;
+    }
+
+    await Promise.all(
+      [...this.servers.values()].map((state) =>
+        this.enqueueMutation(state, () => {
+          if (!state.loadedFromStore) {
+            const record = saved.get(state.serverId);
+            if (record) {
+              state.messages = [...record.messages];
+            }
+            state.loadedFromStore = true;
+            state.nextIndex = 0;
+            state.lastRandomIndex = null;
+          }
+          return Promise.resolve();
+        }),
+      ),
+    );
+    if (this.stopped) {
+      return;
     }
 
     this.attachListeners();
@@ -125,6 +151,7 @@ export class AnnouncementService implements AnnouncementsServiceLike {
     this.detachListeners();
     for (const state of this.servers.values()) {
       this.clearServerTimer(state);
+      state.lastJoinWelcomeAt.clear();
     }
   }
 
@@ -169,10 +196,12 @@ export class AnnouncementService implements AnnouncementsServiceLike {
     return this.servers.get(serverId)?.config;
   }
 
-  async listMessages(serverId: string): Promise<string[]> {
+  listMessages(serverId: string): Promise<string[]> {
     const state = this.requireServer(serverId);
-    await this.ensureServerLoaded(state);
-    return [...state.messages];
+    return this.enqueueMutation(state, async () => {
+      await this.ensureServerLoaded(state);
+      return [...state.messages];
+    });
   }
 
   addMessage(
@@ -187,6 +216,11 @@ export class AnnouncementService implements AnnouncementsServiceLike {
     }
     return this.enqueueMutation(state, async () => {
       await this.ensureServerLoaded(state);
+      if (state.messages.length >= MAX_ANNOUNCEMENT_MESSAGES) {
+        throw new AnnouncementError(
+          `Cannot store more than ${MAX_ANNOUNCEMENT_MESSAGES} announcements per server.`,
+        );
+      }
       const next = [...state.messages, validated.message];
       await this.store.save(serverId, next, actorId);
       state.messages = next;
@@ -342,6 +376,22 @@ export class AnnouncementService implements AnnouncementsServiceLike {
     if (!this.isConnected(payload.serverId)) {
       return;
     }
+    if (this.joinCooldownMs > 0) {
+      const now = Date.now();
+      const playerKey = payload.player.playFabId.toUpperCase();
+      const lastSent = state.lastJoinWelcomeAt.get(playerKey);
+      if (lastSent !== undefined && now - lastSent < this.joinCooldownMs) {
+        return;
+      }
+      state.lastJoinWelcomeAt.set(playerKey, now);
+      if (state.lastJoinWelcomeAt.size > 500) {
+        for (const [key, timestamp] of state.lastJoinWelcomeAt) {
+          if (now - timestamp >= this.joinCooldownMs) {
+            state.lastJoinWelcomeAt.delete(key);
+          }
+        }
+      }
+    }
     const safePlayer = sanitizeRconFreeText(payload.player.name, MAX_JOIN_PLAYER_NAME) || 'Player';
     const rendered = state.config.onJoin.replaceAll('{player}', safePlayer);
     void this.trackSend(payload.serverId, rendered, 'onJoin');
@@ -374,7 +424,11 @@ export class AnnouncementService implements AnnouncementsServiceLike {
     if (!this.started || this.stopped || !state.config.enabled || state.timer !== null) {
       return;
     }
-    const intervalMs = state.config.intervalMinutes * MINUTE_MS;
+    const safeMinutes = Math.min(
+      MAX_ANNOUNCEMENT_INTERVAL_MINUTES,
+      Math.max(1, Math.floor(state.config.intervalMinutes)),
+    );
+    const intervalMs = safeMinutes * MINUTE_MS;
     state.timer = setTimeout(() => {
       state.timer = null;
       void this.trackPromise(this.onTimerTick(state));

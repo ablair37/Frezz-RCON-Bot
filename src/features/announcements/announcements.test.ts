@@ -12,7 +12,9 @@ import {
   AnnouncementError,
   AnnouncementService,
   InMemoryAnnouncementStore,
+  MAX_ANNOUNCEMENT_INTERVAL_MINUTES,
   MAX_ANNOUNCEMENT_LENGTH,
+  MAX_ANNOUNCEMENT_MESSAGES,
   type AnnouncementServerConfig,
   type AnnouncementsManagerLike,
 } from './index.js';
@@ -483,6 +485,110 @@ describe('AnnouncementService', () => {
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(30 * MINUTE);
     expect(manager.sent).toEqual([]);
+    await service.stop();
+  });
+
+  it('clamps oversized intervalMinutes in scheduleNextTick to avoid setTimeout overflow spam', async () => {
+    const manager = new FakeManager();
+    manager.connected.set('eu_1', true);
+    manager.players.set('eu_1', [makePlayer()]);
+
+    const service = new AnnouncementService({
+      servers: [serverCfg('eu_1', { intervalMinutes: 40_000, messages: ['Clamped tick'] })],
+      manager,
+      store: new InMemoryAnnouncementStore(),
+    });
+
+    await service.start();
+    // Without clamping, 40_000 * 60_000 exceeds 32-bit setTimeout max and fires every ~1ms.
+    await vi.advanceTimersByTimeAsync(1 * MINUTE);
+    expect(manager.sent).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(MAX_ANNOUNCEMENT_INTERVAL_MINUTES * MINUTE - 1 * MINUTE);
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: 'say Clamped tick' }]);
+
+    await service.stop();
+  });
+
+  it('preserves concurrent edits made while start() is loading store.getAll', async () => {
+    const store = new InMemoryAnnouncementStore();
+    await store.save('eu_1', ['seed'], 'init');
+
+    let resolveGetAll!: (
+      records: Map<string, { serverId: string; messages: string[]; updatedAt: Date }>,
+    ) => void;
+    const heldGetAll = new Promise<
+      Map<string, { serverId: string; messages: string[]; updatedAt: Date }>
+    >((resolve) => {
+      resolveGetAll = resolve;
+    });
+    const realGetAll = store.getAll.bind(store);
+    vi.spyOn(store, 'getAll').mockImplementationOnce(async (ids) => {
+      const result = await realGetAll(ids);
+      return await heldGetAll.then(() => result);
+    });
+
+    const manager = new FakeManager();
+    manager.connected.set('eu_1', true);
+    manager.players.set('eu_1', [makePlayer()]);
+
+    const service = new AnnouncementService({
+      servers: [serverCfg('eu_1', { intervalMinutes: 5, messages: ['fallback'] })],
+      manager,
+      store,
+    });
+
+    const startPromise = service.start();
+    // Concurrent edit finishes while start() is still awaiting getAll().
+    await service.addMessage('eu_1', 'NEW', 'admin-1');
+    expect(await service.listMessages('eu_1')).toEqual(['seed', 'NEW']);
+
+    resolveGetAll(new Map());
+    await startPromise;
+
+    expect(await service.listMessages('eu_1')).toEqual(['seed', 'NEW']);
+    expect((await store.get('eu_1'))?.messages).toEqual(['seed', 'NEW']);
+
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(manager.sent.map((s) => s.command)).toEqual(['say seed', 'say NEW']);
+
+    await service.stop();
+  });
+
+  it('enforces max stored messages per server and applies per-player onJoin cooldown', async () => {
+    const manager = new FakeManager();
+    manager.connected.set('eu_1', true);
+    const service = new AnnouncementService({
+      servers: [
+        serverCfg('eu_1', {
+          messages: Array.from({ length: MAX_ANNOUNCEMENT_MESSAGES }, (_, idx) => `Msg ${idx + 1}`),
+          onJoin: 'Welcome {player}!',
+        }),
+      ],
+      manager,
+      store: new InMemoryAnnouncementStore(),
+      joinCooldownMs: 60_000,
+    });
+
+    await service.start();
+    await expect(service.addMessage('eu_1', 'One too many')).rejects.toThrow(AnnouncementError);
+
+    manager.emitLogin('eu_1', 'Alice', '8DB047B901A3A6D0');
+    manager.emitLogin('eu_1', 'Alice', '8db047b901a3a6d0');
+    manager.emitLogin('eu_1', 'Bob', '909275ECE8FEDDB');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(manager.sent.map((s) => s.command)).toEqual(['say Welcome Alice!', 'say Welcome Bob!']);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    manager.emitLogin('eu_1', 'Alice', '8DB047B901A3A6D0');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(manager.sent.map((s) => s.command)).toEqual([
+      'say Welcome Alice!',
+      'say Welcome Bob!',
+      'say Welcome Alice!',
+    ]);
+
     await service.stop();
   });
 });

@@ -1,10 +1,15 @@
 import type { Logger } from 'pino';
-import { MAX_ANNOUNCEMENT_LENGTH, type ServerAnnouncementsConfig } from '../../config/index.js';
+import {
+  MAX_ANNOUNCEMENT_INTERVAL_MINUTES,
+  MAX_ANNOUNCEMENT_LENGTH,
+  MAX_ANNOUNCEMENT_MESSAGES,
+  type ServerAnnouncementsConfig,
+} from '../../config/index.js';
 import type { SendOptions } from '../../rcon/index.js';
 import { sanitizeRconFreeText } from '../../rcon/text.js';
 import type { OnlinePlayer, ServerLiveState, ServerManagerEvents } from '../../servers/index.js';
 
-export { MAX_ANNOUNCEMENT_LENGTH };
+export { MAX_ANNOUNCEMENT_INTERVAL_MINUTES, MAX_ANNOUNCEMENT_LENGTH, MAX_ANNOUNCEMENT_MESSAGES };
 
 export type AnnouncementRotationOrder = ServerAnnouncementsConfig['order'];
 
@@ -69,6 +74,8 @@ export interface AnnouncementServiceOptions {
   store: AnnouncementStore;
   logger?: Logger;
   random?: () => number;
+  /** Minimum ms between `onJoin` welcomes for the same PlayFab ID (default `60_000`; `0` disables). */
+  joinCooldownMs?: number;
 }
 
 export interface AnnouncementsServiceLike {

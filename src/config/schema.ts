@@ -267,6 +267,9 @@ const timezone = z.string().refine((tz) => {
 const nonNegativeInt = z.number().int().nonnegative();
 
 export const MAX_ANNOUNCEMENT_LENGTH = 200;
+/** One day maximum; stays well below Node's 32-bit `setTimeout` limit (35,791 min). */
+export const MAX_ANNOUNCEMENT_INTERVAL_MINUTES = 1440;
+export const MAX_ANNOUNCEMENT_MESSAGES = 50;
 
 const announcementTextSchema = z.string().superRefine((value, ctx) => {
   const cleaned = sanitizeRconFreeText(value, MAX_ANNOUNCEMENT_LENGTH + 1);
@@ -287,9 +290,10 @@ const announcementTextSchema = z.string().superRefine((value, ctx) => {
 
 const serverAnnouncementsSchema = z.strictObject({
   enabled: z.boolean().default(false),
-  intervalMinutes: positiveInt.default(15),
+  intervalMinutes: positiveInt.max(MAX_ANNOUNCEMENT_INTERVAL_MINUTES).default(15),
   order: z.enum(['sequential', 'random']).default('sequential'),
-  messages: z.array(announcementTextSchema).default([]),
+  messages: z.array(announcementTextSchema).max(MAX_ANNOUNCEMENT_MESSAGES).default([]),
+  /** Optional welcome message (`{player}` substitutes up to 32 chars; rendered line is capped to 200 chars at send time). */
   onJoin: announcementTextSchema.optional(),
   onMatchStart: announcementTextSchema.optional(),
   sendWhenEmpty: z.boolean().default(false),

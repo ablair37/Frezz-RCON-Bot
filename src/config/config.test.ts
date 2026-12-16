@@ -495,6 +495,40 @@ describe('parseConfig', () => {
     expect(
       problems.some((p) => p.startsWith('config.json servers[0].announcements.onMatchStart:')),
     ).toBe(true);
+
+    const maxValid = minimalConfig();
+    maxValid.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        announcements: { enabled: true, intervalMinutes: 1440 },
+      },
+    ];
+    expect(parseConfig(maxValid, validEnv).servers[0]?.announcements?.intervalMinutes).toBe(1440);
+
+    const overflow = minimalConfig();
+    overflow.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        announcements: {
+          enabled: true,
+          intervalMinutes: 60000,
+          messages: Array.from({ length: 51 }, (_, idx) => `Msg ${idx + 1}`),
+        },
+      },
+    ];
+    const overflowProblems = problemsFor(overflow);
+    expect(
+      overflowProblems.some((p) =>
+        p.startsWith('config.json servers[0].announcements.intervalMinutes:'),
+      ),
+    ).toBe(true);
+    expect(
+      overflowProblems.some((p) => p.startsWith('config.json servers[0].announcements.messages:')),
+    ).toBe(true);
   });
 });
 

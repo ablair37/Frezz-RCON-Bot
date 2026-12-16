@@ -14,7 +14,9 @@ export { AnnouncementModel, InMemoryAnnouncementStore, MongoAnnouncementStore } 
 export {
   AnnouncementError,
   DEFAULT_SERVER_ANNOUNCEMENTS,
+  MAX_ANNOUNCEMENT_INTERVAL_MINUTES,
   MAX_ANNOUNCEMENT_LENGTH,
+  MAX_ANNOUNCEMENT_MESSAGES,
   resolveAnnouncementsConfig,
   validateAnnouncementMessage,
   type AnnouncementRecord,
