@@ -272,7 +272,7 @@ const adminGuardServerSchema = z.strictObject({
   punishmentDebounceMs: nonNegativeInt.default(5000),
   /** Grace window after a server connects before flagging non-admin punishments (ms). */
   punishmentGraceMs: nonNegativeInt.default(2000),
-  /** Admin IDs or names ignored as server/bot console identities. */
+  /** Trusted actor/console IDs only (case-insensitive), never display names. */
   ignoredPunishmentAdmins: z.array(z.string().min(1)).default(['RCON']),
   /** Minimum interval between rollback attempts per server (ms). */
   rollbackCooldownMs: nonNegativeInt.default(5000),
@@ -286,6 +286,17 @@ const serverSchema = z.strictObject({
     host: z.string().min(1),
     port: z.number().int().min(1).max(65535),
     commandTimeoutMs: positiveInt.default(5000),
+    /** Verified actor from this server's bot-issued punishment broadcasts. */
+    punishmentActor: z
+      .strictObject({
+        name: z.string().trim().min(1).max(100),
+        playFabId: z
+          .string()
+          .regex(/^[0-9a-fA-F]{14,16}$/)
+          .optional(),
+        discordId: snowflake.optional(),
+      })
+      .optional(),
   }),
 
   ignoreGlobalPunishments: z.boolean().default(false),

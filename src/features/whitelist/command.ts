@@ -1,9 +1,6 @@
 import { escapeMarkdown, SlashCommandBuilder } from 'discord.js';
-import {
-  addServerOption,
-  type CommandContext,
-  type SlashCommand,
-} from '../../discord/commands/index.js';
+import { addServerOption } from '../../discord/commands/registry.js';
+import type { CommandContext, SlashCommand } from '../../discord/commands/types.js';
 import { confirm } from '../../discord/components/prompt.js';
 import type { WhitelistService } from './service.js';
 import {
@@ -31,6 +28,12 @@ const ACTIONS = [
 
 export type WhitelistAction = (typeof ACTIONS)[number]['value'];
 
+let defaultService: WhitelistService | undefined;
+/** Set by application composition, using the same service that handles login enforcement. */
+export function setDefaultWhitelistService(service: WhitelistService | undefined): void {
+  defaultService = service;
+}
+
 function serverLabel(ctx: CommandContext): string {
   return ctx.server ? escapeMarkdown(ctx.server.name) : 'unknown server';
 }
@@ -39,6 +42,7 @@ function formatEnforcement(result: EnforcementResult): string {
   const parts = [
     `Checked ${result.checked} online player${result.checked === 1 ? '' : 's'}`,
     `kicked ${result.kicked.length}`,
+    `${result.checked - result.kicked.length - result.failed.length} skipped`,
   ];
   if (result.failed.length > 0) {
     parts.push(`${result.failed.length} failed (see logs)`);
@@ -79,7 +83,7 @@ function buildListReply(ctx: CommandContext, view: ServerWhitelist): string {
 }
 
 /** Builds the `/whitelist` slash command backed by an injected service. */
-export function createWhitelistCommand(service: WhitelistService): SlashCommand {
+export function createWhitelistCommand(service?: WhitelistService): SlashCommand {
   const builder = new SlashCommandBuilder()
     .setName(WHITELIST_COMMAND_NAME)
     .setDescription('Manage the per-server whitelist')
@@ -109,6 +113,11 @@ export function createWhitelistCommand(service: WhitelistService): SlashCommand 
     serverOption: true,
     visibility: 'ephemeral',
     async execute(ctx) {
+      const activeService = service ?? defaultService;
+      if (!activeService) {
+        await ctx.reply('Whitelist management is not available.');
+        return;
+      }
       if (!ctx.server) {
         await ctx.reply('A server is required.');
         return;
@@ -124,7 +133,7 @@ export function createWhitelistCommand(service: WhitelistService): SlashCommand 
         ctx.interaction.options.getBoolean(WHITELIST_KICK_ONLINE_OPTION) ?? undefined;
 
       try {
-        await runAction(ctx, service, serverId, action, kickOnline);
+        await runAction(ctx, activeService, serverId, action, kickOnline);
       } catch (error) {
         if (error instanceof WhitelistError) {
           await ctx.reply(escapeMarkdown(error.message));
@@ -227,3 +236,5 @@ async function runAction(
 export function createWhitelistCommands(service: WhitelistService): readonly SlashCommand[] {
   return [createWhitelistCommand(service)];
 }
+
+export const whitelistCommand = createWhitelistCommand();

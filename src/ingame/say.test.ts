@@ -120,4 +120,64 @@ describe('ThrottledSay', () => {
     expect(() => new ThrottledSay(sender, { refillIntervalMs: 0 })).toThrow(RangeError);
     expect(() => new ThrottledSay(sender, { maxLength: 0 })).toThrow(RangeError);
   });
+
+  it.each([
+    'Unknown command',
+    '  unknown command: say\r\n\0\0',
+    'Invalid command',
+    'Not connected',
+    'Not authenticated',
+    'Permission denied',
+    'Access denied',
+    'Error: command rejected',
+    'Failed to execute command',
+    'Unauthorized',
+  ])('reports a resolved RCON rejection as a send failure: %s', async (response) => {
+    const { sender, send } = makeSender(() => Promise.resolve(response));
+    const logger = { error: vi.fn() };
+    const say = new ThrottledSay(sender, { logger: logger as unknown as Logger });
+    const result = await say.say('eu_1', 'hello');
+    expect(result).toMatchObject({
+      sent: false,
+      reason: 'send_failed',
+      message: 'hello',
+      command: 'say hello',
+    });
+    expect(result.error).toBeInstanceOf(Error);
+    expect(result.error?.message).toContain('RCON rejected say');
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    '',
+    '\r\n\0',
+    'OK',
+    'Command processed successfully',
+    'Message sent: error reported by player',
+  ])('preserves successful or empty acknowledgements: %s', async (response) => {
+    const { sender } = makeSender(() => Promise.resolve(response));
+    await expect(new ThrottledSay(sender).say('eu_1', 'hello')).resolves.toMatchObject({
+      sent: true,
+      command: 'say hello',
+    });
+  });
+
+  it('keeps failed attempts throttled without affecting other servers or replaying', async () => {
+    let now = 0;
+    const { sender, send } = makeSender((serverId) =>
+      Promise.resolve(serverId === 'eu_1' ? 'Unknown command' : 'OK'),
+    );
+    const say = new ThrottledSay(sender, { burst: 1, now: () => now });
+    await expect(say.say('eu_1', 'hello')).resolves.toMatchObject({ reason: 'send_failed' });
+    await expect(say.say('eu_1', 'hello')).resolves.toMatchObject({ reason: 'throttled' });
+    await expect(say.say('na_1', 'hello')).resolves.toMatchObject({ sent: true });
+    now += 1000;
+    await expect(say.say('eu_1', 'new message')).resolves.toMatchObject({ reason: 'send_failed' });
+    expect(send.mock.calls).toEqual([
+      ['eu_1', 'say hello'],
+      ['na_1', 'say hello'],
+      ['eu_1', 'say new message'],
+    ]);
+  });
 });
