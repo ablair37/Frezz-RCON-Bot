@@ -61,6 +61,7 @@ export const DEFAULT_HISTORY_PAGE_LIMIT = 25;
 const REPORT_HISTORY_PAGE_SIZE = 500;
 
 interface ExpectedEcho {
+  onConfirmed?: () => void;
   serverId: string;
   action: PunishmentAction;
   targetId: string;
@@ -220,6 +221,7 @@ export class PunishmentService {
       ...(reason ? { reason } : {}),
       admin,
       date,
+      ...(input.appliedServerIds ? { appliedServerIds: [...input.appliedServerIds] } : {}),
     };
 
     const idempotencyKey = input.idempotencyKey?.trim() || randomUUID();
@@ -286,6 +288,7 @@ export class PunishmentService {
       ...correlation,
       adminQuery: adminQueryFromParsed(parsed),
       expiresAt: now + ttlMs,
+      ...(input.onConfirmed ? { onConfirmed: input.onConfirmed } : {}),
     };
     this.expectedEchoes.push(entry);
     return () => {
@@ -742,7 +745,7 @@ export class PunishmentService {
         }
       }
       if (directMatched) {
-        if (this.removeExpectedEcho(entry)) return true;
+        if (this.confirmExpectedEcho(entry)) return true;
         continue;
       }
 
@@ -753,7 +756,7 @@ export class PunishmentService {
         const matched = await pending.finally(() => {
           if (entry.pendingLookup === pending) entry.pendingLookup = undefined;
         });
-        if (matched && this.removeExpectedEcho(entry)) return true;
+        if (matched && this.confirmExpectedEcho(entry)) return true;
         continue;
       }
 
@@ -764,9 +767,19 @@ export class PunishmentService {
           break;
         }
       }
-      if (nameMatched && this.removeExpectedEcho(entry)) return true;
+      if (nameMatched && this.confirmExpectedEcho(entry)) return true;
     }
     return false;
+  }
+
+  private confirmExpectedEcho(entry: ExpectedEcho): boolean {
+    if (!this.removeExpectedEcho(entry)) return false;
+    try {
+      entry.onConfirmed?.();
+    } catch (error) {
+      this.logger.error({ error }, 'Expected echo confirmation callback failed');
+    }
+    return true;
   }
 
   private removeExpectedEcho(entry: ExpectedEcho): boolean {

@@ -629,6 +629,236 @@ describe('production composition with external I/O stubbed', () => {
     expect(await store.findOpenActivity()).toHaveLength(1);
   });
 
+  describe('admin activity events during startup recovery (#125)', () => {
+    const onlineId = '1122334455667788';
+    const offlineId = 'AABBCCDDEEFF0011';
+
+    function openRow(playFabId: string, startedAt: Date) {
+      return {
+        playFabId,
+        adminName: playFabId === onlineId ? 'Admin' : 'Gone',
+        serverId: 'eu_1',
+        startedAt,
+        date: startedAt.toISOString().slice(0, 10),
+        durationSeconds: 0,
+      };
+    }
+
+    type LiveEvents = Record<
+      'disconnect' | 'reconnect' | 'login' | 'logout' | 'adminAdded',
+      () => void
+    >;
+
+    /**
+     * Real tracker and an in-memory store. `onFirstWrite` runs inside the first store write
+     * recovery makes, i.e. while `recoverOpenSessions()` is still in progress; recovery
+     * resumes only after the event's handler has finished.
+     */
+    function setupRecovery(
+      rows: ReturnType<typeof openRow>[],
+      onFirstWrite: (live: LiveEvents) => void,
+      initial: { connected?: boolean; online?: boolean; admin?: boolean } = {},
+    ) {
+      const store = createInMemoryAdminActivityStore(rows);
+      vi.spyOn(adminStores, 'createMongoAdminActivityStore').mockReturnValue(store);
+      const disconnectedAt = new Date();
+      let connected = initial.connected ?? true;
+      let online = initial.online ?? true;
+      let admin = initial.admin ?? true;
+      const player = {
+        playFabId: onlineId,
+        name: 'Admin',
+        ping: null,
+        team: null,
+        joinedAt: rows[0]!.startedAt,
+      };
+      const { app } = setup((runtime) => {
+        vi.mocked(runtime.admins.recoverOpenSessions).mockRestore();
+        vi.mocked(runtime.admins.activity.reconcileServer).mockRestore();
+        vi.mocked(runtime.admins.stop).mockRestore();
+        const { manager } = runtime;
+        const server = manager.getServer('eu_1')!;
+        vi.spyOn(server, 'isConnected', 'get').mockImplementation(() => connected);
+        vi.spyOn(server, 'refreshState').mockResolvedValue(undefined);
+        vi.spyOn(server, 'getOnlinePlayer').mockImplementation((id) =>
+          connected && online && id.toUpperCase() === onlineId ? player : undefined,
+        );
+        vi.spyOn(server, 'getOnlinePlayers').mockImplementation(() =>
+          connected && online ? [player] : [],
+        );
+        vi.spyOn(manager, 'isLiveAdmin').mockImplementation((_, id) =>
+          connected ? admin && id.toUpperCase() === onlineId : null,
+        );
+        vi.spyOn(manager, 'refreshServer').mockResolvedValue(undefined);
+        vi.spyOn(manager, 'getServerState').mockImplementation(() => ({
+          ...server.getState(),
+          lastDisconnectedAt: connected ? null : disconnectedAt,
+        }));
+        const base = { serverId: 'eu_1', serverName: 'EU 1' };
+        const loginEvent = (action: 'in' | 'out') => ({
+          type: 'login' as const,
+          action,
+          playFabId: onlineId,
+          name: 'Admin',
+          timestamp: null,
+          raw: `Login: Admin (${onlineId}) logged ${action}`,
+        });
+        const live: LiveEvents = {
+          disconnect() {
+            connected = false;
+            manager.emit('stateChange', {
+              ...base,
+              connected: false,
+              reason: 'socket closed',
+              reconnected: false,
+              state: { ...server.getState(), lastDisconnectedAt: disconnectedAt },
+            });
+          },
+          reconnect() {
+            connected = true;
+            manager.emit('stateChange', {
+              ...base,
+              connected: true,
+              reconnected: true,
+              state: server.getState(),
+            });
+          },
+          login() {
+            online = true;
+            manager.emit('login', { ...base, event: loginEvent('in'), player });
+          },
+          logout() {
+            online = false;
+            manager.emit('logout', { ...base, event: loginEvent('out'), player });
+          },
+          adminAdded() {
+            admin = true;
+            manager.emit('adminListDiff', {
+              ...base,
+              added: [onlineId],
+              removed: [],
+              current: new Set([onlineId]),
+              previous: new Set(),
+            });
+          },
+        };
+        const save = store.saveActivitySegment.bind(store);
+        let fired = false;
+        vi.spyOn(store, 'saveActivitySegment').mockImplementation(async (record) => {
+          if (!fired) {
+            fired = true;
+            onFirstWrite(live);
+            // Let the event handler's own store writes finish before recovery continues.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          await save(record);
+        });
+      });
+      return { app, store, disconnectedAt };
+    }
+
+    /** The admin's persisted rows, in time order, must not overlap (no double-counted time). */
+    async function expectNoOverlap(store: ReturnType<typeof createInMemoryAdminActivityStore>) {
+      const rows = (await store.findActivityInRange('0000-00-00', '9999-99-99', 'eu_1'))
+        .filter((row) => row.playFabId === onlineId)
+        .sort((a, b) => a.startedAt.getTime() - b.startedAt.getTime());
+      for (let i = 1; i < rows.length; i += 1) {
+        expect(rows[i - 1]!.endedAt!.getTime()).toBeLessThanOrEqual(rows[i]!.startedAt.getTime());
+      }
+      return rows;
+    }
+
+    it('closes a recovered session when its server disconnects mid-recovery', async () => {
+      const startedAt = new Date(Date.now() - 60_000);
+      const { app, store, disconnectedAt } = setupRecovery(
+        // The online admin is recovered first; closing the stale row gives the disconnect a window.
+        [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
+        (live) => live.disconnect(),
+      );
+      await app.start();
+      const tracker = app.services!.admins.activity;
+      expect(tracker.getActiveSessions()).toEqual([]);
+      expect(await store.findOpenActivity()).toEqual([]);
+      const rows = await store.findActivityInRange('0000-00-00', '9999-99-99', 'eu_1');
+      expect(rows.find((row) => row.playFabId === onlineId)?.endedAt).toEqual(disconnectedAt);
+    });
+
+    it('closes a recovered session when the admin logs out mid-recovery', async () => {
+      const startedAt = new Date(Date.now() - 60_000);
+      const { app, store } = setupRecovery(
+        [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
+        (live) => live.logout(),
+      );
+      await app.start();
+      expect(app.services!.admins.activity.getActiveSessions()).toEqual([]);
+      expect(await store.findOpenActivity()).toEqual([]);
+    });
+
+    it('does not let a midnight rollover reopen a session closed by a mid-recovery disconnect', async () => {
+      // Started before the previous UTC midnight, so recovery splits the row before continuing it.
+      const startedAt = new Date(Date.now() - 26 * 60 * 60 * 1000);
+      const { app, store, disconnectedAt } = setupRecovery([openRow(onlineId, startedAt)], (live) =>
+        live.disconnect(),
+      );
+      await app.start();
+      expect(app.services!.admins.activity.getActiveSessions()).toEqual([]);
+      expect(await store.findOpenActivity()).toEqual([]);
+      // Recorded time is exactly startedAt -> disconnect, split at midnight, never counted twice.
+      const rows = await expectNoOverlap(store);
+      expect(rows[0]!.startedAt).toEqual(startedAt);
+      expect(rows.at(-1)!.endedAt).toEqual(disconnectedAt);
+      for (let i = 1; i < rows.length; i += 1) {
+        expect(rows[i]!.startedAt).toEqual(rows[i - 1]!.endedAt);
+      }
+      const total = rows.reduce((sum, row) => sum + row.durationSeconds, 0);
+      const expected = Math.floor((disconnectedAt.getTime() - startedAt.getTime()) / 1000);
+      expect(total).toBeLessThanOrEqual(expected);
+      expect(total).toBeGreaterThanOrEqual(expected - rows.length);
+    });
+
+    it.each([
+      ['a login', 'login', { online: false }],
+      ['an admin-list addition', 'adminAdded', { admin: false }],
+      ['a reconnect', 'reconnect', { connected: false }],
+    ] as const)(
+      'leaves no persisted row open when %s starts a live session mid-recovery',
+      async (_, event, initial) => {
+        const { app, store } = setupRecovery(
+          // Closing the stale row first gives the live event a window before the admin's row.
+          [
+            openRow(offlineId, new Date(Date.now() - 60_000)),
+            openRow(onlineId, new Date(Date.now() - 3 * 60 * 60 * 1000)),
+          ],
+          (live) => live[event](),
+          initial,
+        );
+        await app.start();
+        const tracker = app.services!.admins.activity;
+        expect(tracker.getActiveSessions()).toMatchObject([{ playFabId: onlineId }]);
+        await tracker.endSession({ serverId: 'eu_1', playFabId: onlineId });
+        await app.stop();
+        expect(await store.findOpenActivity()).toEqual([]);
+        await expectNoOverlap(store);
+      },
+    );
+  });
+
+  it('detaches the admin-activity listeners when startup recovery fails', async () => {
+    const names = ['login', 'logout', 'adminListDiff', 'stateChange'] as const;
+    let attachedBeforeRecovery = false;
+    const { app } = setup((runtime) => {
+      const attach = vi.spyOn(runtime.admins.activity, 'attachServerManager');
+      vi.mocked(runtime.admins.recoverOpenSessions).mockImplementation(() => {
+        attachedBeforeRecovery = attach.mock.calls.length === 1;
+        return Promise.reject(new Error('recovery failed'));
+      });
+    });
+    await expect(app.start()).rejects.toThrow('recovery failed');
+    expect(attachedBeforeRecovery).toBe(true);
+    const { manager } = app.services!;
+    for (const name of names) expect(manager.listenerCount(name)).toBe(0);
+  });
+
   it('keeps startup working and disables teleport when teleport store initialization fails on bad legacy data', async () => {
     const { app, discordStart, deps } = setup((runtime) => {
       vi.mocked(runtime.teleportStore.initialize).mockRejectedValue(

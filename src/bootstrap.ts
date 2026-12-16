@@ -697,16 +697,27 @@ export function createApplication(
       // refresh may still be running. Join/trigger those refreshes before deciding who is offline.
       await Promise.all(config.servers.map((server) => runtime.manager.refreshServer(server.id)));
       checkRunning();
-      await runtime.admins.recoverOpenSessions();
-      checkRunning();
+      // Attach before recovery so a logout or disconnect during it is not missed (#125).
       cleanup.push({
         name: 'admin activity listeners',
         stop: runtime.admins.activity.attachServerManager(runtime.manager),
       });
+      await runtime.admins.recoverOpenSessions();
+      checkRunning();
+      const activity = runtime.admins.activity;
       await Promise.all(
-        config.servers.map((server) =>
-          runtime.admins.activity.reconcileServer(server.id, runtime.manager),
-        ),
+        config.servers.map(async (server) => {
+          if (runtime.manager.getServer(server.id)?.isConnected) {
+            await activity.reconcileServer(server.id, runtime.manager);
+            return;
+          }
+          // reconcileServer skips disconnected servers, and a midnight split in recovery can
+          // reopen a session the disconnect handler already closed.
+          if (!activity.getActiveSessions().some((session) => session.serverId === server.id))
+            return;
+          const endedAt = runtime.manager.getServerState(server.id)?.lastDisconnectedAt;
+          await activity.endSessionsForServer(server.id, endedAt ?? undefined);
+        }),
       );
       checkRunning();
       cleanup.push({ name: 'status', stop: () => runtime.status.stop() });
