@@ -13,6 +13,7 @@ import { createDiscordBot } from './discord/client.js';
 import * as commandHooks from './discord/commands/index.js';
 import * as whitelistHooks from './features/whitelist/index.js';
 import { createAutoModCommand } from './features/automod/commands.js';
+import * as activity from './features/activity/index.js';
 import * as adminStores from './features/admins/stores.js';
 import { createInMemoryAdminActivityStore } from './features/admins/fixtures/in-memory-stores.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
@@ -521,6 +522,59 @@ describe('production composition with external I/O stubbed', () => {
     expect(send).not.toHaveBeenCalled();
     expect(reply).toHaveBeenLastCalledWith({ content: 'Limit reached', components: [] });
   });
+  it('routes joins and leaves to the configured activity and wanted channels', async () => {
+    const history = vi
+      .fn<activity.BanHistoryProvider>()
+      .mockResolvedValue({ totalBans: 3, recent: [] });
+    vi.spyOn(activity, 'createMongoBanHistoryProvider').mockReturnValue(history);
+    const { app, config } = setup();
+    const activityId = '100000000000000010';
+    const wantedId = '100000000000000011';
+    config.servers[0]!.logChannels = { activity: activityId, wanted: wantedId };
+    config.servers.push({ ...config.servers[0]!, id: 'silent', logChannels: {} });
+    await app.start();
+    const { manager, discord, activityFeed } = app.services!;
+    const send = vi.fn<(message: unknown) => Promise<void>>().mockResolvedValue(undefined);
+    const fetch = vi
+      .spyOn(discord.client.channels, 'fetch')
+      .mockResolvedValue({ isSendable: () => true, send } as never);
+    const id = 'AABBCCDDEEFF0011';
+    const player = { playFabId: id, name: 'Player', ping: null, team: null, joinedAt: new Date() };
+    const payload = {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      player,
+      event: {
+        type: 'login' as const,
+        action: 'in' as const,
+        playFabId: id,
+        name: player.name,
+        timestamp: null,
+        raw: '',
+      },
+    };
+    manager.emit('login', { ...payload, serverId: 'silent' });
+    manager.emit('login', payload);
+    manager.emit('logout', { ...payload, event: { ...payload.event, action: 'out' } });
+    await activityFeed!.flush();
+    expect(history.mock.calls).toEqual([[id]]);
+    expect(fetch.mock.calls.map(([channel]) => channel)).toEqual([
+      activityId,
+      wantedId,
+      activityId,
+      wantedId,
+    ]);
+    for (const [message] of send.mock.calls)
+      expect(message).toMatchObject({
+        content: expect.stringContaining('Player') as unknown,
+        allowedMentions: { parse: [] },
+      });
+    await app.stop();
+    manager.emit('login', payload);
+    await activityFeed!.flush();
+    expect(history).toHaveBeenCalledTimes(1);
+  });
+
   it('waits for initial RCON state before recovering a persisted online admin session', async () => {
     const id = '1122334455667788';
     const startedAt = new Date();
