@@ -29,6 +29,10 @@ const discordFactories: Record<string, string[]> = {
   createSayCommand: ['say'],
   createUnbanCommand: ['unban'],
   createUnmuteCommand: ['unmute'],
+  createGlobalBanCommand: ['globalban'],
+  createGlobalMuteCommand: ['globalmute'],
+  createGlobalUnbanCommand: ['globalunban'],
+  createGlobalUnmuteCommand: ['globalunmute'],
   createWarnCommands: ['warn', 'unwarn', 'resetwarnings'],
   createAddAdminCommand: ['addadmin'],
   createAdminsCommand: ['admins'],
@@ -88,6 +92,8 @@ const ingameFactories: Record<string, string[]> = {
 const internalRegistrars = {
   targetedBuilder:
     'Builds slash-command options for the registered moderation factories; not a command handler.',
+  globalBuilder:
+    'Builds slash-command options for the registered global moderation factories; not a command handler.',
   registerGuildCommands:
     'Discord REST publisher consumes an existing registry; it does not define commands.',
 };

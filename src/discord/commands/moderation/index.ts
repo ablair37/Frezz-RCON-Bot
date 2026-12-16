@@ -1,4 +1,17 @@
 export { banCommand, createBanCommand } from './ban.js';
+export { createGlobalBanCommand, globalBanCommand } from './globalban.js';
+export { createGlobalMuteCommand, globalMuteCommand } from './globalmute.js';
+export { createGlobalUnbanCommand, globalUnbanCommand } from './globalunban.js';
+export { createGlobalUnmuteCommand, globalUnmuteCommand } from './globalunmute.js';
+export {
+  GLOBAL_MESSAGES,
+  formatGlobalReply,
+  globalOperationKey,
+  globalStatusLine,
+  setDefaultGlobalModerationDeps,
+  type GlobalModerationDeps,
+  type GlobalPunishmentServiceLike,
+} from './global-shared.js';
 export { createKickCommand, kickCommand } from './kick.js';
 export { createKillCommand, killCommand } from './kill.js';
 export { createMuteCommand, muteCommand } from './mute.js';

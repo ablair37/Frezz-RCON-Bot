@@ -1852,6 +1852,224 @@ describe('ServerManager', () => {
     await manager.stop();
   });
 
+  it('keeps AdminGuard rollbacks skipped during unknown state when the list stays unknown past the reconnect check timeout', async () => {
+    const PLAYFAB_ADMIN_3 = 'AABBCCDDEEFF0022';
+    const clients = new Map<string, FakeRconClient>();
+    const alerts: AdminGuardAlert[] = [];
+    let adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
+    let firstRollbackDeferred: Deferred<string> | null = null;
+    let pausedAdmin2Once = false;
+
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1', adminListSaving: true })],
+      refreshIntervalMs: 30_000,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'alive') return 'Alive';
+          if (cmd === 'info') return 'Map: Contraband';
+          if (cmd === 'playerlist') return '';
+          if (cmd === 'adminlist') return adminlistReply;
+          if (cmd === `removeadmin ${PLAYFAB_ADMIN_2}` && !pausedAdmin2Once) {
+            pausedAdmin2Once = true;
+            firstRollbackDeferred = makeDeferred<string>();
+            return firstRollbackDeferred.promise;
+          }
+          return 'OK';
+        });
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+
+    const guard = new AdminGuard({
+      config: {
+        adminListSaving: { rollbackAdmins: true },
+        servers: [
+          {
+            id: 'eu_1',
+            name: 'EU #1',
+            adminListSaving: true,
+            adminGuard: { rollbackCooldownMs: 0 },
+          },
+        ],
+      },
+      manager,
+      alertSink: (alert) => {
+        alerts.push(alert);
+      },
+    });
+    guard.start();
+
+    await manager.start();
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    const fake = clients.get('eu_1')!;
+
+    adminlistReply = `${PLAYFAB_ADMIN_1}\n${PLAYFAB_ADMIN_2}\n${PLAYFAB_ADMIN_3}\n`;
+    await manager.refreshServer('eu_1');
+    await flushMicrotasks();
+    expect(firstRollbackDeferred).not.toBeNull();
+
+    adminlistReply = 'Error: not authenticated';
+    await manager.refreshServer('eu_1');
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(false);
+    firstRollbackDeferred!.resolve('OK');
+    await flushMicrotasks();
+    expect(
+      alerts.some(
+        (a) => a.adminId === PLAYFAB_ADMIN_3 && a.rollback.skippedReason === 'ambiguous_state',
+      ),
+    ).toBe(true);
+
+    // The socket reconnects, then the list stays unknown well past the 30 s reconnect check.
+    fake.simulateDisconnect('socket closed');
+    await flushMicrotasks();
+    fake.simulateAuthenticated();
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await flushMicrotasks();
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(false);
+    expect(fake.sentCommands).not.toContain(`removeadmin ${PLAYFAB_ADMIN_3}`);
+
+    // Recovers with the same list: no diff, but the skipped rollback must still run.
+    adminlistReply = `${PLAYFAB_ADMIN_1}\n${PLAYFAB_ADMIN_2}\n${PLAYFAB_ADMIN_3}\n`;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await flushMicrotasks();
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(true);
+    expect(fake.sentCommands.filter((c) => c === `removeadmin ${PLAYFAB_ADMIN_3}`)).toHaveLength(1);
+
+    guard.stop();
+    await manager.stop();
+  });
+
+  it('does not count downtime toward the stale-admin alert when no alert was sent before the disconnect', async () => {
+    const recoveredEvents: ServerAdminListRecoveredEvent[] = [];
+    const alerts: AdminGuardAlert[] = [];
+    const clients = new Map<string, FakeRconClient>();
+    let adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
+    const manager = new ServerManager({
+      servers: [
+        makeServerConfig({
+          id: 'eu_1',
+          name: 'EU #1',
+          adminListSaving: false,
+          logChannels: { audit: '100000000000000021' },
+        }),
+      ],
+      refreshIntervalMs: 30_000,
+      adminRefreshRetryMs: 5_000,
+      adminStaleAlertFailures: 3,
+      adminStaleAlertAfterMs: 60_000,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'alive') return 'Alive';
+          if (cmd === 'info') return 'Map: Contraband';
+          if (cmd === 'playerlist') return '';
+          if (cmd === 'adminlist') return adminlistReply;
+          return 'OK';
+        });
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+    manager.on('adminListRecovered', (evt) => recoveredEvents.push(evt));
+    const guard = new AdminGuard({
+      config: {
+        servers: [
+          {
+            id: 'eu_1',
+            name: 'EU #1',
+            adminListSaving: false,
+            logChannels: { audit: '100000000000000021' },
+          },
+        ],
+      },
+      manager,
+      alertSink: (alert) => {
+        alerts.push(alert);
+      },
+    });
+    guard.start();
+    await manager.start();
+    await flushMicrotasks();
+    const fake = clients.get('eu_1')!;
+
+    // One failure, then the socket drops before the retry.
+    adminlistReply = 'Error: not authenticated';
+    await manager.refreshServer('eu_1');
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(false);
+    fake.simulateDisconnect('socket closed');
+    await flushMicrotasks();
+
+    // A 10 minute outage, then one failing adminlist while the server loads.
+    await vi.advanceTimersByTimeAsync(600_000);
+    await flushMicrotasks();
+    fake.simulateAuthenticated();
+    await flushMicrotasks();
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(false);
+    adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
+    await vi.advanceTimersByTimeAsync(6_000);
+    await flushMicrotasks();
+
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(true);
+    expect(alerts.map((a) => a.kind)).toEqual([]);
+    expect(recoveredEvents.at(-1)?.wasAlerted).toBe(false);
+
+    guard.stop();
+    await manager.stop();
+  });
+
+  it('still raises the stale-admin alert when the connection flaps faster than the failure threshold', async () => {
+    const staleEvents: ServerAdminListStaleEvent[] = [];
+    const clients = new Map<string, FakeRconClient>();
+    let adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1' })],
+      refreshIntervalMs: 30_000,
+      adminRefreshRetryMs: 5_000,
+      adminStaleAlertFailures: 3,
+      adminStaleAlertAfterMs: 60_000,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'alive') return 'Alive';
+          if (cmd === 'info') return 'Map: Contraband';
+          if (cmd === 'playerlist') return '';
+          if (cmd === 'adminlist') return adminlistReply;
+          return 'OK';
+        });
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+    manager.on('adminListStale', (evt) => staleEvents.push(evt));
+    await manager.start();
+    await flushMicrotasks();
+    const fake = clients.get('eu_1')!;
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(true);
+
+    // Every adminlist fails; the socket drops 6 s into each connection (before the 3rd
+    // failure) and re-authenticates 1 s later. Connected time alone passes 60 s.
+    adminlistReply = 'Error: not authenticated';
+    await manager.refreshServer('eu_1');
+    for (let cycle = 0; cycle < 40; cycle += 1) {
+      await vi.advanceTimersByTimeAsync(6_000);
+      fake.simulateDisconnect('socket closed');
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(1_000);
+      fake.simulateAuthenticated();
+      await flushMicrotasks();
+    }
+
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(false);
+    expect(staleEvents).toHaveLength(1);
+
+    await manager.stop();
+  });
+
   it('reconciles AdminActivityTracker sessions when adminlist recovers unchanged after an admin logs in during unknown state', async () => {
     const clients = new Map<string, FakeRconClient>();
     let adminlistReply = 'Error: not authenticated';
