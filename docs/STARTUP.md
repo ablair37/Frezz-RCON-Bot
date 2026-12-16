@@ -144,12 +144,14 @@ initial state refresh before recovering persisted admin activity. After Discord 
 audit notifications receive a bounded startup sweep and another sweep five seconds after each
 completion, so queued deliveries retry even without new moderation activity.
 
-SIGINT/SIGTERM first close Discord, in-game and map-vote command intake and detach AutoMod intake.
-In-flight commands, warning mutations, AutoMod work and punishment reports get up to four seconds
+SIGINT/SIGTERM first close Discord, in-game and map-vote command intake and detach AutoMod intake;
+killfeed events after that point start no new killstreak channel report.
+In-flight commands, warning mutations, AutoMod work, punishment reports and accepted killstreak
+channel reports get up to four seconds
 to finish while RCON, punishment listeners, Discord and MongoDB remain available. Cleanup then
 stops status updates and RCON, detaches listeners and stops feature services. The activity feed
 detaches its listeners, drops leaves still held for a map change and drains queued posts.
-Cleanup then drains remaining punishment reports, stops policy audit retries and drains a final
+Cleanup then drains remaining punishment and killstreak reports, stops policy audit retries and drains a final
 bounded batch, clears shared hooks, closes Discord and disconnects MongoDB.
 Cleanup shares an eight-second budget beneath the process handler's ten-second deadline.
 A timeout is logged, makes shutdown fail, and still allows the remaining cleanup steps to run.

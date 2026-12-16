@@ -42,7 +42,7 @@ import { AdminService, isAdminCommandSuccessResponse } from './features/admins/i
 import { createPolicyNotifications } from './policy-notifications.js';
 import { ChatRelay } from './features/chatlog/index.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
-import { KillstreakTracker } from './features/killstreaks/index.js';
+import { createKillstreakChannelSender, KillstreakTracker } from './features/killstreaks/index.js';
 import {
   createEscalationExecutor,
   EscalationService,
@@ -255,11 +255,21 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     servers: config.servers,
     logger,
   });
+  const killstreakReport = createKillstreakChannelSender(config.servers, (channelId, payload) =>
+    sendChannelMessage(discord.client, channelId, payload),
+  );
   const killstreaks = new KillstreakTracker({
     servers: config.servers,
     messages: config.killstreaks.messages,
     manager,
     logger,
+    report(serverId, message) {
+      if (intakeStopped) return;
+      // The tracker logs failures; track() only keeps the post for the shutdown drain.
+      const task = Promise.resolve().then(() => killstreakReport(serverId, message));
+      track(task, 'killstreak report', true, false);
+      return task;
+    },
   });
   const feedServers = config.servers.filter(
     (server) => server.logChannels.activity || server.logChannels.wanted,

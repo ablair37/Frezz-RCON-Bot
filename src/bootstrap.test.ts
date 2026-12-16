@@ -1337,3 +1337,155 @@ describe('ban escalation startup', () => {
     );
   });
 });
+
+describe('killstreak Discord channel reports through the runtime (#152)', () => {
+  const EU_CHANNEL = '100000000000000010';
+  const NA_CHANNEL = '100000000000000011';
+  const HERO = 'AAAAAAAAAAAAAAA1';
+  const AVENGER = 'CCCCCCCCCCCCCCC1';
+  const victim = (n: number) => `BBBBBBBBBBBBBBB${n}`;
+
+  function setupKillstreaks() {
+    const channelSend = vi.fn<(channelId: string, payload: unknown) => Promise<unknown>>();
+    channelSend.mockResolvedValue({});
+    const rconSend = vi.fn<(serverId: string, command: string) => Promise<string>>();
+    rconSend.mockResolvedValue('');
+    const ctx = setup((runtime) => {
+      vi.spyOn(runtime.discord.client.channels, 'fetch').mockImplementation(((id: string) =>
+        Promise.resolve({
+          isSendable: () => true,
+          send: (payload: unknown) => channelSend(id, payload),
+        })) as never);
+      vi.spyOn(runtime.manager, 'send').mockImplementation(rconSend);
+    });
+    const eu = ctx.config.servers[0]!;
+    eu.killstreaks.enabled = true;
+    eu.logChannels.killstreak = EU_CHANNEL;
+    ctx.config.servers.push({
+      ...eu,
+      id: 'na_1',
+      name: 'NA 1',
+      killstreaks: { enabled: false, countBotKills: false },
+      logChannels: { ...eu.logChannels, killstreak: NA_CHANNEL },
+    });
+    ctx.config.killstreaks.messages = { '3': '{player} is on a {streak} kill streak!' };
+    return { ...ctx, channelSend, rconSend };
+  }
+
+  function kill(
+    runtime: ReturnType<typeof createRuntimeServices>,
+    serverId: string,
+    killer: [string, string],
+    target: [string, string],
+  ) {
+    runtime.manager.emit('killfeed', {
+      serverId,
+      serverName: serverId,
+      event: {
+        type: 'killfeed',
+        suicide: false,
+        killerId: killer[0],
+        killerName: killer[1],
+        victimId: target[0],
+        victimName: target[1],
+        timestamp: null,
+        raw: 'test',
+      },
+    });
+  }
+
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  it('posts first blood, a custom milestone and an ended streak only to the enabled server channel', async () => {
+    const { app, channelSend, rconSend } = setupKillstreaks();
+    await app.start();
+    const runtime = app.services!;
+    const hero: [string, string] = [HERO, '**Hero** @everyone'];
+    for (let n = 1; n <= 5; n++) kill(runtime, 'eu_1', hero, [victim(n), `Victim ${n}`]);
+    kill(runtime, 'eu_1', [AVENGER, 'Avenger'], hero);
+    for (let n = 1; n <= 3; n++) kill(runtime, 'na_1', hero, [victim(n), `Victim ${n}`]);
+    await vi.waitFor(() => expect(channelSend).toHaveBeenCalledTimes(3));
+    await flush();
+    expect(channelSend).toHaveBeenCalledTimes(3);
+    expect(channelSend.mock.calls.map(([channelId]) => channelId)).toEqual([
+      EU_CHANNEL,
+      EU_CHANNEL,
+      EU_CHANNEL,
+    ]);
+    const contents = channelSend.mock.calls.map(
+      ([, payload]) => (payload as { content: string }).content,
+    );
+    expect(contents[0]).toMatch(/^EU 1: First blood: \\\*\\\*Hero\\\*\\\*/);
+    expect(contents[1]).toContain('is on a 3 kill streak!');
+    expect(contents[2]).toContain('Avenger ended \\*\\*Hero\\*\\*');
+    for (const content of contents) expect(content).not.toContain('**Hero**');
+    for (const [, payload] of channelSend.mock.calls)
+      expect(payload).toMatchObject({ allowedMentions: { parse: [] } });
+    // In-game announcements still go out through RCON.
+    expect(rconSend.mock.calls.filter(([serverId]) => serverId === 'eu_1').length).toBe(3);
+  });
+
+  it('keeps in-game and Discord announcements independent of each other failing', async () => {
+    const { app, channelSend, rconSend } = setupKillstreaks();
+    await app.start();
+    const runtime = app.services!;
+    channelSend.mockRejectedValueOnce(new Error('Discord down'));
+    rconSend.mockRejectedValue(new Error('RCON down'));
+    kill(runtime, 'eu_1', [HERO, 'Hero'], [victim(1), 'Victim']);
+    await vi.waitFor(() => expect(rconSend).toHaveBeenCalled());
+    await vi.waitFor(() => expect(channelSend).toHaveBeenCalledOnce());
+    kill(runtime, 'eu_1', [HERO, 'Hero'], [victim(2), 'Victim']);
+    kill(runtime, 'eu_1', [HERO, 'Hero'], [victim(3), 'Victim']);
+    await vi.waitFor(() => expect(channelSend).toHaveBeenCalledTimes(2));
+  });
+
+  it('sends nothing when the channel is missing', async () => {
+    const { app, config, channelSend } = setupKillstreaks();
+    config.servers[0]!.logChannels.killstreak = undefined;
+    await app.start();
+    kill(app.services!, 'eu_1', [HERO, 'Hero'], [victim(1), 'Victim']);
+    await flush();
+    await flush();
+    expect(channelSend).not.toHaveBeenCalled();
+  });
+
+  it('drains an accepted report on shutdown and starts no report for a later killfeed', async () => {
+    const { app, deps, order, channelSend } = setupKillstreaks();
+    await app.start();
+    const runtime = app.services!;
+    let release!: () => void;
+    channelSend.mockImplementationOnce(
+      () => new Promise((resolve) => (release = () => resolve({}))),
+    );
+    kill(runtime, 'eu_1', [HERO, 'Hero'], [victim(1), 'Victim']);
+    await vi.waitFor(() => expect(channelSend).toHaveBeenCalledOnce());
+    const stopping = app.stop();
+    await flush();
+    // Listeners are still attached while commands drain; a new kill must not start a report.
+    kill(runtime, 'eu_1', [HERO, 'Hero'], [victim(2), 'Victim']);
+    kill(runtime, 'eu_1', [HERO, 'Hero'], [victim(3), 'Victim']);
+    await flush();
+    expect(order).not.toContain('discord:stop');
+    expect(deps.disconnect).not.toHaveBeenCalled();
+    release();
+    await stopping;
+    expect(channelSend).toHaveBeenCalledOnce();
+    expect(order.indexOf('discord:stop')).toBeGreaterThan(-1);
+    expect(deps.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a stalled report inside the shutdown deadline', async () => {
+    const { app, deps, channelSend } = setupKillstreaks();
+    await app.start();
+    const runtime = app.services!;
+    channelSend.mockReturnValueOnce(new Promise(() => {}));
+    kill(runtime, 'eu_1', [HERO, 'Hero'], [victim(1), 'Victim']);
+    await vi.waitFor(() => expect(channelSend).toHaveBeenCalledOnce());
+    vi.useFakeTimers();
+    const stopped = expect(app.stop()).rejects.toThrow('Application cleanup failed');
+    await vi.advanceTimersByTimeAsync(8001);
+    await stopped;
+    expect(runtime.manager.stop).toHaveBeenCalledOnce();
+    expect(deps.disconnect).toHaveBeenCalledOnce();
+  });
+});
