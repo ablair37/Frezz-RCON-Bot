@@ -1,3 +1,4 @@
+import { escalationResolveCommand } from '../../features/moderation/escalation-recovery.js';
 import { announcementsCommand } from '../../features/announcements/commands.js';
 import { createTeleportCommands } from '../../features/teleport/commands.js';
 import { automodCommand } from '../../features/automod/commands.js';
@@ -97,6 +98,7 @@ export const commands: readonly SlashCommand[] = [
   ...createWarnCommands(),
   announcementsCommand,
   automodCommand,
+  escalationResolveCommand,
   killstreaksCommand,
   whitelistCommand,
   ...historyCommands,
