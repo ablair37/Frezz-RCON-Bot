@@ -239,7 +239,7 @@ export function formatSummary(summary: ImportSummary): string {
 
 export function formatHelp(): string {
   return [
-    'Usage: tsx scripts/import/index.ts [options]',
+    'Usage: npm run import:legacy -- [options] (run npm run build first)',
     '',
     'Idempotent import from the old Schweppes bot into the Frezz MongoDB collections.',
     'Run twice safely: records are upserted by legacyId or deterministic unique keys.',

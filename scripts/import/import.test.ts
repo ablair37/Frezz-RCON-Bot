@@ -1128,7 +1128,7 @@ describe('CLI parsing, redaction, and formatting', () => {
     };
 
     await expect(runCli(['--help'], {}, io)).resolves.toBe(0);
-    expect(stdout.join('')).toContain('Usage: tsx scripts/import/index.ts');
+    expect(stdout.join('')).toContain('Usage: npm run import:legacy --');
 
     await expect(runCli(['--bogus'], {}, io)).resolves.toBe(2);
     expect(stderr.join('')).toContain('Unknown option');

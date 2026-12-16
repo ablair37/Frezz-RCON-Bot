@@ -29,7 +29,6 @@
       }
     ]
   },
-  "timezone": "UTC",
   "ingamePrefix": "!",
   "syncServerPunishments": true,
   "adminListSaving": { "rollbackAdmins": false },
