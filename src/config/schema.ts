@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { sanitizeRconFreeText } from '../rcon/text.js';
 import { snowflake } from './env.js';
 
 /*
@@ -256,6 +257,39 @@ const role = z.strictObject({
 
 const nonNegativeInt = z.number().int().nonnegative();
 
+export const MAX_ANNOUNCEMENT_LENGTH = 200;
+/** One day maximum; stays well below Node's 32-bit `setTimeout` limit (35,791 min). */
+export const MAX_ANNOUNCEMENT_INTERVAL_MINUTES = 1440;
+export const MAX_ANNOUNCEMENT_MESSAGES = 50;
+
+const announcementTextSchema = z.string().superRefine((value, ctx) => {
+  const cleaned = sanitizeRconFreeText(value, MAX_ANNOUNCEMENT_LENGTH + 1);
+  if (cleaned.length === 0) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'must contain at least one non-delimiter RCON character',
+    });
+    return;
+  }
+  if (Array.from(cleaned).length > MAX_ANNOUNCEMENT_LENGTH) {
+    ctx.addIssue({
+      code: 'custom',
+      message: `cannot exceed ${MAX_ANNOUNCEMENT_LENGTH} characters after RCON sanitization`,
+    });
+  }
+});
+
+const serverAnnouncementsSchema = z.strictObject({
+  enabled: z.boolean().default(false),
+  intervalMinutes: positiveInt.max(MAX_ANNOUNCEMENT_INTERVAL_MINUTES).default(15),
+  order: z.enum(['sequential', 'random']).default('sequential'),
+  messages: z.array(announcementTextSchema).max(MAX_ANNOUNCEMENT_MESSAGES).default([]),
+  /** Optional welcome message (`{player}` substitutes up to 32 chars; rendered line is capped to 200 chars at send time). */
+  onJoin: announcementTextSchema.optional(),
+  onMatchStart: announcementTextSchema.optional(),
+  sendWhenEmpty: z.boolean().default(false),
+});
+
 const adminGuardServerSchema = z.strictObject({
   /** Explicit role IDs to ping; omit to use `discord.roles[].receiveMentions`. */
   pingRoles: z.array(snowflake).default([]),
@@ -336,6 +370,9 @@ const serverSchema = z.strictObject({
       message: 'maps must list at least one map when the vote is enabled',
       path: ['maps'],
     }),
+
+  /** Optional scheduled announcements / rotating MOTD; absent means disabled defaults in `src/features/announcements/`. */
+  announcements: serverAnnouncementsSchema.optional(),
 
   serverDown: z
     .strictObject({
@@ -472,5 +509,6 @@ export type ServerFileConfig = FileConfig['servers'][number];
 export type ThresholdStep = z.infer<typeof thresholdStep>;
 export type BanLimitsConfig = FileConfig['banLimits'];
 export type ServerBanLimitsConfig = NonNullable<ServerFileConfig['banLimits']>;
+export type ServerAnnouncementsConfig = NonNullable<ServerFileConfig['announcements']>;
 export type BanLimitOverrideConfig = BanLimitsConfig['overrides'][number];
 export type GlobalPunishmentsConfig = FileConfig['globalPunishments'];

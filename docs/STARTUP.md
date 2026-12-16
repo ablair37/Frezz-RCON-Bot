@@ -111,6 +111,39 @@ RCON free-text paths share Unicode-aware control/delimiter removal and code-poin
 Automated kick acknowledgments accept `succeeded` or `processed successfully`; timed
 punishments require `processed successfully`, matching in-game moderation.
 
+## Scheduled announcements and rotating MOTD
+
+Per-server `servers[].announcements` settings configure scheduled in-game broadcasts and a
+rotating MOTD:
+
+- `enabled` (default `false`): enables scheduled and event-triggered messages for that server.
+- `intervalMinutes` (default `15`, `1`–`1440`): positive integer cadence in minutes for periodic `say` broadcasts.
+- `order` (`"sequential"` | `"random"`, default `"sequential"`): rotates in order (wrapping
+  around) or randomly (avoiding back-to-back repeats when more than one message exists).
+- `messages` (default `[]`, up to `50` entries): seed message list validated against the
+  200-character RCON limit. Once a server's list is edited via `/announcements`, the saved MongoDB
+  record (`server_announcements`) replaces `config.json`'s `messages` across restarts (later
+  edits to `messages` in `config.json` for that server are ignored).
+- `onJoin` (optional): welcome message sent via `say` when a player joins (`{player}` substitutes
+  up to 32 sanitized characters, and the rendered line is capped to 200 characters at send time —
+  keep templates under ~170 characters if you use `{player}` to avoid trailing truncation). Uses a
+  60-second per-player cooldown so join/leave flaps do not spam chat. Mordhau RCON has no
+  private-message transport, so join welcomes broadcast via `say`.
+- `onMatchStart` (optional): message sent via `say` when `matchstate` transitions into
+  `in_progress`.
+- `sendWhenEmpty` (default `false`): skips scheduled and `onMatchStart` broadcasts when 0 players
+  are online unless set to `true`.
+
+Discord admins with role access run `/announcements` (`list`, `add`, `remove`, `reorder`) per
+server (up to 50 stored messages per server). Edits persist to the `server_announcements` MongoDB
+collection and update the live service immediately without a restart; messages that are empty or
+exceed 200 characters after `sanitizeRconFreeText` are rejected at add time.
+
+Timers start only while a server is connected, clear on disconnect, and schedule one fresh
+interval on reconnect with no catch-up burst. `AnnouncementService.stop({ timeoutMs })` clears
+all timer handles, detaches manager listeners, and awaits in-flight sends within `#129`'s
+bounded shutdown budget. Startup wiring in `src/bootstrap.ts` is queued separately on #131.
+
 ## Startup smoke test
 
 Run `npm run smoke` (also executed in CI on every PR) to boot the real `createApplication` /
