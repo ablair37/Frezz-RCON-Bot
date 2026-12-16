@@ -79,30 +79,29 @@ describe('parseAdminListResponse', () => {
 
     expect(parseAdminListResponse(raw)).toEqual({
       ok: true,
-      blank: false,
       admins: new Set(['909275ECE8F12345', 'AABBCCDDEEFF0011', '76561198012345678']),
     });
 
     expect(parseAdminListResponse(ADMINLIST_FIXTURES.populatedBareIds)).toEqual({
       ok: true,
-      blank: false,
       admins: new Set([PLAYFAB_ID_A, PLAYFAB_ID_B, PLAYFAB_ID_15]),
     });
     expect(parseAdminListResponse(ADMINLIST_FIXTURES.populatedWithNames)).toEqual({
       ok: true,
-      blank: false,
       admins: new Set([PLAYFAB_ID_A, PLAYFAB_ID_B, STEAM_ID_C]),
     });
     expect(parseAdminListResponse(ADMINLIST_FIXTURES.populatedWithErrorWordNames)).toEqual({
       ok: true,
-      blank: false,
       admins: new Set([PLAYFAB_ID_A, PLAYFAB_ID_B]),
     });
   });
 
-  it('accepts legitimate empty admin lists and distinguishes blank from explicit notices', () => {
-    for (const blank of [ADMINLIST_FIXTURES.emptyBlank, '   \r\n\0']) {
-      expect(parseAdminListResponse(blank)).toEqual({ ok: true, blank: true, admins: new Set() });
+  it('rejects blank, whitespace-only, and NUL-only adminlist replies as empty_response and accepts exact empty notices', () => {
+    for (const blank of [ADMINLIST_FIXTURES.emptyBlank, '   \r\n\0', '\0\0']) {
+      expect(parseAdminListResponse(blank)).toMatchObject({
+        ok: false,
+        reason: 'empty_response',
+      });
     }
     for (const notice of [
       ADMINLIST_FIXTURES.emptyMordhau,
@@ -114,7 +113,6 @@ describe('parseAdminListResponse', () => {
     ]) {
       expect(parseAdminListResponse(notice)).toEqual({
         ok: true,
-        blank: false,
         admins: new Set(),
       });
     }
@@ -188,7 +186,7 @@ describe('parseAdminListResponse', () => {
     const multiPacketResult = parseAdminListResponse(fullIds.join('\n'), {
       maxSinglePacketBytes: null,
     });
-    expect(multiPacketResult).toMatchObject({ ok: true, blank: false });
+    expect(multiPacketResult).toMatchObject({ ok: true });
     if (multiPacketResult.ok) {
       expect(multiPacketResult.admins.size).toBe(fullIds.length);
     }

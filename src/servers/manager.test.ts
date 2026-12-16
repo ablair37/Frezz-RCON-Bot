@@ -324,7 +324,7 @@ describe('ServerManager', () => {
           if (cmd.startsWith('listen ')) return 'Listening';
           if (cmd === 'info') return 'Map: Grad\nGameMode: Frontline';
           if (cmd === 'playerlist') return '';
-          if (cmd === 'adminlist') return '';
+          if (cmd === 'adminlist') return 'No admins found in admin list\n';
           return 'OK';
         }),
     });
@@ -1305,17 +1305,19 @@ describe('ServerManager', () => {
     await manager.stop();
   });
 
-  it.each(['', 'No admins loaded yet, server still starting'])(
-    'treats a blank or ambiguous initial adminlist reply (%j) as unknown and prevents AdminGuard removeadmin rollbacks',
-    async (firstReply) => {
+  it.each(['', '   \r\n\0', 'No admins loaded yet, server still starting'])(
+    'never trusts repeated blank or ambiguous adminlist replies (%j) at startup or after a populated list',
+    async (badReply) => {
       const clients = new Map<string, FakeRconClient>();
       const diffs: ServerAdminListDiffEvent[] = [];
+      const staleEvents: ServerAdminListStaleEvent[] = [];
       const alerts: AdminGuardAlert[] = [];
-      let adminlistReply = firstReply;
+      let adminlistReply = badReply;
 
       const manager = new ServerManager({
         servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1', adminListSaving: true })],
         refreshIntervalMs: 0,
+        adminStaleAlertFailures: 3,
         clientFactory: (opts, cfg) => {
           const fake = new FakeRconClient(opts, (cmd) => {
             if (cmd.startsWith('listen ')) return 'Listening';
@@ -1329,6 +1331,7 @@ describe('ServerManager', () => {
         },
       });
       manager.on('adminListDiff', (diff) => diffs.push(diff));
+      manager.on('adminListStale', (evt) => staleEvents.push(evt));
 
       const guard = new AdminGuard({
         config: {
@@ -1342,7 +1345,10 @@ describe('ServerManager', () => {
       });
       guard.start();
 
+      // Startup: 1st and 2nd blank/ambiguous replies in a row MUST stay unknown (never baseline empty!).
       await manager.start();
+      await flushMicrotasks();
+      await manager.refreshServer('eu_1');
       await flushMicrotasks();
 
       const fake = clients.get('eu_1')!;
@@ -1350,8 +1356,16 @@ describe('ServerManager', () => {
       expect(server.getState().adminsKnown).toBe(false);
       expect(server.getState().adminsRefreshedAt).toBeNull();
       expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBeNull();
+      expect(staleEvents).toHaveLength(0);
 
-      // Next healthy reply sets the baseline cleanly with zero alerts and zero removeadmin commands.
+      // 3rd consecutive blank/ambiguous reply counts toward stale alert and still never baselines empty.
+      await manager.refreshServer('eu_1');
+      await flushMicrotasks();
+      expect(server.getState().adminsKnown).toBe(false);
+      expect(staleEvents).toHaveLength(1);
+      expect(alerts.map((a) => a.kind)).toEqual(['admin_list_stale']);
+
+      // First real populated reply sets the baseline cleanly with zero unauthorized alerts or removeadmin commands!
       adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
       await manager.refreshServer('eu_1');
       await flushMicrotasks();
@@ -1359,32 +1373,37 @@ describe('ServerManager', () => {
       expect(server.getState().adminsKnown).toBe(true);
       expect(manager.isLiveAdmin('eu_1', PLAYFAB_ADMIN_1)).toBe(true);
       expect(diffs).toHaveLength(0);
-      expect(alerts).toHaveLength(0);
+      expect(alerts.map((a) => a.kind)).toEqual(['admin_list_stale', 'admin_list_recovered']);
       expect(
         fake.sentCommands.filter((c) => c.startsWith('addadmin ') || c.startsWith('removeadmin ')),
       ).toEqual([]);
 
-      // Populated -> single blank "" must mark state unknown and NOT fire addadmin rollback.
-      adminlistReply = '';
+      // Populated -> TWO blank/ambiguous replies in a row MUST stay unknown, preserve cached admin,
+      // and NEVER emit removals or send addadmin rollbacks!
+      adminlistReply = badReply;
+      await manager.refreshServer('eu_1');
       await manager.refreshServer('eu_1');
       await flushMicrotasks();
 
       expect(server.getState().adminsKnown).toBe(false);
       expect(server.getState().admins).toEqual(new Set([PLAYFAB_ADMIN_1]));
       expect(diffs).toHaveLength(0);
-      expect(alerts).toHaveLength(0);
+      expect(
+        alerts.filter(
+          (a) => a.kind === 'unauthorized_admin_add' || a.kind === 'unauthorized_admin_remove',
+        ),
+      ).toHaveLength(0);
       expect(
         fake.sentCommands.filter((c) => c.startsWith('addadmin ') || c.startsWith('removeadmin ')),
       ).toEqual([]);
 
-      // Recovery back to populated list clears stale state with zero diffs or rollbacks.
+      // Recovery back to populated list restores known state with zero diffs or rollbacks.
       adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
       await manager.refreshServer('eu_1');
       await flushMicrotasks();
 
       expect(server.getState().adminsKnown).toBe(true);
       expect(diffs).toHaveLength(0);
-      expect(alerts).toHaveLength(0);
 
       guard.stop();
       await manager.stop();

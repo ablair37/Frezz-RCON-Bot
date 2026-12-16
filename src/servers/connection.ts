@@ -651,8 +651,8 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
         const nowMs = this.timers.now();
         this.adminListStaleSince ??= new Date(nowMs);
         this.logger?.warn(
-          { blank: parsedAdmins.blank, initialized: this.adminsInitialized },
-          'Received unconfirmed empty adminlist reply; keeping admin state unknown until confirmed',
+          { initialized: this.adminsInitialized },
+          'Received unconfirmed empty adminlist notice; keeping admin state unknown until confirmed',
         );
         if (this.connected) {
           this.scheduleAdminRefreshRetry(gen);

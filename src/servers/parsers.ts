@@ -32,7 +32,7 @@ const ADMIN_ID_RE = /^(?:(?<playfab>[0-9A-Fa-f]{14,16})|(?<steam>7656\d{13}))(?:
 const TRUNCATED_ID_FRAGMENT_RE = /^(?:[0-9A-Fa-f]{1,13}|7656\d{1,12})$/;
 
 export type AdminListParseFailureReason =
-  'error_response' | 'malformed_response' | 'truncated_response';
+  'empty_response' | 'error_response' | 'malformed_response' | 'truncated_response';
 
 export interface ParseAdminListOptions {
   /**
@@ -44,7 +44,7 @@ export interface ParseAdminListOptions {
 }
 
 export type AdminListParseResult =
-  | { ok: true; admins: Set<string>; blank: boolean }
+  | { ok: true; admins: Set<string> }
   | { ok: false; reason: AdminListParseFailureReason; error: string };
 
 /** Explicit RCON / transport / authorization error lines that must never parse as a valid admin list. */
@@ -80,13 +80,14 @@ function parseAdminIdLine(line: string): string | null {
 
 /**
  * Validates and parses an RCON `adminlist` response, distinguishing legitimate empty or
- * populated admin lists from explicit error replies, truncated single-packet bodies,
- * and malformed/unusable output.
+ * populated admin lists from blank replies, explicit error replies, truncated single-packet
+ * bodies, and malformed/unusable output.
  *
- * Valid empty responses include `""`, whitespace/NUL-only output (`blank: true`), and exact
- * notices such as `"No admins found in admin list"`, `"No admins"`, or
- * `"There are no admins currently configured."` (`blank: false`). Callers must still confirm
- * empty replies before establishing a first baseline or wiping a non-empty trusted set.
+ * Blank, whitespace-only, and NUL-only replies are rejected (`reason: 'empty_response'`)
+ * because Mordhau returns an explicit notice (`"No admins found in admin list"`) when the
+ * admin list is empty. Only exact end-anchored empty notices parse as an empty set, and
+ * callers still require two-read confirmation before establishing a first baseline or wiping
+ * a non-empty trusted set.
  */
 export function parseAdminListResponse(
   response: string,
@@ -124,7 +125,11 @@ export function parseAdminListResponse(
     .filter((line) => line.length > 0);
 
   if (lines.length === 0) {
-    return { ok: true, admins, blank: true };
+    return {
+      ok: false,
+      reason: 'empty_response',
+      error: 'adminlist returned a blank response',
+    };
   }
 
   let sawEmptyNotice = false;
@@ -194,7 +199,7 @@ export function parseAdminListResponse(
     };
   }
 
-  return { ok: true, admins, blank: false };
+  return { ok: true, admins };
 }
 
 /**
