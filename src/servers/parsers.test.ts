@@ -4,6 +4,7 @@ import {
   isListenFailureResponse,
   normalizePlayerId,
   parseAdminList,
+  parseAdminListResponse,
 } from './parsers.js';
 
 describe('parseAdminList', () => {
@@ -56,6 +57,68 @@ describe('parseAdminList', () => {
     expect(parseAdminList('No admins\n\0')).toEqual(new Set());
     expect(parseAdminList('There are no admins currently configured.\r\n')).toEqual(new Set());
     expect(parseAdminList('short123\nnot-an-id\n')).toEqual(new Set());
+  });
+});
+
+describe('parseAdminListResponse', () => {
+  it('accepts populated lists, including admin names containing error keywords and optional headers', () => {
+    const raw = [
+      'Admins:',
+      '909275ECE8F12345, Error404',
+      'aabbccddeeff0011, InvalidKnight',
+      '76561198012345678',
+    ].join('\n');
+
+    expect(parseAdminListResponse(raw)).toEqual({
+      ok: true,
+      admins: new Set(['909275ECE8F12345', 'AABBCCDDEEFF0011', '76561198012345678']),
+    });
+  });
+
+  it('accepts legitimate empty admin lists', () => {
+    for (const empty of [
+      '',
+      '   \r\n\0',
+      'No admins\n\0',
+      'There are no admins\r\n',
+      'There are no admins currently configured.\r\n',
+      'Admin list is empty.',
+    ]) {
+      expect(parseAdminListResponse(empty)).toEqual({ ok: true, admins: new Set() });
+    }
+  });
+
+  it('rejects explicit RCON error responses, even if mixed with IDs or empty notices', () => {
+    for (const errReply of [
+      'Error: not authenticated',
+      'Not connected',
+      'Unknown command: adminlist',
+      'Command not processed successfully',
+      'Permission denied',
+      '909275ECE8F12345\nError: connection lost',
+      'No admins: Error: not authenticated',
+    ]) {
+      expect(parseAdminListResponse(errReply)).toMatchObject({
+        ok: false,
+        reason: 'error_response',
+      });
+    }
+  });
+
+  it('rejects malformed, unrecognized, or contradictory adminlist responses', () => {
+    for (const malformed of [
+      '100000000000000001',
+      'short123\nnot-an-id\n',
+      'Admins:',
+      '909275ECE8F12345\nNo admins',
+      '909275ECE8F12345\n100000000000000001',
+      '<html>502 Bad Gateway</html>',
+    ]) {
+      expect(parseAdminListResponse(malformed)).toMatchObject({
+        ok: false,
+        reason: 'malformed_response',
+      });
+    }
   });
 });
 

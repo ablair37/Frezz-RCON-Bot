@@ -202,6 +202,8 @@ export interface ServerConnectionOptions {
   timers?: TimerScheduler;
   /** Interval for periodic keepalive + adminlist/playerlist/info refresh in ms. Default: 30_000. 0 disables. */
   refreshIntervalMs?: number;
+  /** Retry delay in ms after a failed/rejected `adminlist` refresh. Default: min(5_000, refreshIntervalMs) when periodic refresh is enabled, else 0. */
+  adminRefreshRetryMs?: number;
   /** Whether to send `alive` keepalive ping on each periodic refresh. Default: true. */
   keepaliveEnabled?: boolean;
   /** Extra options passed through to `RconClient` (timeouts, backoff, etc.). */
@@ -221,6 +223,8 @@ export interface ServerManagerOptions {
   timers?: TimerScheduler;
   /** Interval for periodic keepalive + state refresh in ms. Default: 30_000. 0 disables. */
   refreshIntervalMs?: number;
+  /** Retry delay in ms after a failed/rejected `adminlist` refresh. Default: min(5_000, refreshIntervalMs) when periodic refresh is enabled, else 0. */
+  adminRefreshRetryMs?: number;
   /** Whether to send `alive` keepalive ping on periodic refresh. Default: true. */
   keepaliveEnabled?: boolean;
   /** Extra options forwarded to every `RconClient`. */

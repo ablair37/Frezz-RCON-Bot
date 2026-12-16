@@ -57,6 +57,7 @@ export class ServerManager extends EventEmitter<ServerManagerEvents> {
         clientFactory: options.clientFactory,
         timers: options.timers,
         refreshIntervalMs: options.refreshIntervalMs,
+        adminRefreshRetryMs: options.adminRefreshRetryMs,
         keepaliveEnabled: options.keepaliveEnabled,
         rconOptions: options.rconOptions,
       });
