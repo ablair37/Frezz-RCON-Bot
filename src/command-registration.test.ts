@@ -11,6 +11,7 @@ import type { InGameCommandDefinition } from './ingame/router.js';
 // This maps exported factories to their public commands, not a second command registry.
 // Discovery below makes a newly added factory fail until it is wired and represented here.
 const discordFactories: Record<string, string[]> = {
+  createEscalationDeliveryCommand: ['escalationdelivery'],
   createTeleportCommands: ['teleportlocations', 'teleportadd', 'teleportedit', 'teleportremove'],
   createTeleportLocationsCommand: ['teleportlocations'],
   createTeleportAddCommand: ['teleportadd'],
@@ -42,6 +43,7 @@ const discordFactories: Record<string, string[]> = {
   createRconCommand: ['rcon'],
   createHistoryCommands: ['history', 'deletehistory', 'deletepunishment', 'banned'],
   createPlayersCommand: ['players'],
+  createLookupPlayerCommand: ['lookupplayer'],
   createServerCommand: ['server'],
   createChatlogCommand: ['chatlog'],
   createInfoCommand: ['info'],

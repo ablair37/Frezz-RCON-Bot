@@ -1,3 +1,5 @@
+import { EscalationDelivery } from './escalation-delivery.js';
+import { DELIVERY_LEASE_MS } from './escalation-store.js';
 import { randomUUID } from 'node:crypto';
 import type { AppConfig } from '../../config/index.js';
 import { canUseCommand } from '../../discord/permissions.js';
@@ -55,8 +57,15 @@ export async function escalationBound<T>(work: Promise<T>, ms = 5000): Promise<T
 }
 export class EscalationService {
   private readonly now: () => number;
+  private readonly delivery: EscalationDelivery;
   constructor(private readonly options: EscalationOptions) {
     this.now = options.now ?? Date.now;
+    this.delivery = new EscalationDelivery(options.store, (row) => options.update(row), this.now);
+  }
+
+  /** Safe after restart; also runs before replacement submissions. No RCON. */
+  async recoverDelivery(banId?: string): Promise<EscalationRequest[]> {
+    return this.delivery.recover(banId);
   }
 
   private async ban(id: string): Promise<PersistedPunishment> {
@@ -116,6 +125,8 @@ export class EscalationService {
     reason = reason.trim();
     if (!reason || reason.length > 1000)
       throw new EscalationError('Provide a reason of 1–1000 characters.');
+    await this.recoverDelivery(id);
+    await this.expireRequests(id);
     const now = this.now();
     const request: EscalationRequest = {
       id: randomUUID(),
@@ -132,16 +143,21 @@ export class EscalationService {
       expiresAt: new Date(
         Math.min(now + 86400000, ban.date.getTime() + ban.durationMinutes! * 60000),
       ),
-      status: 'pending',
+      status: 'delivering',
+      deliveryDeadline: new Date(now + DELIVERY_LEASE_MS),
       active: true,
       source,
     };
-    await this.expireRequests(id);
+    const creation = Promise.resolve().then(() => this.options.store.create(request));
     try {
-      await escalationBound(this.options.store.create(request));
+      await escalationBound(creation);
     } catch {
+      // Timeouts do not cancel writes. Observe a late commit and retire only our
+      // undelivered UUID; the durable scan covers a crash before this callback.
+      void creation.then(() => this.delivery.fail(request.id)).catch(() => undefined);
+      await this.delivery.fail(request.id);
       throw new EscalationError(
-        'A request may already exist for this ban. Check the escalation channel before retrying.',
+        `Could not confirm request ${request.id}. A request may already exist for this ban. Check /escalationdelivery before retrying.`,
       );
     }
     const channelId = this.options.config.servers.find((s) => s.id === ban.serverId)!.logChannels
@@ -162,22 +178,37 @@ export class EscalationService {
           .flatMap((r) => r.ids),
       ),
     ].slice(0, 25);
+    let notification: MessageLocation | undefined;
+    const posting = Promise.resolve().then(() => this.options.post(request, channelId, roles));
     try {
-      const notification = await escalationBound(this.options.post(request, channelId, roles));
+      notification = await escalationBound(posting);
       const saved = await escalationBound(
-        this.options.store.transition(request.id, 'pending', { notification }),
+        this.options.store.transition(request.id, 'delivering', {
+          status: 'pending',
+          notification,
+        }),
       );
       if (!saved) throw new EscalationError('Request changed during delivery.');
       return saved;
     } catch {
-      await escalationBound(
-        this.options.store.transition(request.id, 'pending', {
-          status: 'failed',
-          active: false,
-          outcome: 'Notification failed; no punishment was sent.',
-        }),
+      // Read before reporting a failed save: its acknowledgement may be lost,
+      // and a reviewer may already have claimed the successfully stored message.
+      const current = await escalationBound(this.options.store.get(request.id)).catch(() => null);
+      if (current?.notification && current.status !== 'delivering' && !current.deliveryFailed)
+        return current;
+      void posting
+        .then((location) => this.delivery.fail(request.id, location))
+        .catch(() => undefined);
+      const reconciled = await this.delivery.fail(request.id, notification);
+      if (
+        reconciled?.notification &&
+        !reconciled.deliveryFailed &&
+        reconciled.status !== 'delivering'
+      )
+        return reconciled;
+      throw new EscalationError(
+        `Could not publish request ${request.id}. Check /escalationdelivery for its saved state before retrying.`,
       );
-      throw new EscalationError('Could not publish the request. No punishment was sent.');
     }
   }
   private async publishOutcome(result: EscalationRequest): Promise<string> {
@@ -205,11 +236,32 @@ export class EscalationService {
   ): Promise<EscalationRequest | string> {
     const request = await escalationBound(this.options.store.get(id));
     if (!request) return 'Request already handled, in progress, or unavailable.';
+    if (!request.notification) {
+      const channel = this.options.config.servers.find((s) => s.id === request.serverId)
+        ?.logChannels.escalation;
+      if (location.channelId !== channel) throw new EscalationError('Wrong escalation message.');
+      const stale =
+        (request.deliveryDeadline?.getTime() ?? request.date.getTime() + DELIVERY_LEASE_MS) <=
+        this.now();
+      if (request.deliveryFailed || (stale && ['delivering', 'pending'].includes(request.status))) {
+        const retired = await this.delivery.fail(request.id, location);
+        return retired?.deliveryFailed
+          ? `Request ${request.id}: ${retired.outcome}`
+          : `Request ${request.id} changed during recovery; re-read its saved state.`;
+      }
+      if (request.status === 'delivering' || request.status === 'pending')
+        return `Request ${request.id} delivery is still being saved; retry shortly.`;
+    }
+
     if (
       request.notification?.channelId !== location.channelId ||
       request.notification.messageId !== location.messageId
     )
       throw new EscalationError('Wrong escalation message.');
+    if (request.status === 'failed' && request.deliveryFailed && request.deliveryNeedsUpdate) {
+      await this.delivery.flush(request);
+      return `Request ${request.id}: ${request.outcome}`;
+    }
     if (request.status === 'expired') return this.publishOutcome(request);
     if (request.status !== 'pending')
       return 'Request already handled, in progress, or unavailable.';

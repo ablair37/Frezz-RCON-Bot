@@ -80,70 +80,100 @@ export function createEscalationTransport(
       request.requestedMinutes === 0
         ? 'Permanent'
         : `${request.requestedMinutes} minutes from approval`;
-    const message = (await escalationBound(
-      rest.post(Routes.channelMessages(channelId), {
-        body: {
-          content: roleIds.map((id) => `<@&${id}>`).join(' '),
-          allowed_mentions: { parse: [], roles: roleIds },
-          embeds: [
-            {
-              title: 'Ban escalation request',
-              fields: [
-                {
-                  name: 'Player / server',
-                  value: `${safe(request.playerName).slice(0, 200)} (${request.playerId})\n${safe(request.serverId)}`,
-                },
-                {
-                  name: 'Current / requested',
-                  value: `${request.originalMinutes} minutes → ${minutes}`,
-                },
-                {
-                  name: 'Requested by',
-                  value: `${safe(request.requesterName).slice(0, 150)} (${request.requesterId})`,
-                },
-                { name: 'Reason', value: safe(request.reason).slice(0, 1000) },
-              ],
-              footer: { text: `Request ${request.id}; expires ${request.expiresAt.toISOString()}` },
-            },
-          ],
-          components: buttons(request.id),
-        },
-      }),
-    )) as APIMessage;
+    const message = (await rest.post(Routes.channelMessages(channelId), {
+      body: {
+        content: roleIds.map((id) => `<@&${id}>`).join(' '),
+        allowed_mentions: { parse: [], roles: roleIds },
+        embeds: [
+          {
+            title: 'Ban escalation request',
+            fields: [
+              {
+                name: 'Player / server',
+                value: `${safe(request.playerName).slice(0, 200)} (${request.playerId})\n${safe(request.serverId)}`,
+              },
+              {
+                name: 'Current / requested',
+                value: `${request.originalMinutes} minutes → ${minutes}`,
+              },
+              {
+                name: 'Requested by',
+                value: `${safe(request.requesterName).slice(0, 150)} (${request.requesterId})`,
+              },
+              { name: 'Reason', value: safe(request.reason).slice(0, 1000) },
+            ],
+            footer: { text: `Request ${request.id}; expires ${request.expiresAt.toISOString()}` },
+          },
+        ],
+        components: buttons(request.id),
+      },
+    })) as APIMessage;
     return { channelId, messageId: message.id };
   }
   async function update(request: EscalationRequest): Promise<void> {
-    const locations = [request.source, ...(request.notification ? [request.notification] : [])];
+    // Delivery failure leaves the original report usable for a fresh request.
+    const locations = [
+      ...(!request.deliveryFailed ? [request.source] : []),
+      ...(request.notification ? [request.notification] : []),
+    ];
     const results = await Promise.allSettled(
       locations.map(async (location) => {
-        const route = Routes.channelMessage(location.channelId, location.messageId);
-        const message = (await escalationBound(rest.get(route))) as APIMessage;
-        const outcome = `${request.status}: ${request.outcome ?? 'Check the saved request.'} Reviewer: ${request.reviewerName ?? '-'} (${request.reviewerId ?? '-'})`;
-        await escalationBound(
-          rest.patch(route, {
-            body: {
-              components: [],
-              allowed_mentions: { parse: [] },
-              ...(request.denialReason
-                ? { content: `Denial reason: ${safe(request.denialReason).slice(0, 1900)}` }
-                : {}),
-              embeds: message.embeds.map((embed, index) =>
-                index === 0
-                  ? {
-                      ...embed,
-                      footer: { text: outcome.slice(0, 500) },
-                    }
-                  : embed,
-              ),
-            },
-          }),
-        );
+        try {
+          const route = Routes.channelMessage(location.channelId, location.messageId);
+          const message = (await escalationBound(rest.get(route))) as APIMessage;
+          const outcome = `${request.status}: ${request.outcome ?? 'Check the saved request.'} Reviewer: ${request.reviewerName ?? '-'} (${request.reviewerId ?? '-'})`;
+          await escalationBound(
+            rest.patch(route, {
+              body: {
+                components: [],
+                allowed_mentions: { parse: [] },
+                ...(request.denialReason
+                  ? { content: `Denial reason: ${safe(request.denialReason).slice(0, 1900)}` }
+                  : {}),
+                embeds: message.embeds.map((embed, index) =>
+                  index === 0
+                    ? {
+                        ...embed,
+                        footer: { text: outcome.slice(0, 500) },
+                      }
+                    : embed,
+                ),
+              },
+            }),
+          );
+        } catch (error) {
+          // Deleted notifications/channels have no controls left to disable.
+          // Missing access and transient errors still retain the durable retry flag.
+          if (
+            request.deliveryFailed &&
+            typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            (error.code === 10008 || error.code === 10003)
+          )
+            return;
+          throw error;
+        }
       }),
     );
     if (results.some((result) => result.status === 'rejected'))
       throw new Error('Could not update escalation messages');
   }
   return { report, post, update };
+}
+
+/** Bind the modal's punishment to the control on its original Discord report. */
+function isReportFor(message: unknown, banId: string): boolean {
+  const report = message as {
+    components?: readonly { components?: readonly { customId?: string; custom_id?: string }[] }[];
+  };
+  return (
+    report.components?.some((row) =>
+      row.components?.some(
+        (component) => (component.customId ?? component.custom_id) === `xesc:req:${banId}`,
+      ),
+    ) ?? false
+  );
 }
 
 /** Return true only for our interactions; collectors and other components keep their handlers. */
@@ -169,7 +199,13 @@ export function createEscalationHandler(config: AppConfig, service: EscalationSe
       }
       const actor = { id: interaction.user.id, name: interaction.user.username };
       const parts = interaction.customId.split(':');
-      if (interaction.isButton() && parts[1] === 'req' && /^[a-f0-9]{24}$/i.test(parts[2] ?? '')) {
+      if (
+        interaction.isButton() &&
+        parts[1] === 'req' &&
+        parts.length === 3 &&
+        /^[a-f0-9]{24}$/i.test(parts[2] ?? '') &&
+        isReportFor(interaction.message, parts[2]!)
+      ) {
         const banId = parts[2]!;
         const source = { channelId: interaction.channelId, messageId: interaction.message.id };
         // A modal is the initial response: bound preparation below Discord's response deadline.
@@ -220,17 +256,25 @@ export function createEscalationHandler(config: AppConfig, service: EscalationSe
         parts.length === 6 &&
         parts[5] === actor.id &&
         /^[a-f0-9]{24}$/i.test(parts[2] ?? '') &&
-        parts.slice(3).every((id) => /^\d{17,20}$/.test(id))
+        parts.slice(3).every((id) => /^\d{17,20}$/.test(id)) &&
+        interaction.isFromMessage() &&
+        interaction.channelId === parts[3] &&
+        interaction.message.id === parts[4] &&
+        isReportFor(interaction.message, parts[2]!)
       ) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-        await service.submit(
+        const request = await service.submit(
           parts[2]!,
           actor,
-          { channelId: parts[3]!, messageId: parts[4]! },
+          { channelId: parts[3], messageId: parts[4] },
           interaction.fields.getTextInputValue('minutes'),
           interaction.fields.getTextInputValue('reason'),
         );
-        await reply('Request sent to Head Admins. The existing ban has not changed.');
+        await reply(
+          request.status === 'pending'
+            ? `Request ${request.id} sent to Head Admins for review.`
+            : `Request ${request.id} is now ${request.status}. Check its saved result before retrying.`,
+        );
       } else if (
         interaction.isButton() &&
         ['yes', 'no'].includes(parts[1] ?? '') &&

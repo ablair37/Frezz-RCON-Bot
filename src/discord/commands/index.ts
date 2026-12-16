@@ -1,3 +1,4 @@
+import { escalationDeliveryCommand } from '../../features/moderation/escalation-delivery-command.js';
 import { escalationResolveCommand } from '../../features/moderation/escalation-recovery.js';
 import { announcementsCommand } from '../../features/announcements/commands.js';
 import { createTeleportCommands } from '../../features/teleport/commands.js';
@@ -21,6 +22,7 @@ import {
   statsCommand,
 } from './info/index.js';
 import { linkCommand } from './link.js';
+import { lookupPlayerCommand } from './lookupplayer.js';
 import {
   banCommand,
   kickCommand,
@@ -62,6 +64,13 @@ export { createGlobalRemoveAdminCommand, globalRemoveAdminCommand } from './glob
 export * from './info/index.js';
 export * from './history/index.js';
 export {
+  createLookupPlayerCommand,
+  lookupPlayerCommand,
+  setDefaultLookupPlayerService,
+  type LookupPlayerCommandOptions,
+  type LookupPlayerServiceLike,
+} from './lookupplayer.js';
+export {
   canManageAdminLinks,
   createLinkCommand,
   formatDiscordUserHandle,
@@ -98,6 +107,7 @@ export const commands: readonly SlashCommand[] = [
   ...createWarnCommands(),
   announcementsCommand,
   automodCommand,
+  escalationDeliveryCommand,
   escalationResolveCommand,
   killstreaksCommand,
   whitelistCommand,
@@ -109,6 +119,7 @@ export const commands: readonly SlashCommand[] = [
   globalAddAdminCommand,
   globalRemoveAdminCommand,
   linkCommand,
+  lookupPlayerCommand,
   profileCommand,
   playersCommand,
   serverCommand,

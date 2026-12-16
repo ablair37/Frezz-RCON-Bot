@@ -25,7 +25,7 @@ function fake(customId: string, modal = false) {
     customId,
     guildId: GUILD,
     channelId: CHANNEL,
-    message: { id: MESSAGE },
+    message: { id: MESSAGE, components: [{ components: [{ customId: `xesc:req:${BAN}` }] }] },
     user: { id: USER, username: 'Mod' },
     deferred: false,
     replied: false,
@@ -73,6 +73,31 @@ describe('Discord escalation controls', () => {
     expect(modal.toJSON().custom_id).toBe(`xesc:form:${BAN}:${CHANNEL}:${MESSAGE}:${USER}`);
     expect(modal.toJSON().custom_id.length).toBeLessThanOrEqual(100);
     expect(f.interaction.reply).not.toHaveBeenCalled();
+  });
+  it('reports the authoritative status when a delivery acknowledgement arrives after a decision', async () => {
+    const stub = service();
+    stub.submit.mockResolvedValue({ id: ID, status: 'approved' });
+    const f = fake(`xesc:form:${BAN}:${CHANNEL}:${MESSAGE}:${USER}`, true);
+    await createEscalationHandler(config, stub as unknown as EscalationService)(f.value);
+    const payload = f.interaction.editReply.mock.calls[0]?.[0] as { content: string };
+    expect(payload.content).toContain('approved');
+    expect(payload.content).toContain(ID);
+    expect(payload.content).not.toContain('has not changed');
+  });
+  it('rejects modal submissions detached from their original report message', async () => {
+    const stub = service();
+    const f = fake(`xesc:form:${BAN}:${CHANNEL}:${MESSAGE}:${USER}`, true);
+    f.interaction.message.id = '100000000000000099';
+    await createEscalationHandler(config, stub as unknown as EscalationService)(f.value);
+    expect(stub.submit).not.toHaveBeenCalled();
+  });
+  it('rejects a modal whose original report belongs to a different punishment', async () => {
+    const stub = service();
+    const f = fake(`xesc:form:${BAN}:${CHANNEL}:${MESSAGE}:${USER}`, true);
+    f.interaction.message.components[0]!.components[0]!.customId =
+      'xesc:req:aaaaaaaaaaaaaaaaaaaaaaaa';
+    await createEscalationHandler(config, stub as unknown as EscalationService)(f.value);
+    expect(stub.submit).not.toHaveBeenCalled();
   });
   it('submits a bound modal and defers ephemerally', async () => {
     const stub = service();
@@ -237,6 +262,56 @@ describe('bot-authored escalation reports', () => {
     expect(JSON.stringify(t.rest.patch.mock.calls)).not.toContain(
       '[Free Nitro](https://evil.example)',
     );
+  });
+  it('treats an already deleted delivery notification as cleaned up', async () => {
+    const t = transport();
+    t.rest.get.mockRejectedValue({ code: 10008, message: 'Unknown Message' });
+    await expect(
+      t.update({
+        status: 'failed',
+        deliveryFailed: true,
+        source: { channelId: CHANNEL, messageId: MESSAGE },
+        notification: { channelId: CHANNEL, messageId: '100000000000000006' },
+      } as EscalationRequest),
+    ).resolves.toBeUndefined();
+    expect(t.rest.get).toHaveBeenCalledTimes(1);
+    expect(t.rest.patch).not.toHaveBeenCalled();
+  });
+  it('exposes late REST completion to the service instead of discarding its message ID', async () => {
+    vi.useFakeTimers();
+    try {
+      const t = transport();
+      let release!: () => void;
+      t.rest.post.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            release = () => resolve({ id: MESSAGE });
+          }),
+      );
+      const pending = t
+        .post(
+          {
+            id: ID,
+            playerName: 'Player',
+            playerId: 'AABBCCDDEEFF0011',
+            requesterName: 'Mod',
+            requesterId: USER,
+            serverId: 'eu',
+            reason: 'Reason',
+            originalMinutes: 60,
+            requestedMinutes: 120,
+            expiresAt: new Date(0),
+          } as EscalationRequest,
+          CHANNEL,
+          [],
+        )
+        .catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5001);
+      release();
+      expect(await pending).toEqual({ channelId: CHANNEL, messageId: MESSAGE });
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it('clears controls on both messages for expiry', async () => {
     const t = transport();

@@ -1,6 +1,7 @@
 import { escapeMarkdown, type SlashCommandBuilder, type User } from 'discord.js';
 import { isValidPlayFabId } from '../../db/index.js';
 import type {
+  AdminIdentityLinkOutcome,
   AdminMutationInput,
   GlobalAdminInput,
   GlobalAdminResult,
@@ -156,12 +157,28 @@ export async function confirmAdminAction(
   return false;
 }
 
+function formatIdentityLinkOutcome(link: AdminIdentityLinkOutcome): string {
+  if (link.ok) {
+    const username = link.discordUsername ? ` (${escapeMarkdown(link.discordUsername)})` : '';
+    if (link.created) {
+      return `Linked PlayFab ID \`${link.playFabId}\` to <@${link.discordId}>${username}.`;
+    }
+    return `PlayFab ID \`${link.playFabId}\` is linked to <@${link.discordId}>${username}; existing link confirmed.`;
+  }
+  const error = escapeMarkdown(link.error);
+  const prefix =
+    link.code === 'LINK_TIMEOUT' ? 'Identity link not confirmed' : 'Identity link failed';
+  return `${prefix}: ${error}${error.endsWith('.') ? '' : '.'}`;
+}
+
 export function formatServerAdminResult(result: ServerAdminResult): string {
   const serverName = escapeMarkdown(result.serverName || result.serverId);
   const scope = result.action === 'add' ? 'on' : 'from';
+  const linkNote =
+    result.identityLink !== undefined ? ` ${formatIdentityLinkOutcome(result.identityLink)}` : '';
   if (result.ok) {
     const verb = result.action === 'add' ? 'Added' : 'Removed';
-    return `${verb} admin \`${result.playFabId}\` ${scope} ${serverName}.`;
+    return `${verb} admin \`${result.playFabId}\` ${scope} ${serverName}.${linkNote}`;
   }
   const rollback =
     result.rolledBack === true
@@ -169,7 +186,7 @@ export function formatServerAdminResult(result: ServerAdminResult): string {
       : result.rolledBack === false
         ? ' RCON rollback failed; server state may still be changed.'
         : '';
-  return `Failed to ${result.action} admin \`${result.playFabId}\` ${scope} ${serverName}: ${escapeMarkdown(result.error ?? 'unknown error')}.${rollback}`;
+  return `Failed to ${result.action} admin \`${result.playFabId}\` ${scope} ${serverName}: ${escapeMarkdown(result.error ?? 'unknown error')}.${rollback}${linkNote}`;
 }
 
 export function formatGlobalAdminResult(result: GlobalAdminResult): string {
@@ -190,6 +207,9 @@ export function formatGlobalAdminResult(result: GlobalAdminResult): string {
           : '';
     return `• ${serverName}: failed — ${escapeMarkdown(serverResult.error ?? 'unknown error')}${rollback}`;
   });
+  if (result.identityLink !== undefined) {
+    lines.push(formatIdentityLinkOutcome(result.identityLink));
+  }
   return [headline, ...lines].join('\n');
 }
 
