@@ -178,6 +178,8 @@ export class AdminGuard {
   private readonly adminRecheckTimers = new Map<string, NodeJS.Timeout>();
   private readonly adminRecheckTargets = new Map<string, Set<string>>();
   private readonly reconnectChecks = new Map<string, NodeJS.Timeout>();
+  /** Servers whose reconnect reconcile expired while the admin list was unknown. */
+  private readonly reconnectReconcilePending = new Set<string>();
 
   private running = false;
   private runId = 0;
@@ -222,6 +224,8 @@ export class AdminGuard {
     const state = this.servers.get(payload.serverId);
     if (!state || !state.resolved.enabled) return;
     this.cancelAdminRecheck(payload.serverId);
+    // A new connection schedules its own reconnect reconcile.
+    this.reconnectReconcilePending.delete(payload.serverId);
     state.connectionGeneration += 1;
     this.cancelReconnectCheck(payload.serverId);
     if (payload.connected) {
@@ -269,7 +273,10 @@ export class AdminGuard {
     const state = this.servers.get(payload.serverId);
     if (!state) return;
 
-    if (state.resolved.enabled && this.adminRecheckTargets.has(payload.serverId)) {
+    if (state.resolved.enabled && this.reconnectReconcilePending.delete(payload.serverId)) {
+      // The full expected-vs-live reconcile also covers any skipped rollback targets.
+      this.scheduleReconnectCheck(state, 1);
+    } else if (state.resolved.enabled && this.adminRecheckTargets.has(payload.serverId)) {
       const handle = this.adminRecheckTimers.get(payload.serverId);
       if (handle !== undefined) {
         this.clearTimer(handle);
@@ -400,6 +407,7 @@ export class AdminGuard {
       this.cancelAdminRecheck(serverId);
     }
     for (const serverId of this.reconnectChecks.keys()) this.cancelReconnectCheck(serverId);
+    this.reconnectReconcilePending.clear();
     this.manager.off('adminListDiff', this.onAdminListDiffBound);
     this.manager.off('adminListStale', this.onAdminListStaleBound);
     this.manager.off('adminListRecovered', this.onAdminListRecoveredBound);
@@ -486,6 +494,9 @@ export class AdminGuard {
                 deadline,
               );
             } else {
+              // Keep the reconcile owed: adminListRecovered runs it once the list is known,
+              // even when the recovered list is unchanged and no diff is emitted.
+              this.reconnectReconcilePending.add(serverId);
               this.logger?.warn(
                 { serverId },
                 'Reconnect reconciliation expired while admin list was unknown',
@@ -537,6 +548,7 @@ export class AdminGuard {
                 deadline,
               );
             } else {
+              this.reconnectReconcilePending.add(serverId);
               this.logger?.warn(
                 { serverId },
                 'Reconnect reconciliation expired without a fresh settled admin snapshot',
