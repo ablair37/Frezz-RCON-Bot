@@ -761,20 +761,23 @@ export class MongoActivePunishmentLookup implements ActivePunishmentLookup {
       kind === 'ban'
         ? ['ban', 'globalban', 'unban', 'globalunban']
         : ['mute', 'globalmute', 'unmute', 'globalunmute'];
-    const row = (await PunishmentModel.findOne({
-      playFabId: playFabId.trim().toUpperCase(),
-      type: { $in: types },
-      $or: [
-        { serverId },
-        { serverId: GLOBAL_SERVER_ID, appliedServerIds: { $exists: false } },
-        { serverId: GLOBAL_SERVER_ID, appliedServerIds: serverId },
-      ],
-    })
-      .sort({ date: -1 })
-      .lean()
-      .exec()) as ActiveRow | null;
+    const playerId = playFabId.trim().toUpperCase();
+    const [row, confirmed] = await Promise.all([
+      PunishmentModel.findOne({
+        playFabId: playerId,
+        type: { $in: types },
+        $or: [
+          { serverId },
+          { serverId: GLOBAL_SERVER_ID, appliedServerIds: { $exists: false } },
+          { serverId: GLOBAL_SERVER_ID, appliedServerIds: serverId },
+        ],
+      })
+        .sort({ date: -1 })
+        .lean()
+        .exec(),
+      destinationState.latestConfirmed(playerId, serverId, kind),
+    ]);
     const now = this.now();
-    const confirmed = await destinationState.latestConfirmed(playFabId, serverId, kind);
     let since = row?.date;
     let active = activeUntilFromRow(row, now);
     if (confirmed && (!since || confirmed.date >= since)) {
@@ -788,17 +791,14 @@ export class MongoActivePunishmentLookup implements ActivePunishmentLookup {
               ? confirmed.endsAt
               : null;
     }
-    const possible = await destinationState.possibleEnds(
-      playFabId,
+    const possible = await destinationState.longestPossibleEnd(
+      playerId,
       serverId,
       kind,
       since,
       new Date(now),
     );
-    for (const receipt of possible) {
-      const end = receipt.endsAt ?? 'permanent';
-      if (active === null || outlasts(end, active)) active = end;
-    }
+    if (possible && (active === null || outlasts(possible, active))) return possible;
     return active;
   }
 }

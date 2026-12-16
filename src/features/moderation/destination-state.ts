@@ -27,22 +27,22 @@ const schema = new Schema<DestinationReceipt>(
   },
   { collection: 'punishment_destinations', versionKey: false },
 );
-schema.index({ operationId: 1, serverId: 1 }, { unique: true });
+schema.index({ operationId: 1, serverId: 1, uncertain: 1 }, { unique: true });
 schema.index({ playFabId: 1, serverId: 1, kind: 1, uncertain: 1, date: -1 });
 const model: Model<DestinationReceipt> =
   (mongoose.models.PunishmentDestination as Model<DestinationReceipt> | undefined) ??
   mongoose.model('PunishmentDestination', schema);
 
 export const destinationState = {
-  async save(receipts: DestinationReceipt[]): Promise<void> {
+  async save(this: void, receipts: DestinationReceipt[]): Promise<void> {
     if (!receipts.length) return;
     await model.bulkWrite(
-      receipts.map(({ operationId, serverId, uncertain, ...fields }) => ({
+      receipts.map(({ operationId, serverId, uncertain, date, endsAt, ...fields }) => ({
         updateOne: {
-          filter: { operationId, serverId },
-          // A late or repeated uncertain observation cannot downgrade confirmed delivery.
-          // Preserve the original dispatch time and expiry on replay.
-          update: { $setOnInsert: fields, $min: { uncertain } },
+          filter: { operationId, serverId, uncertain },
+          // Track actual writes, including a later reapplication of the same operation.
+          // An uncertain release can never advance the timestamp of a confirmed one.
+          update: { $setOnInsert: fields, $max: { date, ...(endsAt ? { endsAt } : {}) } },
           upsert: true,
         },
       })),
@@ -60,26 +60,36 @@ export const destinationState = {
       .lean()
       .exec();
   },
-  async possibleEnds(
+  async longestPossibleEnd(
     playFabId: string,
     serverId: string,
     kind: 'ban' | 'mute',
     since: Date | undefined,
     now: Date,
-  ): Promise<Pick<DestinationReceipt, 'endsAt'>[]> {
-    // An uncertain release cannot erase a known punishment. Only restrictions can extend it.
-    return model
-      .find({
-        playFabId,
-        serverId,
-        kind,
-        action: kind,
-        uncertain: true,
-        ...(since ? { date: { $gte: since } } : {}),
-        $or: [{ endsAt: { $exists: false } }, { endsAt: { $gt: now } }],
-      })
-      .select({ endsAt: 1, _id: 0 })
-      .lean()
+  ): Promise<Date | 'permanent' | null> {
+    // Only restrictions with uncertain delivery can extend the last confirmed state.
+    const [row] = await model
+      .aggregate<{ permanent: boolean; latest?: Date }>([
+        {
+          $match: {
+            playFabId,
+            serverId,
+            kind,
+            action: kind,
+            uncertain: true,
+            ...(since ? { date: { $gte: since } } : {}),
+            $or: [{ endsAt: { $exists: false } }, { endsAt: { $gt: now } }],
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            permanent: { $max: { $eq: [{ $type: '$endsAt' }, 'missing'] } },
+            latest: { $max: '$endsAt' },
+          },
+        },
+      ])
       .exec();
+    return row?.permanent ? 'permanent' : (row?.latest ?? null);
   },
 };

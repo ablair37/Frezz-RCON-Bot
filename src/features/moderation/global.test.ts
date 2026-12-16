@@ -46,9 +46,9 @@ beforeEach(() => {
         .at(-1) ?? null,
     ),
   );
-  vi.spyOn(destinationState, 'possibleEnds').mockImplementation((id, server, kind, since, now) =>
-    Promise.resolve(
-      receipts.filter(
+  vi.spyOn(destinationState, 'longestPossibleEnd').mockImplementation(
+    (id, server, kind, since, now) => {
+      const candidates = receipts.filter(
         (r) =>
           r.serverId === server &&
           r.playFabId === id &&
@@ -56,8 +56,12 @@ beforeEach(() => {
           r.uncertain &&
           (!since || r.date >= since) &&
           (!r.endsAt || r.endsAt > now),
-      ),
-    ),
+      );
+      if (candidates.some((r) => !r.endsAt)) return Promise.resolve('permanent');
+      return Promise.resolve(
+        candidates.map((r) => r.endsAt!).sort((a, b) => b.getTime() - a.getTime())[0] ?? null,
+      );
+    },
   );
 });
 afterEach(() => vi.restoreAllMocks());
