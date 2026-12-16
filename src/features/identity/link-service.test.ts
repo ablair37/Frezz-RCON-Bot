@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { createInMemoryPlayerLinkStore } from './fixtures/in-memory-store.js';
+import {
+  createInMemoryPlayerLinkStore,
+  type InMemoryPlayerLinkStore,
+} from './fixtures/in-memory-store.js';
 import {
   DEFAULT_LINK_CODE_TTL_MS,
   LinkServiceError,
@@ -13,6 +16,36 @@ const PLAYFAB_14 = 'A1B2C3D4E5F607';
 const DISCORD_A = '100000000000000001';
 const DISCORD_B = '100000000000000002';
 const OWNER_ID = '100000000000000099';
+
+async function fixtureWithTwoLinks() {
+  const store = createInMemoryPlayerLinkStore();
+  const now = new Date('2026-12-14T15:00:00Z');
+  const service = createPlayerLinkService({ store, now: () => now });
+  await service.bindAdmin({
+    playFabId: PLAYFAB_A,
+    discordId: DISCORD_A,
+    discordUsername: 'AdminA',
+    linkedBy: 'onboarding',
+    linkedByDiscordId: OWNER_ID,
+  });
+  await service.bindAdmin({
+    playFabId: PLAYFAB_B,
+    discordId: DISCORD_B,
+    discordUsername: 'AdminB',
+    linkedBy: 'onboarding',
+    linkedByDiscordId: OWNER_ID,
+  });
+  const pending = await service.createVerificationCode({ playFabId: PLAYFAB_A });
+  return { store, service, pending };
+}
+
+async function expectTwoOriginalLinks(store: InMemoryPlayerLinkStore) {
+  expect(await store.listLinks()).toHaveLength(2);
+  expect(await store.findLinkByPlayFab(PLAYFAB_A)).toMatchObject({ discordId: DISCORD_A });
+  expect(await store.findLinkByPlayFab(PLAYFAB_B)).toMatchObject({ discordId: DISCORD_B });
+  expect(await store.findLinkByDiscord(DISCORD_A)).toMatchObject({ playFabId: PLAYFAB_A });
+  expect(await store.findLinkByDiscord(DISCORD_B)).toMatchObject({ playFabId: PLAYFAB_B });
+}
 
 describe('generateVerificationCode', () => {
   it('generates formatted XXXX-XXXX uppercase codes from the unambiguous alphabet', () => {
@@ -275,6 +308,12 @@ describe('PlayerLinkService', () => {
     });
     expect(forced.created).toBe(true);
     expect(forced.replacedLinks).toHaveLength(2);
+    expect(forced.replacedLinks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ playFabId: PLAYFAB_A, discordId: DISCORD_A }),
+        expect.objectContaining({ playFabId: PLAYFAB_B, discordId: DISCORD_B }),
+      ]),
+    );
     expect(await service.findByDiscord(DISCORD_A)).toBeNull();
     expect(await service.findByPlayFab(PLAYFAB_B)).toBeNull();
     expect((await service.findByPlayFab(PLAYFAB_A))?.discordId).toBe(DISCORD_B);
@@ -285,5 +324,120 @@ describe('PlayerLinkService', () => {
     expect(unlinked.link?.discordId).toBe(DISCORD_B);
     expect(await service.unlinkByPlayFab(PLAYFAB_A)).toEqual({ unlinked: false });
     expect(await service.unlinkByDiscord(DISCORD_B)).toEqual({ unlinked: false });
+  });
+
+  const failureStages: {
+    stage: string;
+    inject: (store: InMemoryPlayerLinkStore) => void;
+    message: string;
+  }[] = [
+    {
+      stage: 'a conflict read',
+      inject: (store) => store.failNext('findLinkByDiscord', new Error('read failed')),
+      message: 'read failed',
+    },
+    {
+      stage: 'the first deletion',
+      inject: (store) => store.failNext('deleteExactLink', new Error('first delete failed')),
+      message: 'first delete failed',
+    },
+    {
+      stage: 'the second deletion',
+      inject: (store) => store.failAfter('deleteExactLink', 1, new Error('second delete failed')),
+      message: 'second delete failed',
+    },
+    {
+      stage: 'the replacement upsert',
+      inject: (store) => store.failNext('upsertLink', new Error('upsert failed')),
+      message: 'upsert failed',
+    },
+    {
+      stage: 'unused code cleanup',
+      inject: (store) => store.failNext('deleteUnusedCodesForPlayFab', new Error('cleanup failed')),
+      message: 'cleanup failed',
+    },
+  ];
+
+  it.each(failureStages)(
+    'rolls back the forced replacement when $stage fails',
+    async ({ inject, message }) => {
+      const { store, service, pending } = await fixtureWithTwoLinks();
+      inject(store);
+
+      await expect(
+        service.bindAdmin({
+          playFabId: PLAYFAB_A,
+          discordId: DISCORD_B,
+          linkedBy: 'admin',
+          force: true,
+        }),
+      ).rejects.toThrow(message);
+
+      await expectTwoOriginalLinks(store);
+      expect(await store.findCode(pending.code)).not.toBeNull();
+    },
+  );
+
+  it('serializes concurrent force and self-verify attempts without losing uniqueness', async () => {
+    const { store, service } = await fixtureWithTwoLinks();
+    const codeForB = await service.createVerificationCode({ playFabId: PLAYFAB_B });
+
+    const [forced, verified] = await Promise.allSettled([
+      service.bindAdmin({
+        playFabId: PLAYFAB_A,
+        discordId: DISCORD_B,
+        linkedBy: 'admin',
+        force: true,
+      }),
+      service.redeemVerificationCode({
+        code: codeForB.code,
+        discordId: DISCORD_A,
+        discordUsername: 'AdminA',
+      }),
+    ]);
+
+    expect(forced.status).toBe('fulfilled');
+    expect(verified.status).toBe('fulfilled');
+    const links = await store.listLinks();
+    expect(links).toHaveLength(2);
+    expect(new Set(links.map((link) => link.playFabId)).size).toBe(2);
+    expect(new Set(links.map((link) => link.discordId)).size).toBe(2);
+    expect(links).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ playFabId: PLAYFAB_A, discordId: DISCORD_B }),
+        expect.objectContaining({ playFabId: PLAYFAB_B, discordId: DISCORD_A }),
+      ]),
+    );
+  });
+
+  it('serializes concurrent forced replacements and keeps both mappings unique', async () => {
+    const { store, service } = await fixtureWithTwoLinks();
+
+    const results = await Promise.allSettled([
+      service.bindAdmin({
+        playFabId: PLAYFAB_A,
+        discordId: DISCORD_B,
+        linkedBy: 'admin',
+        force: true,
+      }),
+      service.bindAdmin({
+        playFabId: PLAYFAB_B,
+        discordId: DISCORD_A,
+        linkedBy: 'admin',
+        force: true,
+      }),
+    ]);
+
+    expect(results.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
+    const links = await store.listLinks();
+    expect(links).toHaveLength(2);
+    expect(new Set(links.map((link) => link.playFabId)).size).toBe(2);
+    expect(new Set(links.map((link) => link.discordId)).size).toBe(2);
+    expect(links).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ playFabId: PLAYFAB_A, discordId: DISCORD_B }),
+        expect.objectContaining({ playFabId: PLAYFAB_B, discordId: DISCORD_A }),
+      ]),
+    );
   });
 });
