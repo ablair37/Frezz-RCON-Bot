@@ -254,15 +254,6 @@ const role = z.strictObject({
   servers: z.array(z.string()).optional(),
 });
 
-const timezone = z.string().refine((tz) => {
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
-}, 'must be an IANA time zone such as "UTC" or "America/New_York"');
-
 const nonNegativeInt = z.number().int().nonnegative();
 
 const adminGuardServerSchema = z.strictObject({
@@ -314,7 +305,6 @@ const serverSchema = z.strictObject({
       kickOnlineOnEnable: z.boolean().default(true),
     })
     .prefault({}),
-  punishments: z.strictObject({ save: z.boolean().default(true) }).prefault({}),
   killstreaks: z
     .strictObject({
       enabled: z.boolean().default(false),
@@ -355,8 +345,6 @@ const serverSchema = z.strictObject({
     })
     .prefault({}),
 
-  stats: z.strictObject({ adminActionChannel: snowflake.optional() }).prefault({}),
-
   logChannels: z
     .strictObject({
       chat: snowflake.optional(),
@@ -389,7 +377,6 @@ export const configSchema = z
       ownerId: snowflake.optional(),
       roles: z.array(role).default([]),
     }),
-    timezone: timezone.default('UTC'),
     ingamePrefix: z.string().min(1).max(3).default('!'),
     syncServerPunishments: z.boolean().default(false),
     adminListSaving: z.strictObject({ rollbackAdmins: z.boolean().default(false) }).prefault({}),

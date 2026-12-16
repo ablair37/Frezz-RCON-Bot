@@ -528,3 +528,36 @@ describe('KillstreakTracker resets and isolation', () => {
     expect(tracker.findPlayer('eu_1', 'Alice')?.updatedAt).toBe(9000);
   });
 });
+
+describe('independent killstreak reporting', () => {
+  it.each(['success', 'failed', 'absent'])(
+    'posts a report when in-game sender is %s',
+    async (mode) => {
+      const report = vi.fn().mockResolvedValue(undefined);
+      const sender = vi
+        .fn()
+        .mockImplementation(() =>
+          mode === 'failed' ? Promise.reject(new Error('RCON offline')) : Promise.resolve(),
+        );
+      const tracker = new KillstreakTracker({
+        servers: [server('eu')],
+        report,
+        ...(mode === 'absent' ? {} : { sender }),
+      });
+      await tracker.handleKillfeed(
+        killPayload('eu', killEvent({ id: ALICE_ID, name: 'Alice' }, { id: BOB_ID, name: 'Bob' })),
+      );
+      expect(report).toHaveBeenCalledWith('eu', 'First blood: Alice!');
+    },
+  );
+  it('retains in-game announcements when reporting fails', async () => {
+    const sender = vi.fn().mockResolvedValue(undefined);
+    const report = vi.fn().mockRejectedValue(new Error('Discord offline'));
+    const tracker = new KillstreakTracker({ servers: [server('eu')], sender, report });
+    await tracker.handleKillfeed(
+      killPayload('eu', killEvent({ id: ALICE_ID, name: 'Alice' }, { id: BOB_ID, name: 'Bob' })),
+    );
+    expect(sender).toHaveBeenCalledWith('eu', 'First blood: Alice!');
+    expect(report).toHaveBeenCalledOnce();
+  });
+});
