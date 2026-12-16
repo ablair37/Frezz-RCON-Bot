@@ -1524,7 +1524,7 @@ describe('bounded per-player persistence', () => {
 
   it('adds a late-confirmed server to a GLOBAL row whose insert landed after its timeout', async () => {
     const rows = new Map<string, { appliedServerIds: string[] }>();
-    vi.mocked(PunishmentModel.updateOne).mockImplementation(((
+    vi.spyOn(PunishmentModel, 'updateOne').mockImplementation(((
       filter: { idempotencyKey: string },
       update: { $addToSet: { appliedServerIds: string | { $each: string[] } } },
     ) => {
