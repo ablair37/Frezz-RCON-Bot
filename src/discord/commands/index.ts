@@ -1,3 +1,4 @@
+import { escalationResolveCommand } from '../../features/moderation/escalation-recovery.js';
 import { automodCommand } from '../../features/automod/commands.js';
 import { addAdminCommand } from './addadmin.js';
 import { createWarnCommands } from '../../features/warns/commands.js';
@@ -91,6 +92,7 @@ export type {
 export const commands: readonly SlashCommand[] = [
   ...createWarnCommands(),
   automodCommand,
+  escalationResolveCommand,
   killstreaksCommand,
   whitelistCommand,
   ...historyCommands,

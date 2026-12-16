@@ -15,12 +15,21 @@ export interface EscalationOutcome {
   status: 'approved' | 'failed' | 'unknown';
   detail: string;
 }
+export interface EscalationAttempt {
+  signal: AbortSignal;
+  /** Called immediately before handing the ban command to the transport. */
+  onDispatch(): void;
+}
 export interface EscalationOptions {
   config: AppConfig;
   store: EscalationStore;
   identities: Pick<AdminIdentityService, 'resolveIdentity'>;
   getRoleIds(id: string): Promise<readonly string[]>;
-  apply(request: EscalationRequest, reviewer: EscalationActor): Promise<EscalationOutcome>;
+  apply(
+    request: EscalationRequest,
+    reviewer: EscalationActor,
+    attempt?: EscalationAttempt,
+  ): Promise<EscalationOutcome>;
   post(request: EscalationRequest, channelId: string, roleIds: string[]): Promise<MessageLocation>;
   update(request: EscalationRequest): Promise<void>;
   now?: () => number;
@@ -251,6 +260,7 @@ export class EscalationService {
       this.options.store.transition(id, 'pending', {
         status: approve ? 'processing' : 'denied',
         active: approve,
+        ...(approve ? { processingAt: new Date(this.now()) } : {}),
         reviewerId: actor.id,
         reviewerName: actor.name,
         ...(!approve ? { outcome: 'Denied; existing ban unchanged.', denialReason } : {}),
@@ -261,18 +271,30 @@ export class EscalationService {
     if (approve) {
       let outcome: EscalationOutcome;
       let dispatchStarted = false;
+      const controller = new AbortController();
       try {
         await this.ban(request.banId);
-        dispatchStarted = true;
-        outcome = await escalationBound(this.options.apply(claimed, actor), 60000);
+        outcome = await escalationBound(
+          this.options.apply(claimed, actor, {
+            signal: controller.signal,
+            onDispatch: () => {
+              controller.signal.throwIfAborted();
+              dispatchStarted = true;
+            },
+          }),
+          60000,
+        );
       } catch {
         outcome = {
           status: dispatchStarted ? 'unknown' : 'failed',
           detail: dispatchStarted
             ? 'Could not confirm the result. Do not retry; inspect the saved request and server.'
-            : 'Ban verification failed or the ban changed; no action was sent.',
+            : 'Pre-dispatch checks failed or timed out; no action was sent.',
         };
       }
+      // Promise timeouts alone do not cancel work. Cooperating executors must
+      // check this signal after every preflight await and immediately before send.
+      controller.abort();
       result = (await escalationBound(
         this.options.store.transition(id, 'processing', {
           status: outcome.status,

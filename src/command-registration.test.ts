@@ -12,6 +12,7 @@ import type { InGameCommandDefinition } from './ingame/router.js';
 // Discovery below makes a newly added factory fail until it is wired and represented here.
 const discordFactories: Record<string, string[]> = {
   createAutoModCommand: ['automod'],
+  createEscalationResolveCommand: ['escalationresolve'],
   createAdminActionsCommand: ['adminactions'],
   createBanCommand: ['ban'],
   createKickCommand: ['kick'],
