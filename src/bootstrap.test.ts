@@ -530,6 +530,37 @@ describe('production composition with external I/O stubbed', () => {
     expect(send).not.toHaveBeenCalled();
     expect(reply).toHaveBeenLastCalledWith({ content: 'Limit reached', components: [] });
   });
+  it('serves /lookupplayer from the runtime PlayFab service and clears it on shutdown', async () => {
+    const { app, config } = setup();
+    await app.start();
+    const runtime = app.services!;
+    const lookupPlayer = vi.spyOn(runtime.playfab, 'lookupPlayer').mockResolvedValue(null);
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const role = '100000000000000009';
+    const ctx = {
+      config: {
+        ...config,
+        discord: {
+          ...config.discord,
+          roles: [{ name: 'Owner', ids: [role], commands: ['*'], receiveMentions: false }],
+        },
+      },
+      logger,
+      reply,
+      interaction: {
+        user: { id: '100000000000000003' },
+        member: { roles: [role] },
+        options: { getString: (name: string) => (name === 'player' ? 'AABBCCDDEEFF0011' : null) },
+      },
+    } as unknown as CommandContext;
+    await runtime.discord.registry.get('lookupplayer')!.execute(ctx);
+    expect(lookupPlayer).toHaveBeenCalledWith('AABBCCDDEEFF0011');
+    expect(reply).toHaveBeenLastCalledWith('Player not found in PlayFab.');
+    await app.stop();
+    await commandHooks.lookupPlayerCommand.execute(ctx);
+    expect(reply).toHaveBeenLastCalledWith('Player lookup is not available.');
+    expect(lookupPlayer).toHaveBeenCalledOnce();
+  });
   it('routes joins and leaves to the configured activity and wanted channels', async () => {
     const history = vi
       .fn<activity.BanHistoryProvider>()

@@ -21,6 +21,7 @@ import {
   setDefaultKillstreaksSource,
   setDefaultModerationDeps,
   setDefaultModerationAuditSink,
+  setDefaultLookupPlayerService,
   createDiscordModerationAuditSink,
 } from './discord/commands/index.js';
 import {
@@ -535,6 +536,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       setDefaultAdminService(admins);
       setDefaultKillstreaksSource(killstreaks);
       setDefaultWhitelistService(whitelist);
+      setDefaultLookupPlayerService(playfab);
       setDefaultWarnCommandOptions(warnOptions);
       setDefaultAutoModService(automod);
       setDefaultModerationDeps({
@@ -552,6 +554,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         setDefaultModerationDeps({});
         setDefaultModerationAuditSink(undefined);
         setDefaultWhitelistService(undefined);
+        setDefaultLookupPlayerService(undefined);
         setDefaultKillstreaksSource(undefined);
         setDefaultAdminService(undefined);
         setDefaultRconAuditSink(undefined);
