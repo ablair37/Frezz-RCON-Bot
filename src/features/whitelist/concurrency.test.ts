@@ -203,6 +203,56 @@ describe('whitelist decisions across asynchronous changes', () => {
     expect(h.manager.send).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [B, 'kicked'],
+    [A, 'whitelisted'],
+  ] as const)(
+    'waits for a slow write before rechecking a login (write adds %s)',
+    async (added, expected) => {
+      const h = harness();
+      h.service.start();
+      const original = h.store.add.bind(h.store);
+      const write = deferred<void>();
+      vi.spyOn(h.store, 'add').mockImplementationOnce(async (...args) => {
+        await write.promise;
+        return original(...args);
+      });
+      const get = vi.spyOn(h.store, 'get');
+      const adding = h.service.addPlayer('eu', added);
+      const task = h.service.handleLogin(h.login);
+      // Let the login read finish and any immediate retries run while the write is still held.
+      for (let i = 0; i < 20; i += 1) await Promise.resolve();
+      await new Promise((done) => setTimeout(done, 0));
+      write.resolve();
+      await adding;
+      expect((await task).action).toBe(expected);
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(h.manager.send).toHaveBeenCalledTimes(expected === 'kicked' ? 1 : 0);
+      h.service.stop();
+    },
+  );
+
+  it('does not recheck a login after stop while it waits for a slow write', async () => {
+    const h = harness();
+    h.service.start();
+    const original = h.store.add.bind(h.store);
+    const write = deferred<void>();
+    vi.spyOn(h.store, 'add').mockImplementationOnce(async (...args) => {
+      await write.promise;
+      return original(...args);
+    });
+    const get = vi.spyOn(h.store, 'get');
+    const adding = h.service.addPlayer('eu', B);
+    const task = h.service.handleLogin(h.login);
+    await new Promise((done) => setTimeout(done, 0));
+    h.service.stop();
+    write.resolve();
+    await adding;
+    expect((await task).action).toBe('ignored');
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(h.manager.send).not.toHaveBeenCalled();
+  });
+
   it('reports only players actually checked when a batch stops early', async () => {
     const h = harness();
     const first = deferred<string>();
