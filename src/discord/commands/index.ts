@@ -5,6 +5,7 @@ import { automodCommand } from '../../features/automod/commands.js';
 import { addAdminCommand } from './addadmin.js';
 import { createWarnCommands } from '../../features/warns/commands.js';
 import { whitelistCommand } from '../../features/whitelist/command.js';
+import { profileCommand } from '../../features/profile/command.js';
 import { killstreaksCommand } from './killstreaks.js';
 import { adminActionsCommand } from '../../features/stats/index.js';
 import { adminsCommand } from './admins.js';
@@ -17,6 +18,7 @@ import {
   pingCommand,
   playersCommand,
   serverCommand,
+  statsCommand,
 } from './info/index.js';
 import { linkCommand } from './link.js';
 import {
@@ -107,11 +109,13 @@ export const commands: readonly SlashCommand[] = [
   globalAddAdminCommand,
   globalRemoveAdminCommand,
   linkCommand,
+  profileCommand,
   playersCommand,
   serverCommand,
   chatlogCommand,
   infoCommand,
   pingCommand,
+  statsCommand,
   rconCommand,
   banCommand,
   kickCommand,
