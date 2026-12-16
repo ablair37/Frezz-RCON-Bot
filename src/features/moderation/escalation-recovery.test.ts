@@ -54,6 +54,7 @@ describe('owner escalation reconciliation', () => {
     );
     expect(h.reply).toHaveBeenCalledWith(expect.stringContaining('No RCON command'));
     expect(h.command.visibility).toBe('ephemeral');
+    expect(h.command.data.default_member_permissions).toBe('0');
   });
   it.each(['non-owner', 'unset-owner', 'wrong-guild'])(
     'rejects %s before reading or changing requests',
@@ -82,11 +83,42 @@ describe('owner escalation reconciliation', () => {
   });
   it('lists IDs for old requests whose message buttons are gone', async () => {
     const h = harness({ action: 'list' });
-    h.store.list.mockResolvedValue([{ id: ID, status: 'unknown' }]);
+    h.store.list.mockResolvedValue([
+      {
+        id: ID,
+        status: 'unknown',
+        serverId: 'eu',
+        playerId: 'AABBCCDDEEFF0011',
+        banId: '123456789012345678901234',
+        date: new Date(NOW.getTime() - 300000),
+      },
+    ]);
     await h.command.execute(h.ctx);
     expect(h.store.list).toHaveBeenCalledWith(NOW);
     expect(h.reply).toHaveBeenCalledWith(expect.stringContaining(ID));
+    expect(h.reply).toHaveBeenCalledWith(expect.stringContaining('eu'));
+    expect(h.reply).toHaveBeenCalledWith(expect.stringContaining('AABBCCDDEEFF0011'));
+    expect(h.reply).toHaveBeenCalledWith(expect.stringContaining('123456789012345678901234'));
+    expect(h.reply).toHaveBeenCalledWith(expect.stringContaining('5m'));
     expect(h.store.resolve).not.toHaveBeenCalled();
+  });
+  it('bounds and escapes recovery listings with long server names', async () => {
+    const h = harness({ action: 'list' });
+    h.store.list.mockResolvedValue(
+      Array.from({ length: 20 }, () => ({
+        id: ID,
+        status: 'processing',
+        serverId: '@everyone **' + 'x'.repeat(300),
+        playerId: 'AABBCCDDEEFF0011',
+        banId: '123456789012345678901234',
+        date: NOW,
+      })),
+    );
+    await h.command.execute(h.ctx);
+    const reply = h.reply.mock.calls[0]?.[0] as string;
+    expect(reply.length).toBeLessThanOrEqual(2000);
+    expect(reply).not.toContain('@everyone');
+    expect(reply).toContain('additional requests');
   });
   it('reports a lost race without claiming resolution', async () => {
     const h = harness();

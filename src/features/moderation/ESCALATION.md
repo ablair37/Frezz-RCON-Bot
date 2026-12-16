@@ -35,8 +35,8 @@ Tests use real policy and punishment services with in-memory persistence and syn
 
 After manually inspecting the server banlist, policy admission and canonical punishment audit, the configured bot owner (`discord.ownerId`, falling back to `OWNER_DISCORD_ID`) can use:
 
-- `/escalationresolve list`: privately list up to 20 active unknown/stale processing request UUIDs, oldest first. This includes legacy requests whose message buttons are gone.
-- `/escalationresolve resolve request:<UUID> confirm:RESOLVE note:<inspection and reconciliation details>`: atomically mark an eligible request resolved/inactive, retaining the original outcome/reviewer and recording the owner's identity, timestamp and note. It sends no RCON command and never replays a punishment. Other users, including wildcard-role holders, cannot use it.
+- `/escalationresolve list`: privately list active unknown/stale processing request UUIDs with server, player ID, ban ID and age, oldest first. Up to 20 records are fetched; displayed rows fit one Discord message. Resolve inspected rows and list again to reveal more. This includes legacy requests whose message buttons are gone.
+- `/escalationresolve resolve request:<UUID> confirm:RESOLVE note:<inspection and reconciliation details>`: atomically mark an eligible request resolved/inactive, retaining the original outcome/reviewer and recording the owner's identity, timestamp and note. It sends no RCON command and never replays a punishment. Other users, including wildcard-role holders, cannot use it. Like `/rcon`, the command defaults to no member permissions; a non-administrator owner needs an explicit Discord integration permission grant.
 
 New processing claims record `processingAt`; recovery waits at least two minutes from that timestamp. Legacy processing rows without it use the request date. Pending and completed decisions are not eligible. A concurrent final transition and resolution cannot both win. Existing Discord messages are not rewritten by this command; their controls reject further decisions against the saved terminal state. If persistence times out, re-read the list and saved record before retrying.
 

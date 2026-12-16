@@ -1,5 +1,5 @@
 import { SlashCommandBuilder } from 'discord.js';
-import { resolveOwnerDiscordId } from '../../discord/commands/owner/shared.js';
+import { escapeDiscordText, resolveOwnerDiscordId } from '../../discord/commands/owner/shared.js';
 import type { SlashCommand } from '../../discord/commands/types.js';
 import { EscalationModel, type EscalationRequest } from './escalation-store.js';
 import { escalationBound, type EscalationActor } from './escalation.js';
@@ -60,6 +60,7 @@ export function createEscalationResolveCommand(
   return {
     data: new SlashCommandBuilder()
       .setName('escalationresolve')
+      .setDefaultMemberPermissions(0)
       .setDescription('Owner: reconcile stuck escalation requests after manual inspection')
       .addSubcommand((c) => c.setName('list').setDescription('List up to 20 stuck request IDs'))
       .addSubcommand((c) =>
@@ -99,12 +100,23 @@ export function createEscalationResolveCommand(
       }
       try {
         if (ctx.interaction.options.getSubcommand() === 'list') {
-          const rows = await escalationBound(store.list(now()));
-          await ctx.reply(
-            rows.length
-              ? 'Stuck requests (up to 20):\n' + rows.map((r) => `${r.id} — ${r.status}`).join('\n')
-              : 'No stuck requests found.',
-          );
+          const timestamp = now();
+          const rows = await escalationBound(store.list(timestamp));
+          let content = rows.length ? 'Stuck requests (oldest first):' : 'No stuck requests found.';
+          for (const row of rows) {
+            const text = (value: string, limit: number) => escapeDiscordText(value).slice(0, limit);
+            const minutes = Math.max(
+              0,
+              Math.floor((timestamp.getTime() - row.date.getTime()) / 60000),
+            );
+            const entry = `\n${text(row.id, 36)} — ${row.status}\nServer: ${text(row.serverId, 48)}; player: ${text(row.playerId, 32)}; ban: ${text(row.banId, 24)}; age: ${Number.isFinite(minutes) ? minutes : '?'}m`;
+            if (content.length + entry.length > 1800) {
+              content += '\nResolve inspected rows, then list again for additional requests.';
+              break;
+            }
+            content += entry;
+          }
+          await ctx.reply(content);
           return;
         }
         const id = ctx.interaction.options.getString('request')?.trim() ?? '';
