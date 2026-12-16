@@ -24,6 +24,7 @@ Interactive reports use bot-authored channel messages because ordinary incoming 
 - Expiry returns the rows atomically changed from pending, then updates both messages. This also runs before a replacement request is created. Clicking an already-expired request retries the message update without changing its saved state. There is no background expiry sweep; expiry is processed when a request is reviewed or replaced.
 - Approval passes through the existing policy with the approving Discord identity, explicit override confirmation, reason and request UUID. The punishment record uses the same UUID; the policy audit and punishment attribution remain linked.
 - Like the old bot's local `Rcon.banUser`, extension sends `ban` directly. It **never sends an automatic unban first**. If the server rejects in-place extension, the request reports failure; it does not fall back to the old global-ban unban/reban sequence. Confirm in-place extension and banlist response variants against a test Mordhau server before enabling this feature live.
+- The ban acknowledgement must satisfy the shared in-game success rule (`processed successfully`). `Command not processed successfully` is an explicit rejection; bare `OK` and other unrecognized replies are uncertain even if a later banlist would match. Pre-dispatch policy, latest-action and echo-registration errors are `failed`/inactive. Authorization is bounded; the outer deadline aborts preflight work so late authorization cannot send a ban.
 - Rejected responses do not count as success. Timeout, uncertain readback or audit failure after application produces `unknown`, retains the active request and prevents automatic retry. A crashed `processing` request likewise remains active. An operator must inspect the server, policy admission and canonical audit, reconcile them, and then explicitly resolve the stored request; there is no unattended recovery sweep here.
 - Local finite bans only: permanent bans cannot be lengthened; expired/superseded reports cannot be escalated. GLOBAL fan-out escalation is outside this flow and must use the separately reviewed global-punishment pipeline.
 - Expected-echo registrations can be cancelled by handle. Explicit rejection cancels its own expectation without removing another operation's expectation. Uncertain dispatch/readback retains the one-shot expectation until its normal TTL to suppress a late broadcast without creating another RCON-attributed punishment row.
@@ -74,5 +75,16 @@ Regression tests cover held creates, held/lost notification acknowledgements, la
 responses, cleanup failures, a fresh service after restart, and concurrent approval. The smoke
 suite additionally checks the conditional writes and cleanup acknowledgements against a
 local disposable MongoDB. No live game or Discord server is used.
+
+## Manual recovery
+
+After manually inspecting the server banlist, policy admission and canonical punishment audit, the configured bot owner (`discord.ownerId`, falling back to `OWNER_DISCORD_ID`) can use:
+
+- `/escalationresolve list`: privately list active unknown/stale processing request UUIDs with server, player ID, ban ID and age, oldest first. Up to 20 records are fetched; displayed rows fit one Discord message. Resolve inspected rows and list again to reveal more. This includes legacy requests whose message buttons are gone.
+- `/escalationresolve resolve request:<UUID> confirm:RESOLVE note:<inspection and reconciliation details>`: atomically mark an eligible request resolved/inactive, retaining the original outcome/reviewer and recording the owner's identity, timestamp and note. It sends no RCON command and never replays a punishment. Other users, including wildcard-role holders, cannot use it. Like `/rcon`, the command defaults to no member permissions; a non-administrator owner needs an explicit Discord integration permission grant.
+
+New processing claims record `processingAt`; recovery waits at least two minutes from that timestamp. Legacy processing rows without it use the request date. Pending and completed decisions are not eligible. A concurrent final transition and resolution cannot both win. Existing Discord messages are not rewritten by this command; their controls reject further decisions against the saved terminal state. If persistence times out, re-read the list and saved record before retrying.
+
+Delivery orphan recovery is handled separately by `/escalationdelivery`, described above. Pending requests without notifications are outside `/escalationresolve`. Keep escalation disabled on real servers until the required review and deployment smoke checks are complete.
 
 Codex Banhammer (Adam's agent)

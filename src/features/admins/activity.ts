@@ -1,6 +1,7 @@
 import type { Logger } from 'pino';
 import type {
   ServerAdminListDiffEvent,
+  ServerAdminListRecoveredEvent,
   ServerLoginEvent,
   ServerLogoutEvent,
   ServerManager,
@@ -496,15 +497,26 @@ export class AdminActivityTracker {
       });
     };
 
+    const onAdminListRecovered = (payload: ServerAdminListRecoveredEvent): void => {
+      void this.reconcileServer(payload.serverId, manager).catch((error: unknown) => {
+        this.logger?.error(
+          { err: error, serverId: payload.serverId },
+          'Failed to reconcile admin activity sessions after admin list recovery',
+        );
+      });
+    };
+
     manager.on('login', onLogin);
     manager.on('logout', onLogout);
     manager.on('adminListDiff', onAdminListDiff);
+    manager.on('adminListRecovered', onAdminListRecovered);
     manager.on('stateChange', onStateChange);
 
     return () => {
       manager.off('login', onLogin);
       manager.off('logout', onLogout);
       manager.off('adminListDiff', onAdminListDiff);
+      manager.off('adminListRecovered', onAdminListRecovered);
       manager.off('stateChange', onStateChange);
     };
   }

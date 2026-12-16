@@ -10,7 +10,8 @@ export type EscalationStatus =
   | 'denied'
   | 'failed'
   | 'unknown'
-  | 'expired';
+  | 'expired'
+  | 'resolved';
 export interface MessageLocation {
   channelId: string;
   messageId: string;
@@ -35,6 +36,11 @@ export interface EscalationRequest {
   deliveryDeadline?: Date;
   deliveryFailed?: boolean;
   deliveryNeedsUpdate?: boolean;
+  processingAt?: Date;
+  resolvedAt?: Date;
+  resolvedById?: string;
+  resolvedByName?: string;
+  resolutionReason?: string;
   reviewerId?: string;
   reviewerName?: string;
   denialReason?: string;
@@ -84,6 +90,7 @@ const schema = new Schema<EscalationRequest>(
         'failed',
         'unknown',
         'expired',
+        'resolved',
       ],
       required: true,
     },
@@ -93,6 +100,11 @@ const schema = new Schema<EscalationRequest>(
     deliveryDeadline: Date,
     deliveryFailed: Boolean,
     deliveryNeedsUpdate: Boolean,
+    processingAt: Date,
+    resolvedAt: Date,
+    resolvedById: String,
+    resolvedByName: String,
+    resolutionReason: { type: String, maxlength: 1000 },
     reviewerId: String,
     reviewerName: String,
     denialReason: { type: String, maxlength: 1000 },
