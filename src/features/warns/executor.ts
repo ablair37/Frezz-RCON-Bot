@@ -1,3 +1,4 @@
+import { sanitizeRconFreeText } from '../../rcon/text.js';
 import type { ServerConfig } from '../../config/index.js';
 import type { PunishmentService } from '../moderation/service.js';
 import { bounded, WarnValidationError } from './service.js';
@@ -5,11 +6,7 @@ import type { WarnExecutor } from './types.js';
 
 /** Mordhau accepts trailing free text; remove command delimiters before interpolation. */
 export function safeWarnRconText(value: string): string {
-  return value
-    .replace(/[\p{Cc};"\\]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 500);
+  return sanitizeRconFreeText(value, 500);
 }
 
 export interface WarnExecutorOptions {

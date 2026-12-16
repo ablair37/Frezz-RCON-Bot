@@ -39,3 +39,5 @@ export {
   type NewInfraction,
   type WordListStore,
 } from './store.js';
+
+export { automodCommand, createAutoModCommand, setDefaultAutoModService } from './commands.js';

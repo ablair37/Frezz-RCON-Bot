@@ -207,6 +207,7 @@ describe('admin management slash command registration', () => {
       'addadmin',
       'adminactions',
       'admins',
+      'automod',
       'ban',
       'banned',
       'chatlog',

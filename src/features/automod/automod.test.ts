@@ -192,6 +192,7 @@ function setup(
     now?: () => number;
     isLiveAdmin?: (serverId: string, playFabId: string) => boolean | null;
     punishments?: AutoModPunishments;
+    config?: AutoModConfig;
   } = {},
 ) {
   const emitter = new EventEmitter<ServerManagerEvents>();
@@ -211,7 +212,7 @@ function setup(
     },
   }) as unknown as AutoModManager;
   const service = new AutoModService({
-    config,
+    config: opts.config ?? config,
     manager,
     words,
     infractions,
@@ -325,6 +326,42 @@ function deferred<T>() {
 }
 
 describe('AutoModService', () => {
+  it.each(['message', 'kick', 'ban'] as const)(
+    'removes RCON delimiters from %s text',
+    async (action) => {
+      const t = setup({
+        config: {
+          ...config,
+          automod: {
+            ...config.automod,
+            thresholds: [
+              { at: 1, action, message: 'Watch;quit|say "hi"\\next', durationMinutes: 5 },
+            ],
+          },
+        },
+      });
+      await t.service.start();
+      t.emitter.emit('chat', {
+        serverId: 'eu1',
+        serverName: 'EU 1',
+        event: {
+          type: 'chat',
+          playFabId: PF,
+          name: 'Bob;quit|"x"\\y',
+          message: 'badword',
+          channel: 'ALL',
+          raw: '',
+        },
+      });
+      await t.service.flush();
+      expect(t.sent).toHaveLength(1);
+      expect(t.sent[0]!.command).not.toMatch(/[;|"\\]/);
+      expect(t.sent[0]!.command).toContain('Watch quit say hi next');
+      if (action === 'message') expect(t.sent[0]!.command).toContain('Bob quit x y');
+      await t.service.stop();
+    },
+  );
+
   it('escalates through the ladder as infractions add up', async () => {
     const t = setup();
     await t.service.start();

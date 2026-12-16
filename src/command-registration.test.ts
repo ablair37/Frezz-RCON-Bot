@@ -11,6 +11,7 @@ import type { InGameCommandDefinition } from './ingame/router.js';
 // This maps exported factories to their public commands, not a second command registry.
 // Discovery below makes a newly added factory fail until it is wired and represented here.
 const discordFactories: Record<string, string[]> = {
+  createAutoModCommand: ['automod'],
   createAdminActionsCommand: ['adminactions'],
   createBanCommand: ['ban'],
   createKickCommand: ['kick'],

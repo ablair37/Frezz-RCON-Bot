@@ -12,6 +12,7 @@ import { parseConfig } from './config/index.js';
 import { createDiscordBot } from './discord/client.js';
 import * as commandHooks from './discord/commands/index.js';
 import * as whitelistHooks from './features/whitelist/index.js';
+import { createAutoModCommand } from './features/automod/commands.js';
 import * as adminStores from './features/admins/stores.js';
 import { createInMemoryAdminActivityStore } from './features/admins/fixtures/in-memory-stores.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
@@ -122,6 +123,86 @@ function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) =
 }
 
 describe('production composition with external I/O stubbed', () => {
+  it('shares live AutoMod word edits and clears the command hook on shutdown', async () => {
+    const words = new Set<string>();
+    const { app } = setup();
+    vi.mocked(MongoWordListStore.prototype.list).mockImplementation(() =>
+      Promise.resolve([...words]),
+    );
+    vi.spyOn(MongoWordListStore.prototype, 'add').mockImplementation((word) => {
+      const had = words.has(word);
+      words.add(word);
+      return Promise.resolve(!had);
+    });
+    vi.spyOn(MongoWordListStore.prototype, 'remove').mockImplementation((word) =>
+      Promise.resolve(words.delete(word)),
+    );
+    await app.start();
+    const runtime = app.services!;
+    const reply = vi.fn().mockResolvedValue(undefined);
+    let action = 'add';
+    const ctx = {
+      reply,
+      logger,
+      interaction: {
+        user: { id: '100000000000000003' },
+        options: {
+          getSubcommand: () => action,
+          getString: () => 'badword',
+        },
+      },
+    } as unknown as CommandContext;
+    const command = runtime.discord.registry.get('automod')!;
+    expect(runtime.automod.check('badword')).toEqual([]);
+    await command.execute(ctx);
+    expect(runtime.automod.check('badword')).toEqual(['badword']);
+    action = 'remove';
+    await command.execute(ctx);
+    expect(runtime.automod.check('badword')).toEqual([]);
+    await app.stop();
+    await createAutoModCommand().execute(ctx);
+    expect(reply).toHaveBeenLastCalledWith('AutoMod management is not available.');
+  });
+
+  it('escapes masked links in AutoMod alert names and failure details', async () => {
+    vi.spyOn(MongoInfractionStore.prototype, 'countActive').mockResolvedValue(0);
+    vi.spyOn(MongoInfractionStore.prototype, 'record').mockResolvedValue();
+    const { app, config } = setup();
+    config.servers[0]!.automod = true;
+    config.servers[0]!.logChannels.automod = '100000000000000004';
+    config.automod.adminsBypass = false;
+    config.automod.thresholds = [{ at: 1, action: 'message' }];
+    vi.mocked(MongoWordListStore.prototype.list).mockResolvedValue(['badword']);
+    await app.start();
+    const runtime = app.services!;
+    const send = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(runtime.discord.client.channels, 'fetch').mockResolvedValue({
+      isSendable: () => true,
+      send,
+    } as never);
+    const link = '[Free Nitro](https://evil.example)';
+    vi.spyOn(runtime.manager, 'send').mockRejectedValue(new Error(link));
+    runtime.manager.emit('chat', {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      event: {
+        type: 'chat',
+        playFabId: 'AABBCCDDEEFF0011',
+        name: link,
+        message: 'badword',
+        channel: 'ALL',
+        raw: '',
+      },
+    });
+    await runtime.automod.flush();
+    expect(send).toHaveBeenCalledOnce();
+    const payload = send.mock.calls[0]![0] as { content: string; allowedMentions: object };
+    expect(payload.content.match(/Free Nitro/g)).toHaveLength(2);
+    expect(payload.content).not.toContain(link);
+    expect(payload.content).not.toContain('](');
+    expect(payload.allowedMentions).toEqual({ parse: [] });
+  });
+
   it('drains an in-flight warning before closing MongoDB', async () => {
     vi.spyOn(PunishmentService.prototype, 'recordPunishment').mockResolvedValue({} as never);
     vi.spyOn(MongoWarnStore.prototype, 'countActive').mockResolvedValue(0);

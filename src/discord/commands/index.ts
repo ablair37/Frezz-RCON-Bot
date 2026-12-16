@@ -1,3 +1,4 @@
+import { automodCommand } from '../../features/automod/commands.js';
 import { addAdminCommand } from './addadmin.js';
 import { createWarnCommands } from '../../features/warns/commands.js';
 import { whitelistCommand } from '../../features/whitelist/command.js';
@@ -89,6 +90,7 @@ export type {
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
 export const commands: readonly SlashCommand[] = [
   ...createWarnCommands(),
+  automodCommand,
   killstreaksCommand,
   whitelistCommand,
   ...historyCommands,

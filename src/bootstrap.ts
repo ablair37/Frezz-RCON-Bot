@@ -1,3 +1,4 @@
+import { escapeDiscordText } from './features/moderation/report.js';
 import { escapeMarkdown } from 'discord.js';
 import type { Logger } from 'pino';
 import type { AppConfig } from './config/index.js';
@@ -16,6 +17,7 @@ import {
 } from './discord/commands/index.js';
 import {
   AutoModService,
+  setDefaultAutoModService,
   MongoWordListStore,
   MongoInfractionStore,
 } from './features/automod/index.js';
@@ -289,7 +291,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     alertSink: async (alert) => {
       await sendChannelMessage(discord.client, alert.channelId, {
         content:
-          `AutoMod ${alert.kind}: ${escapeMarkdown(alert.playerName)} (${alert.playFabId})\n${alert.action ?? 'No action'}: ${alert.outcome}\n${escapeMarkdown(alert.detail ?? alert.matchedWords.join(', '))}`.slice(
+          `AutoMod ${alert.kind}: ${escapeDiscordText(alert.playerName)} (${alert.playFabId})\n${alert.action ?? 'No action'}: ${alert.outcome}\n${escapeDiscordText(alert.detail ?? alert.matchedWords.join(', '))}`.slice(
             0,
             2000,
           ),
@@ -372,6 +374,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       setDefaultKillstreaksSource(killstreaks);
       setDefaultWhitelistService(whitelist);
       setDefaultWarnCommandOptions(warnOptions);
+      setDefaultAutoModService(automod);
       setDefaultModerationDeps({
         manager,
         punishments: commandPunishments,
@@ -381,6 +384,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       });
       return () => {
         setDefaultWarnCommandOptions(undefined);
+        setDefaultAutoModService(undefined);
         setDefaultModerationDeps({});
         setDefaultModerationAuditSink(undefined);
         setDefaultWhitelistService(undefined);

@@ -12,7 +12,7 @@ const action: WarnAction = {
   action: 'ban',
   durationMinutes: 0,
   message: 'warning',
-  reason: 'reason; quit\n"command"',
+  reason: 'reason; quit|\n"command"\\',
 };
 function ports() {
   const send = vi

@@ -11,9 +11,15 @@ Discord moderation and admin stats are included in the default registry. Feature
 existing per-server flags and channel settings. Warnings share one service across Discord and
 in-game commands; AutoMod loads its database word list and listens to enabled servers' chat/login events.
 
-Warning reports use `logChannels.warns`, AutoMod alerts use `logChannels.automod`, and both use
-the shared punishment audit service. Stats use the canonical identity/audit service. Enable the
-new commands through the normal Discord role and in-game allow-lists.
+Warning reports are sent directly to `logChannels.warns` and AutoMod alerts directly to
+`logChannels.automod`. Punishment rows are recorded through the shared punishment service.
+Stats use the canonical identity/audit service. Enable the new commands through the normal
+Discord role and in-game allow-lists.
+
+The shared word list is editable through `/automod list`, `/automod add word:...` and
+`/automod remove word:...`; list accepts an optional `page`. Edits reload the live matcher.
+Grant `automod` (or `*`) to a Discord role without a `servers` restriction, since edits apply
+to every server. Replies are ephemeral. Entries support a trailing `*` for prefix matching.
 
 Global punishment reconciliation remains in #84/#47. Until that service lands, AutoMod retains
 its reviewed local fallback for global ladder steps. Warning global steps use the warning

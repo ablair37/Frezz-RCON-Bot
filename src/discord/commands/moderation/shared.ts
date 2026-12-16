@@ -1,4 +1,6 @@
-import { escapeMarkdown, SlashCommandBuilder } from 'discord.js';
+import { sanitizeRconFreeText } from '../../../rcon/text.js';
+import { escapeDiscordText } from '../../../features/moderation/report.js';
+import { SlashCommandBuilder } from 'discord.js';
 import { randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
 import type { ServerConfig } from '../../../config/index.js';
@@ -159,19 +161,12 @@ export function isModerationFailureResponse(response: string): boolean {
 
 /** One-line RCON-safe text: control characters and NULs become spaces, whitespace collapsed. */
 export function sanitizeRconText(value: string | null | undefined, maxLength: number): string {
-  let cleaned = '';
-  for (const char of value ?? '') {
-    const code = char.codePointAt(0) ?? 0;
-    cleaned += code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f) ? ' ' : char;
-  }
-  return cleaned.replace(/\s+/g, ' ').trim().slice(0, maxLength).trim();
+  return sanitizeRconFreeText(value, maxLength);
 }
 
 /** Discord-safe one-line text. */
 export function safeText(value: string): string {
-  return escapeMarkdown(value.replace(/\s+/g, ' ').trim())
-    .replace(/@(everyone|here)\b/gi, '@​$1')
-    .replace(/<(@[!&]?\d+)>/g, '<​$1>');
+  return escapeDiscordText(value.replace(/\s+/g, ' ').trim());
 }
 
 export function formatMinutes(minutes: number): string {

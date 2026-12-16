@@ -1,3 +1,4 @@
+import { sanitizeRconFreeText as rconText } from '../../rcon/text.js';
 import type { Logger } from 'pino';
 import type {
   ExpectedEchoInput,
@@ -123,16 +124,6 @@ function isFailureReply(reply: string): boolean {
   return (
     trimmed.length > 0 && !/processed\s+successfully/i.test(trimmed) && FAILURE_RE.test(trimmed)
   );
-}
-
-/** One-line RCON-safe text. */
-function rconText(value: string, max: number): string {
-  let cleaned = '';
-  for (const char of value) {
-    const code = char.codePointAt(0) ?? 0;
-    cleaned += code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f) ? ' ' : char;
-  }
-  return cleaned.replace(/\s+/g, ' ').trim().slice(0, max).trim();
 }
 
 /** Alert outcome for a global fan-out: all, some or none of the attempted servers succeeded. */
