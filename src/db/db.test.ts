@@ -847,3 +847,9 @@ describe('PlayerLinkModel & LinkCodeModel', () => {
     expect(hasIndex(LinkCodeModel, { expiresAt: 1 }, { expireAfterSeconds: 0 })).toBe(true);
   });
 });
+
+it('indexes open admin-activity recovery without omitting missing endedAt values', () => {
+  expect(hasIndex(AdminActivityModel, { endedAt: 1 })).toBe(true);
+  const index = getIndexes(AdminActivityModel).find(([keys]) => keys.endedAt === 1);
+  expect(index?.[1].sparse).not.toBe(true);
+});

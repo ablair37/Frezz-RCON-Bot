@@ -16,6 +16,8 @@ export interface TeleportLocation {
   aliases: string[];
   /** Lowercased trimmed aliases for case-insensitive lookups. */
   aliasKeys: string[];
+  /** Shared per-map namespace for names and aliases, protected by a unique multikey index. */
+  lookupKeys: string[];
   coordinates: Coordinates;
   updatedAt: Date;
 }
@@ -46,11 +48,13 @@ const teleportSchema = new Schema<TeleportLocation>(
     nameKey: { type: String, required: true, trim: true, minlength: 1 },
     aliases: { type: [String], default: [] },
     aliasKeys: { type: [String], default: [] },
+    lookupKeys: { type: [String], default: [] },
     coordinates: { type: coordinatesSchema, required: true },
     updatedAt: { type: Date, required: true, default: () => new Date() },
   },
   {
     collection: 'teleports',
+    autoIndex: false,
     versionKey: false,
   },
 );
@@ -69,6 +73,14 @@ function normalizeAliases(raw: readonly unknown[]): { aliases: string[]; aliasKe
 }
 
 function normalizeUpdateTarget(target: Record<string, unknown>): void {
+  if ('name' in target || 'aliases' in target) {
+    if (typeof target.name !== 'string' || !Array.isArray(target.aliases)) {
+      throw new Error('Teleport namespace updates require both name and aliases.');
+    }
+    target.lookupKeys = [
+      ...new Set([normalizeKey(target.name), ...normalizeAliases(target.aliases).aliasKeys]),
+    ];
+  }
   if (typeof target.map === 'string') {
     target.mapKey = normalizeKey(target.map);
   }
@@ -86,6 +98,12 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+teleportSchema.pre('save', function preserveNamespace() {
+  // Persist the complete namespace snapshot even when one field stayed unchanged.
+  for (const field of ['name', 'nameKey', 'aliases', 'aliasKeys', 'lookupKeys'])
+    this.markModified(field);
+});
+
 teleportSchema.pre('validate', function normalizeKeys() {
   if (typeof this.map === 'string' && this.map.trim().length > 0) {
     this.mapKey = normalizeKey(this.map);
@@ -98,6 +116,7 @@ teleportSchema.pre('validate', function normalizeKeys() {
     this.aliases = aliases;
     this.aliasKeys = aliasKeys;
   }
+  this.lookupKeys = [...new Set([this.nameKey, ...this.aliasKeys])];
 });
 
 function normalizeQueryUpdate(this: Query<unknown, TeleportLocation>): void {
@@ -108,18 +127,7 @@ function normalizeQueryUpdate(this: Query<unknown, TeleportLocation>): void {
 
   const setObj = isPlainRecord(update.$set) ? update.$set : undefined;
 
-  // Normalize top-level fields only when not overridden by $set to avoid conflicting paths.
-  if (typeof update.map === 'string' && !(setObj && 'map' in setObj)) {
-    update.mapKey = normalizeKey(update.map);
-  }
-  if (typeof update.name === 'string' && !(setObj && 'name' in setObj)) {
-    update.nameKey = normalizeKey(update.name);
-  }
-  if (Array.isArray(update.aliases) && !(setObj && 'aliases' in setObj)) {
-    const { aliases, aliasKeys } = normalizeAliases(update.aliases);
-    update.aliases = aliases;
-    update.aliasKeys = aliasKeys;
-  }
+  normalizeUpdateTarget(update);
 
   if (setObj) {
     normalizeUpdateTarget(setObj);
@@ -135,6 +143,7 @@ teleportSchema.pre(['updateOne', 'findOneAndUpdate', 'updateMany'], normalizeQue
 
 teleportSchema.index({ mapKey: 1, nameKey: 1 }, { unique: true });
 teleportSchema.index({ mapKey: 1, aliasKeys: 1 });
+teleportSchema.index({ mapKey: 1, lookupKeys: 1 }, { unique: true });
 
 export const TeleportModel: Model<TeleportLocation> =
   (mongoose.models.TeleportLocation as Model<TeleportLocation> | undefined) ??

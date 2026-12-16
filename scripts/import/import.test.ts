@@ -474,6 +474,7 @@ describe('legacy JSON importers', () => {
         nameKey: 'tower.top',
         aliases: ['Top.1', 'TOP.1'],
         aliasKeys: ['top.1'],
+        lookupKeys: ['tower.top', 'top.1'],
         coordinates: { x: 1.5, y: 2.5, z: -3 },
         updatedAt: FIXED_DATE,
       },
@@ -491,6 +492,101 @@ describe('legacy JSON importers', () => {
     expect(directShape.records).toHaveLength(1);
     expect(directShape.records[0]?.mapKey).toBe('contraband');
     expect(directShape.records[0]?.coordinates).toEqual({ x: 1, y: 2, z: 3 });
+  });
+
+  it('catches and reports duplicate teleport names and aliases on the same map during import', async () => {
+    const mapped = mapTeleportLocationsJson(
+      {
+        maps: {
+          Contraband: {
+            locations: {
+              Gate: { aliases: ['Main'], coordinates: { x: 1, y: 2, z: 3 } },
+              ' gate ': { aliases: [], coordinates: { x: 9, y: 9, z: 9 } },
+              Spawn: { aliases: ['gate'], coordinates: { x: 4, y: 5, z: 6 } },
+              Bridge: { aliases: ['MAIN'], coordinates: { x: 7, y: 8, z: 9 } },
+              Arena: { aliases: ['Pit'], coordinates: { x: 10, y: 11, z: 12 } },
+            },
+          },
+          contraband: {
+            locations: {
+              GATE: { aliases: [], coordinates: { x: 99, y: 99, z: 99 } },
+              Tower: { aliases: ['pit'], coordinates: { x: 88, y: 88, z: 88 } },
+            },
+          },
+          Grad: {
+            locations: {
+              Gate: { aliases: ['Main'], coordinates: { x: 20, y: 21, z: 22 } },
+            },
+          },
+        },
+      },
+      FIXED_DATE,
+    );
+
+    expect(mapped.scanned).toBe(8);
+    expect(mapped.invalid).toBe(5);
+    expect(mapped.reasons).toEqual({
+      duplicate_location_alias: 3,
+      duplicate_location_name: 2,
+    });
+    expect(mapped.records.map((r) => `${r.mapKey}:${r.nameKey}`)).toEqual([
+      'contraband:gate',
+      'contraband:arena',
+      'grad:gate',
+    ]);
+
+    // Also verify runImport catches target DB duplicate-key conflicts without aborting.
+    const source: ImportSource = {
+      async *readCollection() {
+        /* unused */
+      },
+      readJsonFile(file) {
+        if (file !== 'teleportLocations.json') return Promise.resolve({ found: false });
+        return Promise.resolve({
+          found: true,
+          ok: true,
+          data: {
+            maps: {
+              Contraband: {
+                locations: {
+                  Gate: { aliases: ['Main'], coordinates: { x: 1, y: 2, z: 3 } },
+                  Spawn: { aliases: ['gate'], coordinates: { x: 4, y: 5, z: 6 } },
+                  Arena: { aliases: ['ExistingAlias'], coordinates: { x: 7, y: 8, z: 9 } },
+                },
+              },
+            },
+          },
+        });
+      },
+    };
+    const target = new MemoryTarget();
+    const origUpsert = target.teleports.upsert.bind(target.teleports);
+    target.teleports.upsert = (filter, doc) => {
+      if (doc.nameKey === 'arena') {
+        return Promise.reject(Object.assign(new Error('E11000 duplicate key'), { code: 11000 }));
+      }
+      return origUpsert(filter, doc);
+    };
+
+    const summary = await runImport(source, target, {
+      dryRun: false,
+      includeMongo: false,
+      includeJson: true,
+      now: FIXED_DATE,
+    });
+    const tpSummary = summary.sources.find((s) => s.source === 'teleportLocations.json');
+    expect(tpSummary).toEqual({
+      source: 'teleportLocations.json',
+      scanned: 3,
+      inserted: 1,
+      updated: 0,
+      skipped: 0,
+      invalid: 2,
+      reasons: {
+        duplicate_key_conflict: 1,
+        duplicate_location_alias: 1,
+      },
+    });
   });
 
   it('maps admin activity sessions and safely skips malformed entries', async () => {
@@ -979,17 +1075,21 @@ describe('Mongo target dry-run safety', () => {
 
   it('initializes all live models so unique indexes exist before upserts', async () => {
     const init = vi.fn().mockResolvedValue(undefined);
+    const createIndexes = vi.fn().mockResolvedValue(undefined);
     const model = vi.fn(() => ({
       init,
+      createIndexes,
       exists: vi.fn(),
       updateOne: vi.fn(),
     }));
-    // Minimal structural fake: live target compilation must await init() for every model.
+    // Minimal structural fake: live target compilation must await init() for every model
+    // and createIndexes() for TeleportModel (autoIndex: false).
     const fakeConnection = { models: {}, model } as unknown as Connection;
 
     await createMongoTarget(fakeConnection, { dryRun: false });
     expect(model).toHaveBeenCalledTimes(7);
     expect(init).toHaveBeenCalledTimes(7);
+    expect(createIndexes).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1128,7 +1228,7 @@ describe('CLI parsing, redaction, and formatting', () => {
     };
 
     await expect(runCli(['--help'], {}, io)).resolves.toBe(0);
-    expect(stdout.join('')).toContain('Usage: tsx scripts/import/index.ts');
+    expect(stdout.join('')).toContain('Usage: npm run import:legacy --');
 
     await expect(runCli(['--bogus'], {}, io)).resolves.toBe(2);
     expect(stderr.join('')).toContain('Unknown option');
