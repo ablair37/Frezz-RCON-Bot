@@ -281,6 +281,7 @@ describe('production composition with external I/O stubbed', () => {
     const { app } = setup();
     await app.start();
     const runtime = app.services!;
+    const stopMapVote = vi.spyOn(runtime.mapvote, 'stop');
     let release!: () => void;
     const pending = new Promise<void>((resolve) => {
       release = resolve;
@@ -303,6 +304,7 @@ describe('production composition with external I/O stubbed', () => {
     };
     runtime.manager.emit('chat', chat);
     const stopping = app.stop();
+    expect(stopMapVote).toHaveBeenCalledOnce();
     await new Promise<void>((resolve) => setImmediate(resolve));
     runtime.manager.emit('chat', chat);
     expect(handle).toHaveBeenCalledOnce();
@@ -745,6 +747,7 @@ describe('production composition with external I/O stubbed', () => {
     expect(whitelistHook).toHaveBeenLastCalledWith(runtime.whitelist);
     expect(register.mock.calls.map(([command]) => command.name).sort()).toEqual([
       'ban',
+      'cancelmapvote',
       'kick',
       'kill',
       'killstreak',
@@ -756,6 +759,7 @@ describe('production composition with external I/O stubbed', () => {
       'unban',
       'unmute',
       'unwarn',
+      'votemap',
       'warn',
     ]);
     for (const service of [

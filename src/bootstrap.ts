@@ -1,3 +1,4 @@
+import { MapVoteService } from './features/mapvote/index.js';
 import { escapeDiscordText } from './features/moderation/report.js';
 import { escapeMarkdown, MessageFlags } from 'discord.js';
 import { createEscalationHandler, createEscalationTransport } from './discord/components/index.js';
@@ -402,7 +403,9 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       });
     },
   });
+  const mapvote = new MapVoteService({ servers: config.servers, manager, logger });
   registerDefaultInGameCommands(router, {
+    mapvote,
     manager,
     killstreaks,
     moderation,
@@ -469,6 +472,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     whitelist,
     activityFeed,
     killstreaks,
+    mapvote,
     relay,
     status,
     router,
@@ -484,6 +488,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     stopCommandIntake() {
       acceptingCommands = false;
+      mapvote.stop();
       if (!intakeStopped) {
         intakeStopped = true;
         // Detaches synchronously; queued AutoMod work drains with RCON still connected.
@@ -508,6 +513,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         auditSink: createDiscordModerationAuditSink(discord.client.rest),
       });
       return () => {
+        mapvote.stop();
         setDefaultWarnCommandOptions(undefined);
         setDefaultAutoModService(undefined);
         setDefaultModerationDeps({});
@@ -521,12 +527,14 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       };
     },
     attach() {
+      mapvote.attach(manager);
       manager.on('chat', onChatCommand);
       const detachKillstreaks = killstreaks.attach(manager);
       manager.on('punishment', onPunishment);
       manager.on('serverDown', onDown);
       manager.on('serverUp', onUp);
       return () => {
+        mapvote.stop();
         manager.off('chat', onChatCommand);
         detachKillstreaks();
         manager.off('punishment', onPunishment);
