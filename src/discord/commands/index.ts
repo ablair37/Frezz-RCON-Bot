@@ -1,3 +1,4 @@
+import { announcementsCommand } from '../../features/announcements/commands.js';
 import { createTeleportCommands } from '../../features/teleport/commands.js';
 import { automodCommand } from '../../features/automod/commands.js';
 import { addAdminCommand } from './addadmin.js';
@@ -100,6 +101,7 @@ export type {
 export const commands: readonly SlashCommand[] = [
   ...createTeleportCommands(),
   ...createWarnCommands(),
+  announcementsCommand,
   automodCommand,
   killstreaksCommand,
   whitelistCommand,
