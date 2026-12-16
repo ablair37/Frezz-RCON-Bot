@@ -184,6 +184,57 @@ function baseInput(overrides: Partial<RecordPunishmentInput> = {}): RecordPunish
   };
 }
 
+describe('bot report transport', () => {
+  it('bounds a hung bot sink so report draining can finish', async () => {
+    vi.useFakeTimers();
+    try {
+      const sink = vi
+        .fn<NonNullable<PunishmentServiceOptions['reportSink']>>()
+        .mockImplementation(() => new Promise<boolean>(() => {}));
+      const h = createHarness({ reportSink: sink, webhookTimeoutMs: 25 });
+      await h.service.recordPunishment(baseInput());
+      await vi.advanceTimersByTimeAsync(25);
+      await h.service.flush();
+      expect(h.webhookCalls.map((call) => call.kind)).toEqual(['report']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('delivers filtered history through the sink without duplicating the normal webhook', async () => {
+    const sink = vi
+      .fn<NonNullable<PunishmentServiceOptions['reportSink']>>()
+      .mockResolvedValue(true);
+    const h = createHarness({ reportSink: sink });
+    const result = await h.service.recordPunishment(baseInput({ durationMinutes: 0 }));
+    await h.service.flush();
+    expect(sink).toHaveBeenCalledOnce();
+    expect(sink.mock.calls[0]![0]).toEqual(result.punishment);
+    expect(JSON.stringify(sink.mock.calls[0]![1])).toContain('No prior history.');
+    expect(h.webhookCalls.map((call) => call.kind)).toEqual(['permanentBan']);
+  });
+
+  it('supports a sink without webhook configuration and falls back after a sink failure', async () => {
+    const sink = vi
+      .fn<NonNullable<PunishmentServiceOptions['reportSink']>>()
+      .mockResolvedValue(true);
+    const h = createHarness({
+      reportSink: sink,
+      webhooks: { reportUrl: null, permanentBanUrl: null },
+    });
+    await h.service.recordPunishment(baseInput());
+    await h.service.flush();
+    expect(sink).toHaveBeenCalledOnce();
+    expect(h.webhookCalls).toEqual([]);
+
+    sink.mockRejectedValueOnce(new Error('channel unavailable'));
+    const fallback = createHarness({ reportSink: sink });
+    await fallback.service.recordPunishment(baseInput());
+    await fallback.service.flush();
+    expect(fallback.webhookCalls.map((call) => call.kind)).toEqual(['report']);
+  });
+});
+
 function broadcastEvent(
   overrides: Partial<PunishmentBroadcastEvent> = {},
 ): PunishmentBroadcastEvent {
@@ -210,6 +261,28 @@ function linkedResolver(
   });
   return { resolveAdmin };
 }
+
+describe('PunishmentService bot report delivery', () => {
+  it('uses a bot report sink once without duplicating the normal webhook', async () => {
+    const reportSink = vi
+      .fn<NonNullable<PunishmentServiceOptions['reportSink']>>()
+      .mockResolvedValue(true);
+    const { service, webhookCalls } = createHarness({ reportSink });
+    await service.recordPunishment(baseInput());
+    await service.flush();
+    expect(reportSink).toHaveBeenCalledTimes(1);
+    expect(webhookCalls).toEqual([]);
+  });
+  it('retains webhook fallback when the bot report sink fails', async () => {
+    const reportSink = vi
+      .fn<NonNullable<PunishmentServiceOptions['reportSink']>>()
+      .mockRejectedValue(new Error('Discord down'));
+    const { service, webhookCalls } = createHarness({ reportSink });
+    await service.recordPunishment(baseInput());
+    await service.flush();
+    expect(webhookCalls).toHaveLength(1);
+  });
+});
 
 describe('PunishmentService attribution', () => {
   it('enriches Discord-only admin with linked PlayFab ID and preserves source discord', async () => {

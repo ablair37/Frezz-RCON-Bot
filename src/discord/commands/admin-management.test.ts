@@ -205,7 +205,10 @@ describe('admin management slash command registration', () => {
     const registry = new CommandRegistry(commands);
     expect(commands.map((command) => command.data.name).sort()).toEqual([
       'addadmin',
+      'adminactions',
       'admins',
+      'automod',
+      'ban',
       'banned',
       'chatlog',
       'deletehistory',
@@ -214,12 +217,24 @@ describe('admin management slash command registration', () => {
       'globalremoveadmin',
       'history',
       'info',
+      'kick',
+      'kill',
+      'killstreaks',
       'link',
+      'mute',
       'ping',
       'players',
       'rcon',
       'removeadmin',
+      'rename',
+      'resetwarnings',
+      'say',
       'server',
+      'unban',
+      'unmute',
+      'unwarn',
+      'warn',
+      'whitelist',
     ]);
     expect(registry.get('addadmin')?.serverOption).toBe(true);
     expect(registry.get('removeadmin')?.serverOption).toBe(true);

@@ -66,6 +66,8 @@ export interface AdminAttributionInput {
 export type AdminInput = string | AdminAttributionInput;
 
 export interface RecordPunishmentInput {
+  /** Persist/audit normally, but let a feature deliver its own report without duplication. */
+  suppressReport?: boolean;
   /** Target player's canonical PlayFab ID (14–16 hex characters; normalized uppercase). */
   playerId: string;
   playerName?: string | null;
@@ -271,6 +273,8 @@ export type HandleBroadcastResult =
   { suppressed: true } | { suppressed: false; record: RecordPunishmentResult };
 
 export interface PunishmentServiceOptions {
+  /** Optional bot-message report transport. True means the normal report was delivered. */
+  reportSink?: (punishment: PersistedPunishment, payload: DiscordReportPayload) => Promise<boolean>;
   store: ModerationStore;
   identityResolver?: AdminIdentityResolver;
   playerLookup?: PlayerLookup;

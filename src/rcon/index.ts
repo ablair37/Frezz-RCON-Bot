@@ -48,3 +48,5 @@ export {
   type ServerInfo,
   type UnknownBroadcastEvent,
 } from './parser.js';
+
+export { sanitizeRconFreeText } from './text.js';

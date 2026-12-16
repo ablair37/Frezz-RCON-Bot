@@ -130,3 +130,16 @@ export {
   type SkipReason,
   type SyncInput,
 } from './global.js';
+export {
+  EscalationService,
+  EscalationError,
+  type EscalationOptions,
+  type EscalationActor,
+  type EscalationOutcome,
+} from './escalation.js';
+export {
+  MongoEscalationStore,
+  type EscalationStore,
+  type EscalationRequest,
+} from './escalation-store.js';
+export { createEscalationExecutor } from './escalation-executor.js';

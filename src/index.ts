@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import type { Logger } from 'pino';
 import { ConfigError, loadConfig, type AppConfig } from './config/index.js';
 import { createLogger, emergencyLog } from './logger.js';
+import { createApplication } from './bootstrap.js';
 
 export interface ShutdownHandler {
   name: string;
@@ -166,6 +167,11 @@ export function reportConfigFailure(
 export interface MainOptions {
   /** Directory holding .env and config.json. Default: the current directory. */
   cwd?: string;
+  /** External-I/O boundary for entry-point process tests. */
+  createApp?: (
+    config: AppConfig,
+    logger: Logger,
+  ) => Pick<ReturnType<typeof createApplication>, 'start' | 'stop'>;
 }
 
 export async function main(options: MainOptions = {}): Promise<void> {
@@ -184,13 +190,15 @@ export async function main(options: MainOptions = {}): Promise<void> {
       void handlers.shutdown('loggerFailure', 1);
     },
   });
-  const handlers = installProcessHandlers({ logger: logging.logger, closeLogger: logging.close });
+  const app = (options.createApp ?? createApplication)(config, logging.logger);
+  const handlers = installProcessHandlers({
+    logger: logging.logger,
+    closeLogger: logging.close,
+    shutdownHandlers: [{ name: 'application', stop: () => app.stop() }],
+  });
   try {
     await logging.ready;
-    logging.logger.info(
-      { servers: config.servers.map((server) => server.id) },
-      'Frezz started (no services are wired up yet)',
-    );
+    await app.start();
   } catch (error) {
     emergencyLog('Startup failed', error);
     await handlers.shutdown('startupFailure', 1);
