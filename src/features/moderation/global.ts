@@ -171,10 +171,16 @@ export interface GlobalPunishmentServiceOptions {
   activeLookup?: ActivePunishmentLookup;
   logger?: ModerationLogger;
   now?: () => number;
+  /** Bound for each receipt/audit write. Defaults to DEFAULT_PERSISTENCE_TIMEOUT_MS. */
+  persistenceTimeoutMs?: number;
 }
 
 export const DEFAULT_PER_SERVER_TIMEOUT_MS = 5000;
 export const DEFAULT_MAX_CONCURRENCY = 5;
+/** Upper bound for one receipt/audit write, so a hung database call cannot stall a player's queue. */
+export const DEFAULT_PERSISTENCE_TIMEOUT_MS = 10_000;
+/** In-memory ordering is kept this long after a player's queue drains; persisted receipts cover the rest. */
+export const ORDER_RETENTION_MS = 10 * 60_000;
 const MAX_REASON_LENGTH = 200;
 const MAX_DETAIL_LENGTH = 300;
 
@@ -274,6 +280,19 @@ function withDeadline<T>(
   return Promise.race([running, timeout]).finally(() => clearTimeout(timer));
 }
 
+/** Rejects when `work` has not settled after `ms`. The write itself may still land later. */
+function boundedWrite<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(`${what} did not finish within ${ms}ms`);
+      error.name = 'PersistenceTimeoutError';
+      reject(error);
+    }, ms);
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function mapLimited<T, R>(
   items: readonly T[],
   limit: number,
@@ -323,6 +342,7 @@ export class GlobalPunishmentService {
   private readonly now: () => number;
   private readonly perServerTimeoutMs: number;
   private readonly maxConcurrency: number;
+  private readonly persistenceTimeoutMs: number;
   private readonly blockedPlayers = new Set<string>();
   private readonly playerQueues = new Map<string, Promise<unknown>>();
   private readonly latestEvents = new Map<string, { time: number; sequence: number }>();
@@ -349,10 +369,23 @@ export class GlobalPunishmentService {
     this.playerQueues.set(id, next);
     void next
       .finally(() => {
-        if (this.playerQueues.get(id) === next) this.playerQueues.delete(id);
+        if (this.playerQueues.get(id) === next) {
+          this.playerQueues.delete(id);
+          this.pruneOrdering();
+        }
       })
       .catch(() => undefined);
     return next;
+  }
+
+  /** Drop ordering state for idle players once it is older than ORDER_RETENTION_MS. */
+  private pruneOrdering(): void {
+    const cutoff = this.now() - ORDER_RETENTION_MS;
+    const idle = (key: string) => !this.playerQueues.has(key.slice(0, key.indexOf(':')));
+    for (const [key, order] of this.latestEvents)
+      if (order.time < cutoff && idle(key)) this.latestEvents.delete(key);
+    for (const [key, time] of this.dispatchTimes)
+      if (time < cutoff && idle(key)) this.dispatchTimes.delete(key);
   }
 
   private observe(id: string, action: ServerAction, date: Date) {
@@ -395,14 +428,20 @@ export class GlobalPunishmentService {
           : {}),
       };
       const task = tail
-        .then(async () => {
-          await destinationState.settle(receipt, result.outcome === 'ok');
-          if (global && result.outcome === 'ok')
-            await PunishmentModel.updateOne(
-              { idempotencyKey: operationId, serverId: GLOBAL_SERVER_ID },
-              { $addToSet: { appliedServerIds: result.serverId } },
-            ).exec();
-        })
+        .then(() =>
+          boundedWrite(
+            (async () => {
+              await destinationState.settle(receipt, result.outcome === 'ok');
+              if (global && result.outcome === 'ok')
+                await PunishmentModel.updateOne(
+                  { idempotencyKey: operationId, serverId: GLOBAL_SERVER_ID },
+                  { $addToSet: { appliedServerIds: result.serverId } },
+                ).exec();
+            })(),
+            this.persistenceTimeoutMs,
+            'Late outcome reconciliation',
+          ),
+        )
         .catch((error: unknown) => {
           this.logger.error(
             { operationId, serverId: result.serverId, errorName: nameOf(error) },
@@ -427,6 +466,7 @@ export class GlobalPunishmentService {
       options.config.globalPunishments?.perServerTimeoutMs ?? DEFAULT_PER_SERVER_TIMEOUT_MS;
     this.maxConcurrency =
       options.config.globalPunishments?.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
+    this.persistenceTimeoutMs = options.persistenceTimeoutMs ?? DEFAULT_PERSISTENCE_TIMEOUT_MS;
   }
 
   /**
@@ -489,20 +529,24 @@ export class GlobalPunishmentService {
       // An uncertain send counts: its echo is registered, so its broadcast would not be logged.
       if (summary.succeeded > 0 || summary.uncertain > 0) {
         try {
-          await this.recorder.recordPunishment({
-            playerId: playFabId,
-            playerName: input.playerName ?? null,
-            serverId: GLOBAL_SERVER_ID,
-            serverName: 'All servers',
-            type: input.type,
-            ...(duration !== undefined ? { durationMinutes: duration } : {}),
-            ...(reason ? { reason } : {}),
-            admin: input.admin,
-            date: startedAt,
-            idempotencyKey,
-            // Only confirmed servers: the lookup must not treat this row as active elsewhere.
-            appliedServerIds: results.filter((r) => r.outcome === 'ok').map((r) => r.serverId),
-          });
+          await boundedWrite(
+            this.recorder.recordPunishment({
+              playerId: playFabId,
+              playerName: input.playerName ?? null,
+              serverId: GLOBAL_SERVER_ID,
+              serverName: 'All servers',
+              type: input.type,
+              ...(duration !== undefined ? { durationMinutes: duration } : {}),
+              ...(reason ? { reason } : {}),
+              admin: input.admin,
+              date: startedAt,
+              idempotencyKey,
+              // Only confirmed servers: the lookup must not treat this row as active elsewhere.
+              appliedServerIds: results.filter((r) => r.outcome === 'ok').map((r) => r.serverId),
+            }),
+            this.persistenceTimeoutMs,
+            'Global punishment record',
+          );
           summary.recorded = true;
         } catch (error) {
           this.logger.error(
@@ -612,7 +656,12 @@ export class GlobalPunishmentService {
       });
     }
     try {
-      await destinationState.save(receipts);
+      // A timed-out write may still land, so it blocks the player just like a failed one.
+      await boundedWrite(
+        destinationState.save(receipts),
+        this.persistenceTimeoutMs,
+        'Destination evidence write',
+      );
     } catch (error) {
       this.blockedPlayers.add(summary.playFabId);
       summary.statePersisted = false;

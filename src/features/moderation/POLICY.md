@@ -139,8 +139,16 @@ deployment check. No production moderation or external notification is used by t
 Global and synchronized operations are serialized per player through destination-state and
 GLOBAL-row persistence. Other players still fan out independently. `syncFromServer` requires
 `occurredAt`, the original source event timestamp retained across retries; callers must not
-substitute the retry time. A sync older than a newer observed operation or persisted confirmed
-receipt is skipped. This service is the single runtime owner of global/sync operations.
+substitute the retry time. A sync older than a newer observed operation or any newer persisted
+receipt (confirmed or uncertain) is skipped, so after a restart an old release still cannot clear
+a newer restriction whose reply timed out. This service is the single runtime owner of
+global/sync operations.
+
+Every receipt, GLOBAL-row and late-reconciliation write is bounded by `persistenceTimeoutMs`
+(default 10 s), so a hung database call cannot stall a player's queue or `flush()`. A timed-out
+receipt write is treated like a failed one (see below); a timed-out GLOBAL-row write is reported
+as not recorded. In-memory ordering for a player is dropped once that player has no queued work
+and the event is older than 10 minutes; persisted receipts provide the ordering after that.
 
 An outer timeout returns promptly, while a later definitive reply or matching punishment
 broadcast settles that attempt. Confirmed delivery updates its destination receipt and the

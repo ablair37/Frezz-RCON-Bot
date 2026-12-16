@@ -118,7 +118,9 @@ function setup(
     /** 'default' leaves the option unset so the service uses MongoActivePunishmentLookup. */
     activeLookup?: ActivePunishmentLookup | 'default';
     recordFails?: boolean;
+    recordHangs?: boolean;
     cfg?: GlobalPunishmentConfig;
+    persistenceTimeoutMs?: number;
   } = {},
 ) {
   const sent: { serverId: string; command: string; options?: SendOptions }[] = [];
@@ -136,6 +138,7 @@ function setup(
   const recorder: GlobalPunishmentRecorder = {
     recordPunishment: (input) => {
       if (opts.recordFails) return Promise.reject(new Error('db down'));
+      if (opts.recordHangs) return new Promise(() => undefined);
       records.push(input);
       return Promise.resolve({
         duplicate: false,
@@ -155,6 +158,7 @@ function setup(
       ? {}
       : { activeLookup: opts.activeLookup ?? { activeUntil: () => Promise.resolve(null) } }),
     now: opts.now ?? (() => NOW),
+    ...(opts.persistenceTimeoutMs ? { persistenceTimeoutMs: opts.persistenceTimeoutMs } : {}),
   });
   return { service, sent, records, echoes };
 }
@@ -1481,5 +1485,77 @@ describe('global punishment review races', () => {
     expect(result?.results[0]?.skipReason).toBe('stale_event');
     expect(next.sent).toEqual([]);
     expect(await lookup.activeUntil(ID, 'eu2', 'ban')).not.toBeNull();
+  });
+});
+
+describe('bounded per-player persistence', () => {
+  const oneServer: GlobalPunishmentConfig = {
+    servers: [{ id: 'eu2', name: 'EU 2' }],
+    syncServerPunishments: true,
+    globalPunishments: { perServerTimeoutMs: 50, maxConcurrency: 1 },
+  };
+  const ban: GlobalPunishmentInput = {
+    type: 'globalban',
+    playFabId: ID,
+    durationMinutes: 60,
+    admin: ADMIN,
+    idempotencyKey: 'long',
+  };
+  const never = <T>() => new Promise<T>(() => undefined);
+
+  it('a hung destination write blocks the player instead of stalling the queue', async () => {
+    vi.mocked(destinationState.save).mockImplementation(never);
+    const t = setup({ cfg: oneServer, persistenceTimeoutMs: 20 });
+    expect((await t.service.apply(ban)).statePersisted).toBe(false);
+    await expect(
+      t.service.apply({ ...ban, durationMinutes: 10, idempotencyKey: 'short' }),
+    ).rejects.toThrow('Reconcile this player');
+    expect(t.sent).toHaveLength(1);
+  });
+
+  it('a hung GLOBAL record is reported as not recorded and later operations still run', async () => {
+    const t = setup({ cfg: oneServer, recordHangs: true, persistenceTimeoutMs: 20 });
+    const first = await t.service.apply(ban);
+    expect(first.succeeded).toBe(1);
+    expect(first.recorded).toBe(false);
+    await t.service.apply({ ...ban, type: 'globalunban', idempotencyKey: 'release' });
+    expect(t.sent.map((x) => x.command)).toEqual([`ban ${ID} 60`, `unban ${ID}`]);
+  });
+
+  it('flush() returns when a late reconciliation write hangs', async () => {
+    vi.mocked(destinationState.settle).mockImplementation(never);
+    let reply!: (text: string) => void;
+    const t = setup({
+      cfg: oneServer,
+      persistenceTimeoutMs: 20,
+      reply: () =>
+        new Promise((resolve) => {
+          reply = resolve;
+        }),
+    });
+    expect((await t.service.apply(ban)).uncertain).toBe(1);
+    reply(OK);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await t.service.flush();
+  });
+
+  it('forgets per-player ordering state once nothing for that player is pending', async () => {
+    let clock = NOW;
+    const t = setup({ cfg: oneServer, now: () => clock });
+    for (let i = 0; i < 5; i++) {
+      await t.service.apply({
+        ...ban,
+        playFabId: `${'0'.repeat(15)}${i}`,
+        idempotencyKey: `k${i}`,
+      });
+    }
+    clock += 60 * 60_000;
+    await t.service.apply(ban);
+    const internals = t.service as unknown as {
+      latestEvents: Map<string, unknown>;
+      dispatchTimes: Map<string, unknown>;
+    };
+    expect(internals.latestEvents.size).toBeLessThanOrEqual(1);
+    expect(internals.dispatchTimes.size).toBeLessThanOrEqual(1);
   });
 });
