@@ -89,6 +89,8 @@ export interface RecordPunishmentInput {
    * deduplicate retries of one event.
    */
   idempotencyKey?: string;
+  /** GLOBAL rows only: server ids where the command was confirmed (see Punishment). */
+  appliedServerIds?: readonly string[];
 }
 
 export interface PersistPunishmentInput extends Punishment {
@@ -248,6 +250,8 @@ export interface WebhookOptions {
 }
 
 export interface ExpectedEchoInput {
+  /** Called once when a matching authoritative server broadcast is consumed. */
+  onConfirmed?: () => void;
   serverId: string;
   /** Punishment type issued by the bot; global* variants correlate to their server action. */
   type: PunishmentType | PunishmentAction;
