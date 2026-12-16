@@ -220,6 +220,8 @@ describe('WhitelistService management', () => {
       ],
     });
 
+    h2.manager.online.set(EU, [onlinePlayer(PF_B)]);
+
     await expect(h2.service.handleLogin(loginEvent(EU, PF_A))).resolves.toEqual({
       action: 'whitelisted',
       playFabId: PF_A,
@@ -372,6 +374,7 @@ describe('WhitelistService management', () => {
 describe('WhitelistService login enforcement', () => {
   it('allows whitelisted players and live admins, and kicks other players in uppercase form', async () => {
     const h = makeHarness();
+    h.manager.online.set(EU, [onlinePlayer(PF_B)]);
     await h.service.addPlayer(EU, PF_A);
     await h.service.enableServer(EU, { kickOnline: false });
     h.manager.admins.set(EU, new Set([PF_ADMIN]));
@@ -441,6 +444,8 @@ describe('WhitelistService login enforcement', () => {
         { id: NA, name: 'NA #1', whitelist: { enabled: true, kickOnlineOnEnable: false } },
       ],
     });
+    h.manager.online.set(EU, [onlinePlayer(PF_B), onlinePlayer(PF_C)]);
+    h.manager.online.set(NA, [onlinePlayer(PF_A), onlinePlayer(PF_B)]);
     await h.service.addPlayer(EU, PF_A);
     await h.service.addPlayer(NA, PF_C);
 
@@ -479,6 +484,7 @@ describe('WhitelistService login enforcement', () => {
     const h = makeHarness({
       servers: [{ id: EU, name: 'EU #1', whitelist: { enabled: true, kickOnlineOnEnable: false } }],
     });
+    h.manager.online.set(EU, [onlinePlayer(PF_B)]);
     h.manager.sendHandler = () => Promise.resolve('Unknown command');
     const replyFailure = await h.service.handleLogin(loginEvent(EU, PF_B));
     expect(replyFailure.action).toBe('failed');
@@ -504,6 +510,7 @@ describe('WhitelistService login enforcement', () => {
     const h = makeHarness({
       servers: [{ id: EU, name: 'EU #1', whitelist: { enabled: true, kickOnlineOnEnable: false } }],
     });
+    h.manager.online.set(EU, [onlinePlayer(PF_B)]);
     h.service.start();
     h.service.start();
     h.manager.emit('login', loginEvent(EU, PF_B));

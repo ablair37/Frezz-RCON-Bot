@@ -5,12 +5,17 @@ import type { ServerManager } from '../../servers/index.js';
 /** Minimal `ServerManager` surface consumed by AdminGuard (eases test doubles). */
 export type AdminGuardManager = Pick<
   ServerManager,
-  'on' | 'off' | 'getServerState' | 'isLiveAdmin' | 'send'
+  'on' | 'off' | 'getServerState' | 'isLiveAdmin' | 'send' | 'refreshServer'
 >;
 
 /** Why an automatic rollback was not attempted. */
 export type AdminGuardRollbackSkipReason =
-  'disabled' | 'not_connected' | 'ambiguous_state' | 'rate_limited' | 'unsupported_action';
+  | 'disabled'
+  | 'not_connected'
+  | 'ambiguous_state'
+  | 'rate_limited'
+  | 'unsupported_action'
+  | 'cancelled';
 
 export interface AdminGuardRollbackReport {
   /** Whether rollback is enabled by config for this server. */
@@ -60,7 +65,7 @@ export interface AdminGuardServerSettings {
   punishmentDebounceMs?: number;
   /** Grace window after a server connects before flagging non-admin punishments (ms). */
   punishmentGraceMs?: number;
-  /** Admin IDs or names ignored as server/bot console identities (case-insensitive). */
+  /** Trusted actor IDs, including console IDs such as RCON (case-insensitive). Never display names. */
   ignoredPunishmentAdmins?: readonly string[];
   /** Minimum interval between rollback attempts per server (ms). */
   rollbackCooldownMs?: number;
