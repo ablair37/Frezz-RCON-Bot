@@ -31,12 +31,15 @@ const discordFactories: Record<string, string[]> = {
 const ingameFactories: Record<string, string[]> = {
   createInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
   registerInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
+  registerMapVoteCommands: ['votemap', 'cancelmapvote'],
   createTimeleftCommand: ['timeleft'],
   createRequestAdminCommand: ['requestadmin'],
   createInGameLinkCommand: ['link'],
   registerKillstreakCommands: ['killstreak', 'topkillstreak'],
   registerUtilityCommands: ['timeleft', 'requestadmin'],
   registerDefaultInGameCommands: [
+    'votemap',
+    'cancelmapvote',
     'timeleft',
     'requestadmin',
     'link',

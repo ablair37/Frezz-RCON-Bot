@@ -281,6 +281,7 @@ describe('production composition with external I/O stubbed', () => {
     expect(whitelistHook).toHaveBeenLastCalledWith(runtime.whitelist);
     expect(register.mock.calls.map(([command]) => command.name).sort()).toEqual([
       'ban',
+      'cancelmapvote',
       'kick',
       'kill',
       'killstreak',
@@ -291,6 +292,7 @@ describe('production composition with external I/O stubbed', () => {
       'topkillstreak',
       'unban',
       'unmute',
+      'votemap',
     ]);
     for (const service of [runtime.guard, runtime.whitelist, runtime.status, runtime.relay]) {
       expect(service.start).toHaveBeenCalledOnce();

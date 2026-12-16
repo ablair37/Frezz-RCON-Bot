@@ -558,10 +558,11 @@ export class MapVoteService {
     if (onlineCount <= 0) {
       state.rtvRequests.clear();
       state.ballots.clear();
-      if (state.phase === 'voting') {
+      if (state.phase === 'voting' || state.pendingChangeLevel) {
         state.epoch += 1;
         this.clearTimers(state);
         state.phase = 'idle';
+        state.pendingChangeLevel = false;
       }
       return;
     }
@@ -685,7 +686,7 @@ export class MapVoteService {
         }
       }
     } finally {
-      state.pendingChangeLevel = false;
+      if (state.epoch === postVoteEpoch) state.pendingChangeLevel = false;
     }
   }
 

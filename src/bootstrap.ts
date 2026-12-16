@@ -1,3 +1,4 @@
+import { MapVoteService } from './features/mapvote/index.js';
 import { escapeMarkdown } from 'discord.js';
 import type { Logger } from 'pino';
 import type { AppConfig } from './config/index.js';
@@ -209,7 +210,9 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     checkLimits: createPunishmentPolicyCheck(policy),
   };
+  const mapvote = new MapVoteService({ servers: config.servers, manager, logger });
   registerDefaultInGameCommands(router, {
+    mapvote,
     manager,
     killstreaks,
     moderation,
@@ -263,6 +266,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     admins,
     whitelist,
     killstreaks,
+    mapvote,
     relay,
     status,
     router,
@@ -278,6 +282,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       setDefaultKillstreaksSource(killstreaks);
       setDefaultWhitelistService(whitelist);
       return () => {
+        mapvote.stop();
         setDefaultWhitelistService(undefined);
         setDefaultKillstreaksSource(undefined);
         setDefaultAdminService(undefined);
@@ -287,12 +292,14 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       };
     },
     attach() {
+      mapvote.attach(manager);
       const detachRouter = router.attach(manager);
       const detachKillstreaks = killstreaks.attach(manager);
       manager.on('punishment', onPunishment);
       manager.on('serverDown', onDown);
       manager.on('serverUp', onUp);
       return () => {
+        mapvote.stop();
         detachRouter();
         detachKillstreaks();
         manager.off('punishment', onPunishment);

@@ -767,6 +767,59 @@ describe('MapVoteService', () => {
 });
 
 describe('registerMapVoteCommands + InGameCommandRouter integration', () => {
+  it('keeps a newer deferred winner cancellable when an old completion finishes', async () => {
+    const players = makePlayers(2);
+    const releases: (() => void)[] = [];
+    const h = createHarness({
+      initialPlayers: { eu_1: players },
+      announcer: () => new Promise<void>((resolve) => releases.push(resolve)),
+    });
+    const vote = () =>
+      h.service.vote('eu_1', {
+        playFabId: players[0]!.playFabId,
+        playerName: players[0]!.name,
+        choice: '2',
+      });
+    vote();
+    await h.timers.advanceBy(60_000);
+    expect(h.service.cancelVote('eu_1', 'Admin').status).toBe('cancelled');
+    vote();
+    await h.timers.advanceBy(60_000);
+    expect(releases).toHaveLength(2);
+    releases[0]!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.service.cancelVote('eu_1', 'Admin').status).toBe('cancelled');
+    releases[1]!();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentCommands).toEqual([]);
+    h.service.stop();
+  });
+
+  it('cancels a deferred map change when the final player leaves', async () => {
+    const players = makePlayers(1);
+    let release!: () => void;
+    const h = createHarness({
+      initialPlayers: { eu_1: players },
+      announcer: () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    });
+    h.service.vote('eu_1', {
+      playFabId: players[0]!.playFabId,
+      playerName: players[0]!.name,
+      choice: '2',
+    });
+    await h.timers.advanceBy(60_000);
+    h.emitLogout('eu_1', players[0]!);
+    release();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.sentCommands).toEqual([]);
+    h.service.stop();
+  });
   it('handles !votemap, !rtv, !votemap cancel, and !cancelmapvote with admin gating', async () => {
     const players = makePlayers(4);
     const h = createHarness({

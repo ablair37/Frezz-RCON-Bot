@@ -10,12 +10,16 @@ export type MapVoteCommandRegistrar = Pick<InGameCommandRouter, 'register'>;
  */
 export function registerMapVoteCommands(
   router: MapVoteCommandRegistrar,
-  service: MapVoteService,
+  service?: MapVoteService,
 ): void {
   router.register({
     name: 'votemap',
     aliases: ['rtv', 'mapvote'],
     handler: async (ctx) => {
+      if (!service) {
+        await ctx.reply('Map voting is not available.');
+        return;
+      }
       if (Object.keys(ctx.parsed.options).length > 0) {
         await ctx.reply('Invalid arguments: option flags are not supported.');
         return;
@@ -48,6 +52,10 @@ export function registerMapVoteCommands(
     name: 'cancelmapvote',
     adminOnly: true,
     handler: async (ctx) => {
+      if (!service) {
+        await ctx.reply('Map voting is not available.');
+        return;
+      }
       if (Object.keys(ctx.parsed.options).length > 0) {
         await ctx.reply('Invalid arguments: option flags are not supported.');
         return;
