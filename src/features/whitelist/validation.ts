@@ -1,3 +1,4 @@
+import { sanitizeRconFreeText } from '../../rcon/text.js';
 import {
   ADMIN_SOURCES,
   isValidDiscordId,
@@ -90,12 +91,7 @@ export function adminIdentityFromDiscordUser(user: {
 
 /** Removes control characters and newlines from free text placed in a single RCON command. */
 export function sanitizeRconText(value: string, maxLength = MAX_RCON_REASON_LENGTH): string {
-  let cleaned = '';
-  for (const char of value) {
-    const code = char.charCodeAt(0);
-    cleaned += code < 0x20 || code === 0x7f ? ' ' : char;
-  }
-  return cleaned.replace(/\s+/g, ' ').trim().slice(0, maxLength).trim();
+  return sanitizeRconFreeText(value, maxLength);
 }
 
 /** Builds `kick <PlayFab ID> [reason]` using a validated ID and sanitized single-line reason. */
