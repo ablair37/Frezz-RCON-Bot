@@ -81,6 +81,27 @@ export interface AdminMutationInput {
   now?: Date;
 }
 
+export type AdminIdentityLinkErrorCode = 'PLAYFAB_CONFLICT' | 'DISCORD_CONFLICT' | 'LINK_FAILED';
+
+export interface AdminIdentityLinkSuccess {
+  ok: true;
+  playFabId: string;
+  discordId: string;
+  discordUsername?: string;
+  /** True when onboarding created the canonical link; false when the same link already existed. */
+  created: boolean;
+}
+
+export interface AdminIdentityLinkFailure {
+  ok: false;
+  playFabId: string;
+  discordId: string;
+  code: AdminIdentityLinkErrorCode;
+  error: string;
+}
+
+export type AdminIdentityLinkOutcome = AdminIdentityLinkSuccess | AdminIdentityLinkFailure;
+
 export interface ServerAdminResult {
   serverId: string;
   serverName: string;
@@ -91,6 +112,8 @@ export interface ServerAdminResult {
   response?: string;
   /** Set when a post-RCON roster write failed and the inverse RCON command was attempted. */
   rolledBack?: boolean;
+  /** Outcome of the optional onboarding Discord identity link for this mutation. */
+  identityLink?: AdminIdentityLinkOutcome;
 }
 
 export interface GlobalAdminInput extends AdminMutationInput {
@@ -105,4 +128,6 @@ export interface GlobalAdminResult {
   results: ServerAdminResult[];
   succeeded: ServerAdminResult[];
   failed: ServerAdminResult[];
+  /** Single onboarding identity-link outcome for the whole global operation. */
+  identityLink?: AdminIdentityLinkOutcome;
 }

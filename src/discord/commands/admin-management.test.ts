@@ -7,11 +7,27 @@ import {
 import { pino } from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig, ServerConfig } from '../../config/index.js';
-import type {
-  GlobalAdminResult,
-  PlaytimeReport,
-  ServerAdminResult,
+import {
+  AdminService,
+  type AdminManagerPort,
+  type AdminServerConnectionLike,
+  type GlobalAdminResult,
+  type PlaytimeReport,
+  type ServerAdminResult,
 } from '../../features/admins/index.js';
+import {
+  createInMemoryAdminActivityStore,
+  createInMemoryAdminRosterStore,
+} from '../../features/admins/fixtures/in-memory-stores.js';
+import {
+  createAdminIdentityService,
+  createPlayerLinkService,
+} from '../../features/identity/index.js';
+import {
+  createInMemoryAdminAuditStore,
+  type InMemoryAdminAuditStore,
+} from '../../features/identity/fixtures/in-memory-admin-audit-store.js';
+import { createInMemoryPlayerLinkStore } from '../../features/identity/fixtures/in-memory-store.js';
 import {
   CommandRegistry,
   commands,
@@ -30,6 +46,7 @@ const OWNER_ROLE = '100000000000000010';
 const MOD_ROLE = '100000000000000011';
 const OWNER_USER = '100000000000000001';
 const TARGET_USER = '100000000000000003';
+const OTHER_PLAYFAB = 'A1B2C3D4E5F60718';
 const PLAYFAB = '8DB047B901A3A6D0';
 const DISCORD_SNOWFLAKE = '100000000000000099';
 
@@ -196,6 +213,7 @@ function makeService() {
 
 afterEach(() => {
   setDefaultAdminService(undefined);
+  vi.restoreAllMocks();
 });
 
 describe('admin management slash command registration', () => {
@@ -458,5 +476,252 @@ describe('/globaladdadmin and /globalremoveadmin commands', () => {
     await command.execute(ctx);
     expect(addAdmin).toHaveBeenCalled();
     expect(replyText(replies[0])).toContain('Added admin');
+  });
+});
+
+interface IntegrationServer extends AdminServerConnectionLike {
+  handler: (command: string) => string | Promise<string>;
+  online: Map<string, { name: string }>;
+}
+
+function createIntegrationHarness(
+  auditStore: InMemoryAdminAuditStore = createInMemoryAdminAuditStore(),
+) {
+  const servers = new Map<string, IntegrationServer>();
+  const live = new Map<string, Set<string>>();
+  for (const [id, name] of [
+    ['eu_1', 'EU #1'],
+    ['na_1', 'NA #1'],
+  ] as const) {
+    const online = new Map<string, { name: string }>();
+    const server: IntegrationServer = {
+      id,
+      name,
+      isConnected: true,
+      config: { saveAdminActivity: true, ignoreGlobalPunishments: false },
+      online,
+      handler: (command) =>
+        command.startsWith('addadmin')
+          ? `Added admin ${command.slice('addadmin '.length)}`
+          : `Removed admin ${command.slice('removeadmin '.length)}`,
+      getOnlinePlayer: (playFabId) => online.get(playFabId.toUpperCase()),
+    };
+    servers.set(id, server);
+    live.set(id, new Set());
+  }
+  const manager: AdminManagerPort = {
+    async send(serverId, command) {
+      const server = servers.get(serverId);
+      if (!server) throw new Error(`Unknown server "${serverId}"`);
+      return await server.handler(command);
+    },
+    getServer: (serverId) => servers.get(serverId),
+    getAllServers: () => [...servers.values()],
+    setLiveAdmin(serverId, playFabId, isAdmin) {
+      const admins = live.get(serverId);
+      if (!admins) return false;
+      if (isAdmin) admins.add(playFabId.toUpperCase());
+      else admins.delete(playFabId.toUpperCase());
+      return true;
+    },
+    isLiveAdmin: (serverId, playFabId) => live.get(serverId)?.has(playFabId.toUpperCase()) ?? false,
+  };
+  const linkStore = createInMemoryPlayerLinkStore();
+  const linkService = createPlayerLinkService({ store: linkStore });
+  const identities = createAdminIdentityService({ linkService, auditStore });
+  const rosterStore = createInMemoryAdminRosterStore();
+  const activityStore = createInMemoryAdminActivityStore();
+  const service = new AdminService({
+    manager,
+    rosterStore,
+    activityStore,
+    linkService,
+  });
+  return { manager, linkStore, linkService, identities, rosterStore, service };
+}
+
+describe('admin onboarding identity integration', () => {
+  it('unifies canonical identity and legacy history after /addadmin onboarding', async () => {
+    const auditStore = createInMemoryAdminAuditStore({
+      punishments: [
+        {
+          id: 'p-discord',
+          playFabId: '909275ECE8FEDDB',
+          serverId: 'eu_1',
+          type: 'ban',
+          admin: { source: 'discord', name: 'Legacy Discord', discordId: TARGET_USER },
+          date: new Date('2026-12-10T10:00:00.000Z'),
+        },
+        {
+          id: 'p-console',
+          playFabId: '909275ECE8FEDDB',
+          serverId: 'eu_1',
+          type: 'kick',
+          admin: { source: 'console', name: 'Legacy Console', playFabId: PLAYFAB },
+          date: new Date('2026-12-11T10:00:00.000Z'),
+        },
+      ],
+    });
+    const harness = createIntegrationHarness(auditStore);
+    const confirm = vi.fn<AdminConfirmFn>(() => Promise.resolve('confirmed'));
+    const command = createAddAdminCommand({ service: harness.service, confirm });
+    const { ctx, replies } = makeContext({
+      serverId: 'eu_1',
+      playfab: PLAYFAB.toLowerCase(),
+      discordUser: { id: TARGET_USER, username: 'new_admin' },
+    });
+
+    await command.execute(ctx);
+
+    const reply = replyText(replies[0]);
+    expect(reply).toContain(`Added admin \`${PLAYFAB}\` on EU #1.`);
+    expect(reply).toContain(`Linked PlayFab ID \`${PLAYFAB}\` to <@${TARGET_USER}> (new\\_admin).`);
+    expect(await harness.rosterStore.findByServer('eu_1')).toEqual([
+      expect.objectContaining({
+        playFabId: PLAYFAB,
+        discordId: TARGET_USER,
+        discordUsername: 'new_admin',
+      }),
+    ]);
+
+    const byPlayFab = await harness.identities.resolveIdentity({ playFabId: PLAYFAB });
+    const byDiscord = await harness.identities.resolveIdentity({ discordId: TARGET_USER });
+    expect(byPlayFab).toEqual({
+      canonicalKey: `playfab:${PLAYFAB}`,
+      playFabId: PLAYFAB,
+      discordId: TARGET_USER,
+      discordUsername: 'new_admin',
+      displayName: 'new_admin',
+    });
+    expect(byDiscord).toEqual(byPlayFab);
+
+    const historyByPlayFab = await harness.identities.getAdminHistory({ playFabId: PLAYFAB });
+    const historyByDiscord = await harness.identities.getAdminHistory({ discordId: TARGET_USER });
+    expect(historyByPlayFab.identity?.canonicalKey).toBe(`playfab:${PLAYFAB}`);
+    expect(historyByPlayFab.entries.map((entry) => entry.id)).toEqual(['p-console', 'p-discord']);
+    expect(historyByDiscord.identity?.canonicalKey).toBe(`playfab:${PLAYFAB}`);
+    expect(historyByDiscord.entries.map((entry) => entry.id)).toEqual(['p-console', 'p-discord']);
+  });
+
+  it('binds global onboarding once and reports a single link line beside server results', async () => {
+    const harness = createIntegrationHarness();
+    const bindSpy = vi.spyOn(harness.linkService, 'bindAdmin');
+    const confirm = vi.fn<AdminConfirmFn>(() => Promise.resolve('confirmed'));
+    const command = createGlobalAddAdminCommand({ service: harness.service, confirm });
+    const { ctx, replies } = makeContext({
+      playfab: PLAYFAB,
+      discordUser: { id: TARGET_USER, username: 'global_mod' },
+    });
+
+    await command.execute(ctx);
+
+    expect(bindSpy).toHaveBeenCalledTimes(1);
+    const reply = replyText(replies[0]);
+    expect(reply).toContain(`Global add for \`${PLAYFAB}\`: 2/2 servers succeeded.`);
+    expect(reply).toContain('• EU #1: added');
+    expect(reply).toContain('• NA #1: added');
+    expect(reply).toContain(
+      `Linked PlayFab ID \`${PLAYFAB}\` to <@${TARGET_USER}> (global\\_mod).`,
+    );
+    expect(reply.match(/Linked PlayFab ID/g)).toHaveLength(1);
+    const roster = await harness.rosterStore.findAll();
+    expect(roster).toHaveLength(2);
+    expect(roster.every((entry) => entry.discordId === TARGET_USER)).toBe(true);
+    expect(roster.every((entry) => entry.discordUsername === 'global_mod')).toBe(true);
+    const byPlayFab = await harness.identities.resolveIdentity({ playFabId: PLAYFAB });
+    const byDiscord = await harness.identities.resolveIdentity({ discordId: TARGET_USER });
+    expect(byDiscord).toEqual(byPlayFab);
+  });
+
+  it('reports a Discord conflict from /addadmin without claiming a link', async () => {
+    const harness = createIntegrationHarness();
+    await harness.linkService.bindAdmin({
+      playFabId: OTHER_PLAYFAB,
+      discordId: TARGET_USER,
+      discordUsername: 'existing_admin',
+      linkedBy: 'onboarding',
+    });
+    const confirm = vi.fn<AdminConfirmFn>(() => Promise.resolve('confirmed'));
+    const command = createAddAdminCommand({ service: harness.service, confirm });
+    const { ctx, replies } = makeContext({
+      serverId: 'eu_1',
+      playfab: PLAYFAB,
+      discordUser: { id: TARGET_USER, username: 'new_admin' },
+    });
+
+    await command.execute(ctx);
+
+    const reply = replyText(replies[0]);
+    expect(reply).toContain(`Added admin \`${PLAYFAB}\` on EU #1.`);
+    expect(reply).toContain('Identity link failed:');
+    expect(reply).toContain('already linked to another PlayFab ID');
+    expect(reply).toContain('existing link preserved');
+    expect(reply).not.toContain('Linked PlayFab ID');
+    const roster = await harness.rosterStore.findByServer('eu_1');
+    expect(roster).toHaveLength(1);
+    expect(roster[0]?.discordId).toBeUndefined();
+    expect(roster[0]?.discordUsername).toBeUndefined();
+    const byPlayFab = await harness.identities.resolveIdentity({ playFabId: PLAYFAB });
+    expect(byPlayFab?.discordId).toBeUndefined();
+    const byDiscord = await harness.identities.resolveIdentity({ discordId: TARGET_USER });
+    expect(byDiscord?.playFabId).toBe(OTHER_PLAYFAB);
+  });
+
+  it('reports one global conflict line while still reporting per-server results', async () => {
+    const harness = createIntegrationHarness();
+    await harness.linkService.bindAdmin({
+      playFabId: OTHER_PLAYFAB,
+      discordId: TARGET_USER,
+      discordUsername: 'existing_admin',
+      linkedBy: 'onboarding',
+    });
+    const bindSpy = vi.spyOn(harness.linkService, 'bindAdmin');
+    const confirm = vi.fn<AdminConfirmFn>(() => Promise.resolve('confirmed'));
+    const command = createGlobalAddAdminCommand({ service: harness.service, confirm });
+    const { ctx, replies } = makeContext({
+      playfab: PLAYFAB,
+      discordUser: { id: TARGET_USER, username: 'new_admin' },
+    });
+
+    await command.execute(ctx);
+
+    expect(bindSpy).toHaveBeenCalledTimes(1);
+    const reply = replyText(replies[0]);
+    expect(reply).toContain(`Global add for \`${PLAYFAB}\`: 2/2 servers succeeded.`);
+    expect(reply).toContain('• EU #1: added');
+    expect(reply).toContain('• NA #1: added');
+    expect(reply.match(/Identity link failed:/g)).toHaveLength(1);
+    expect(reply).not.toContain('Linked PlayFab ID');
+    const roster = await harness.rosterStore.findAll();
+    expect(roster).toHaveLength(2);
+    expect(roster.every((entry) => entry.discordId === undefined)).toBe(true);
+    expect(await harness.linkService.findByPlayFab(OTHER_PLAYFAB)).toMatchObject({
+      discordId: TARGET_USER,
+    });
+    expect(await harness.linkService.findByPlayFab(PLAYFAB)).toBeNull();
+  });
+
+  it('reports a link database failure from /addadmin while keeping the admin add', async () => {
+    const harness = createIntegrationHarness();
+    harness.linkStore.findLinkByPlayFab = () => Promise.reject(new Error('link store offline'));
+    const confirm = vi.fn<AdminConfirmFn>(() => Promise.resolve('confirmed'));
+    const command = createAddAdminCommand({ service: harness.service, confirm });
+    const { ctx, replies } = makeContext({
+      serverId: 'eu_1',
+      playfab: PLAYFAB,
+      discordUser: { id: TARGET_USER, username: 'new_admin' },
+    });
+
+    await command.execute(ctx);
+
+    const reply = replyText(replies[0]);
+    expect(reply).toContain(`Added admin \`${PLAYFAB}\` on EU #1.`);
+    expect(reply).toContain('Identity link failed: link store offline.');
+    expect(reply).not.toContain('Linked PlayFab ID');
+    expect(harness.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
+    const roster = await harness.rosterStore.findByServer('eu_1');
+    expect(roster).toHaveLength(1);
+    expect(roster[0]?.discordId).toBeUndefined();
+    expect(roster[0]?.discordUsername).toBeUndefined();
   });
 });
