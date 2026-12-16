@@ -448,11 +448,51 @@ export class GlobalPunishmentService {
             'Late punishment outcome could not be reconciled',
           );
         });
+      if (global && result.outcome === 'ok') lateConfirmed.add(result.serverId);
       tail = task;
-      this.settlements.add(task);
-      void task.finally(() => this.settlements.delete(task));
+      this.track(task);
     };
-    return { complete, onResult };
+    const lateConfirmed = new Set<string>();
+    /**
+     * The GLOBAL insert timed out but may still land. When it does, re-apply every destination
+     * confirmed meanwhile: an earlier `$addToSet` may have matched no row. Never records again.
+     */
+    const afterLateRecord = (write: Promise<unknown>) => {
+      void write.then(
+        () => {
+          this.logger.warn(
+            { event: 'global_punishment_recorded_late', operationId },
+            'Global punishment record landed after its timeout',
+          );
+          // Wait for reconciliation already queued so its servers are included.
+          const task = tail.then(async () => {
+            if (!lateConfirmed.size) return;
+            await boundedWrite(
+              PunishmentModel.updateOne(
+                { idempotencyKey: operationId, serverId: GLOBAL_SERVER_ID },
+                { $addToSet: { appliedServerIds: { $each: [...lateConfirmed] } } },
+              ).exec(),
+              this.persistenceTimeoutMs,
+              'Late GLOBAL row reconciliation',
+            ).catch((error: unknown) => {
+              this.logger.error(
+                { operationId, errorName: nameOf(error) },
+                'Late punishment outcome could not be reconciled',
+              );
+            });
+          });
+          tail = task;
+          this.track(task);
+        },
+        () => undefined,
+      );
+    };
+    return { complete, onResult, afterLateRecord };
+  }
+
+  private track(task: Promise<void>): void {
+    this.settlements.add(task);
+    void task.finally(() => this.settlements.delete(task));
   }
 
   constructor(options: GlobalPunishmentServiceOptions) {
@@ -528,9 +568,10 @@ export class GlobalPunishmentService {
 
       // An uncertain send counts: its echo is registered, so its broadcast would not be logged.
       if (summary.succeeded > 0 || summary.uncertain > 0) {
+        let recording: Promise<unknown> | undefined;
         try {
           await boundedWrite(
-            this.recorder.recordPunishment({
+            (recording = this.recorder.recordPunishment({
               playerId: playFabId,
               playerName: input.playerName ?? null,
               serverId: GLOBAL_SERVER_ID,
@@ -543,12 +584,14 @@ export class GlobalPunishmentService {
               idempotencyKey,
               // Only confirmed servers: the lookup must not treat this row as active elsewhere.
               appliedServerIds: results.filter((r) => r.outcome === 'ok').map((r) => r.serverId),
-            }),
+            })),
             this.persistenceTimeoutMs,
             'Global punishment record',
           );
           summary.recorded = true;
         } catch (error) {
+          if (recording && nameOf(error) === 'PersistenceTimeoutError')
+            settlement.afterLateRecord(recording);
           this.logger.error(
             {
               event: 'global_punishment_record_failed',

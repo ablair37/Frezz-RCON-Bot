@@ -147,7 +147,8 @@ global/sync operations.
 Every receipt, GLOBAL-row and late-reconciliation write is bounded by `persistenceTimeoutMs`
 (default 10 s), so a hung database call cannot stall a player's queue or `flush()`. A timed-out
 receipt write is treated like a failed one (see below); a timed-out GLOBAL-row write is reported
-as not recorded. In-memory ordering for a player is dropped once that player has no queued work
+as not recorded, but is still observed: if it lands later, destinations confirmed in the meantime
+are added to that row's `appliedServerIds` (no second record or admin count). In-memory ordering for a player is dropped once that player has no queued work
 and the event is older than 10 minutes; persisted receipts provide the ordering after that.
 
 An outer timeout returns promptly, while a later definitive reply or matching punishment

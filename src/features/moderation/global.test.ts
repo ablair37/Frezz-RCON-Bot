@@ -1522,6 +1522,63 @@ describe('bounded per-player persistence', () => {
     expect(t.sent.map((x) => x.command)).toEqual([`ban ${ID} 60`, `unban ${ID}`]);
   });
 
+  it('adds a late-confirmed server to a GLOBAL row whose insert landed after its timeout', async () => {
+    const rows = new Map<string, { appliedServerIds: string[] }>();
+    vi.mocked(PunishmentModel.updateOne).mockImplementation(((
+      filter: { idempotencyKey: string },
+      update: { $addToSet: { appliedServerIds: string | { $each: string[] } } },
+    ) => {
+      const row = rows.get(filter.idempotencyKey);
+      if (row) {
+        const add = update.$addToSet.appliedServerIds;
+        for (const id of typeof add === 'string' ? [add] : add.$each)
+          if (!row.appliedServerIds.includes(id)) row.appliedServerIds.push(id);
+      }
+      return { exec: () => Promise.resolve({ matchedCount: row ? 1 : 0 }) };
+    }) as never);
+    let reply!: (text: string) => void;
+    let insert!: () => void;
+    let recordCalls = 0;
+    const service = new GlobalPunishmentService({
+      config: oneServer,
+      now: () => NOW,
+      persistenceTimeoutMs: 20,
+      activeLookup: { activeUntil: () => Promise.resolve(null) },
+      manager: {
+        send: (_server, _command, options) => {
+          options?.onDispatched?.();
+          return new Promise((resolve) => {
+            reply = resolve;
+          });
+        },
+      },
+      recorder: {
+        registerExpectedEcho: () => undefined,
+        recordPunishment: (input) => {
+          recordCalls++;
+          return new Promise((resolve) => {
+            insert = () => {
+              rows.set(input.idempotencyKey!, {
+                appliedServerIds: [...(input.appliedServerIds ?? [])],
+              });
+              resolve({ duplicate: false, adminActionRecorded: true, punishment: {} as never });
+            };
+          });
+        },
+      },
+    });
+    const result = await service.apply(ban);
+    expect(result).toMatchObject({ uncertain: 1, recorded: false });
+    reply(OK);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await service.flush();
+    insert();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await service.flush();
+    expect(rows.get('long')?.appliedServerIds).toEqual(['eu2']);
+    expect(recordCalls).toBe(1);
+  });
+
   it('flush() returns when a late reconciliation write hangs', async () => {
     vi.mocked(destinationState.settle).mockImplementation(never);
     let reply!: (text: string) => void;
