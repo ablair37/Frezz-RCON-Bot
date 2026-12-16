@@ -402,6 +402,50 @@ describe('profile alt matching', () => {
     expect(d.links.findByDiscord).not.toHaveBeenCalled();
   });
 
+  it('does not call a lone historical Steam ID an alt when the player Steam ID is unknown', async () => {
+    const d = deps({
+      moderation: {
+        queryPunishments: vi.fn().mockResolvedValue({
+          total: 2,
+          items: [
+            { platformIds: [{ platform: 'steam', id: STEAM }] },
+            { platformIds: [{ platform: 'steam', id: STEAM }] },
+          ],
+        }),
+      },
+    });
+    expect(await createProfileSources(d).alts({ playFabId: PLAYFAB })).toEqual([]);
+  });
+
+  it('with the player Steam ID unknown, lists Steam IDs only when the PlayFab ID has several', async () => {
+    const d = deps();
+    expect(await createProfileSources(d).alts({ playFabId: PLAYFAB })).toEqual([
+      { sharedField: 'PlayFab ID', steamId: STEAM },
+      { sharedField: 'PlayFab ID', steamId: OTHER_STEAM },
+    ]);
+  });
+
+  it('counts an open admin session up to now, capped at its UTC day end', async () => {
+    const open = (startedAt: string) => ({
+      serverId: 'eu_1',
+      playFabId: PLAYFAB,
+      adminName: 'Knight',
+      date: startedAt.slice(0, 10),
+      startedAt: new Date(startedAt),
+      durationSeconds: 0,
+    });
+    const findActivityForPlayer = vi
+      .fn()
+      .mockResolvedValue([open('2026-12-16T11:00:00Z'), open('2026-12-15T23:00:00Z')]);
+    const sources = createProfileSources(deps({ activity: { findActivityForPlayer } }));
+    expect(await sources.playtime(PLAYFAB, now)).toEqual({
+      scope: 'admins-only',
+      totalSeconds: 7200,
+      recentSeconds: 7200,
+      recentDays: 30,
+    });
+  });
+
   it('counts punishments by group and keeps admin playtime to the recent window', async () => {
     const queryPunishments = vi.fn(({ type }: { type?: string }) =>
       Promise.resolve({
@@ -409,11 +453,22 @@ describe('profile alt matching', () => {
         items: [],
       }),
     );
-    const findActivityForPlayer = vi.fn().mockResolvedValue([
-      { date: '2026-12-15', durationSeconds: 600 },
-      { date: '2026-11-17', durationSeconds: 300 },
-      { date: '2026-11-16', durationSeconds: 900 },
-    ]);
+    const closed = (date: string, durationSeconds: number) => ({
+      serverId: 'eu_1',
+      playFabId: PLAYFAB,
+      adminName: 'Knight',
+      date,
+      startedAt: new Date(`${date}T10:00:00Z`),
+      endedAt: new Date(`${date}T10:00:00Z`),
+      durationSeconds,
+    });
+    const findActivityForPlayer = vi
+      .fn()
+      .mockResolvedValue([
+        closed('2026-12-15', 600),
+        closed('2026-11-17', 300),
+        closed('2026-11-16', 900),
+      ]);
     const sources = createProfileSources(
       deps({
         moderation: { queryPunishments },

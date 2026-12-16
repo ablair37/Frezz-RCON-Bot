@@ -1,7 +1,7 @@
 import type { AppConfig } from '../../config/index.js';
 import { PlayerCacheModel, type PunishmentType } from '../../db/index.js';
 import { createPlayFabService, type PlayFabService } from '../../services/index.js';
-import { createMongoAdminActivityStore } from '../admins/index.js';
+import { aggregatePlaytime, createMongoAdminActivityStore } from '../admins/index.js';
 import type { AdminActivityStore } from '../admins/types.js';
 import { MongoInfractionStore } from '../automod/store.js';
 import { defaultPlayerLinkService, type PlayerLinkService } from '../identity/index.js';
@@ -22,6 +22,8 @@ const GROUP_TYPES: Record<ProfilePunishmentGroup, PunishmentType[]> = {
   global: ['globalban', 'globalmute'],
 };
 const RECENT_DAYS = 30;
+/** Earliest UTC day key for an all-time playtime total. */
+const ALL_TIME_FROM = '2000-01-01';
 /** Punishment rows scanned for other Steam IDs stored against the same PlayFab ID. */
 const ALT_SCAN_LIMIT = 50;
 
@@ -132,14 +134,17 @@ export function createProfileSources(deps: ProfileSourceDeps): ProfileSources {
     async playtime(playFabId, now) {
       if (!deps.activity.findActivityForPlayer) throw new Error('Playtime lookup unavailable');
       const rows = await deps.activity.findActivityForPlayer(playFabId);
+      const today = utcDay(now);
       const since = utcDay(new Date(now.getTime() - (RECENT_DAYS - 1) * 86_400_000));
-      let totalSeconds = 0;
-      let recentSeconds = 0;
-      for (const row of rows) {
-        totalSeconds += row.durationSeconds;
-        if (row.date >= since) recentSeconds += row.durationSeconds;
-      }
-      return { scope: 'admins-only', totalSeconds, recentSeconds, recentDays: RECENT_DAYS };
+      // Reuse the admin feature's rules: open sessions count up to now, capped at their UTC day.
+      const total = aggregatePlaytime(rows, { fromDate: ALL_TIME_FROM, toDate: today, now });
+      const recent = aggregatePlaytime(rows, { fromDate: since, toDate: today, now });
+      return {
+        scope: 'admins-only',
+        totalSeconds: total.totalSeconds,
+        recentSeconds: recent.totalSeconds,
+        recentDays: RECENT_DAYS,
+      };
     },
     async alts(subject) {
       const found = new Map<string, ProfileAlt>();
@@ -164,10 +169,15 @@ export function createProfileSources(deps: ProfileSourceDeps): ProfileSources {
             steamId: profile.steamId,
             name: profile.name,
           });
+      const recordSteamIds = new Set<string>();
       for (const record of records.items)
         for (const platform of record.platformIds)
-          if (platform.platform === 'steam' && platform.id !== subject.steamId)
-            add({ sharedField: 'PlayFab ID', steamId: platform.id });
+          if (platform.platform === 'steam') recordSteamIds.add(platform.id);
+      // Without the player's own Steam ID, one Steam ID on record is most likely theirs, so it
+      // is no evidence of a second account; several distinct ones are.
+      if (subject.steamId) recordSteamIds.delete(subject.steamId);
+      else if (recordSteamIds.size < 2) recordSteamIds.clear();
+      for (const steamId of recordSteamIds) add({ sharedField: 'PlayFab ID', steamId });
       if (byDiscord && byDiscord.playFabId !== subject.playFabId)
         add({ sharedField: 'Discord account', playFabId: byDiscord.playFabId });
       return [...found.values()];
