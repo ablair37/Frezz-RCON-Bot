@@ -244,7 +244,7 @@ export class PunishmentService {
     if (!(await this.store.claimReport(idempotencyKey))) {
       return { duplicate, punishment: saved, adminActionRecorded: false };
     }
-    this.scheduleReport(persisted.punishment);
+    if (!input.suppressReport) this.scheduleReport(persisted.punishment);
     return {
       duplicate,
       punishment: persisted.punishment,
