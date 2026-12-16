@@ -577,7 +577,7 @@ export function createApplication(
     if (stopRequested) throw new Error('Application stopped during startup');
   }
   async function clean() {
-    await services?.stopCommandIntake();
+    services?.stopCommandIntake();
     const failures: unknown[] = [];
     // Leave room for the process handler's 10-second emergency deadline. A stalled
     // command must not prevent sockets, hooks and the database from being closed.
