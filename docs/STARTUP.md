@@ -53,6 +53,41 @@ The bot refreshes guild roles when a moderator requests an extension and when a 
 acts. Configure reviewer grants as described in [Ban escalation](../src/features/moderation/ESCALATION.md).
 Shutdown waits for active decisions before closing RCON.
 
+## Ban appeals
+
+Off by default. To turn it on, add a top-level `appeals` block:
+
+```json
+"appeals": {
+  "enabled": true,
+  "channel": "<panel channel id>",
+  "category": "<ticket category id>",
+  "cooldownHours": 72
+}
+```
+
+- `channel`: the text channel that holds the pinned **Appeal a ban** message. Players need
+  View Channel there.
+- `category`: where each appeal gets its own private channel. Only the player, the bot and
+  roles with the `appeals` permission can see it.
+- `cooldownHours` (default 72): how long a ban must wait after a denied appeal before it can
+  be appealed again.
+- Permissions: add `appeals` to a role's `commands` to see and decide tickets. Approving also
+  needs `unban` (or `globalunban` for a global ban). A role with `servers` covers only those
+  servers' bans, and global bans need an unscoped role. Roles are fetched fresh on every click.
+- Bot permissions: View Channel, Send Messages, Embed Links and Pin Messages in `channel`, and
+  Manage Channels plus Manage Roles in `category`, so it can create channels with permission
+  overwrites.
+- Guards: one open appeal per ban, at most 3 open appeals per Discord account, and no ticket
+  unless the player has an active ban in the punishment history. A Discord account linked to a
+  different player cannot appeal.
+- Approving unbans through the moderation policy check and the punishment service, so the unban
+  is attributed to the reviewer, audited, and its broadcast is echo-matched. Only `unban <PlayFab
+  ID>` and `banlist` are sent; appeal text never reaches RCON. Global bans stay open until the
+  global unban path (#118) is wired in.
+- The bot does not close or delete tickets. Staff remove them when they are done.
+- `/history` for a player lists their latest appeals.
+
 ## Punishment attribution
 
 Set `servers[].rcon.punishmentActor` to the verified actor from that server's **bot-issued**
