@@ -799,7 +799,6 @@ describe('ban escalation startup', () => {
     } as never);
     const authorize = vi.spyOn(policy, 'authorize').mockResolvedValue({ allowed: true } as never);
     const echo = vi.spyOn(punishments, 'registerExpectedEcho');
-    const audit = vi.spyOn(punishments, 'recordPunishment').mockResolvedValue({} as never);
     let release!: (reply: string) => void;
     const readback = new Promise<string>((resolve) => {
       release = resolve;
@@ -822,9 +821,11 @@ describe('ban escalation startup', () => {
     expect(echo).toHaveBeenCalledWith(
       expect.objectContaining({ admin: { source: 'console', name: 'Verified RCON' } }),
     );
-    expect(audit).toHaveBeenCalledWith(
+    expect(moderationStore.persistPunishment).toHaveBeenLastCalledWith(
       expect.objectContaining({
         idempotencyKey: saved!.id,
+        durationMinutes: 120,
+        playFabId: playerId,
         admin: { source: 'discord', discordId: reviewer, name: 'Reviewer' },
       }),
     );
