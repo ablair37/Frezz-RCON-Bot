@@ -369,6 +369,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     automod,
     stopCommandIntake() {
       acceptingCommands = false;
+      mapvote.stop();
     },
     installHooks() {
       acceptingCommands = true;
