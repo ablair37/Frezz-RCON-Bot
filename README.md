@@ -4,6 +4,8 @@ Discord + RCON bot for the Fred's Fights Mordhau servers. It replaces the old "S
 
 - What we're building and how: [`docs/PLAN.md`](docs/PLAN.md)
 - What the old bot did, and its bugs: [`docs/audit/`](docs/audit/)
+- Updating an existing config: [configuration migration](docs/CONFIG-MIGRATION.md)
+- Importing old bot data: [legacy importer](docs/IMPORT.md)
 - Rules for everyone working on the repo (humans and AI agents): [`AGENTS.md`](AGENTS.md)
 
 ## Setup
@@ -26,7 +28,8 @@ Discord + RCON bot for the Fred's Fights Mordhau servers. It replaces the old "S
 | Command             | What it does                                         |
 | ------------------- | ---------------------------------------------------- |
 | `npm run dev`       | Run from source, restarting on changes               |
-| `npm run build`     | Compile TypeScript to `dist/`                        |
+| `npm run build`     | Compile the bot and legacy importer to `dist/`       |
+| `npm run import:legacy -- --help` | Show compiled importer options (build first) |
 | `npm start`         | Run the compiled bot from `dist/`                    |
 | `npm run lint`      | ESLint, plus a Prettier formatting check             |
 | `npm run format`    | Fix formatting with Prettier                         |
