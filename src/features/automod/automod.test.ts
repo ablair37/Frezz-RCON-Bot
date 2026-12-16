@@ -327,6 +327,27 @@ function deferred<T>() {
 }
 
 describe('AutoModService', () => {
+  it('rejects parsed Steam64 identities before infractions, echo registration or RCON', async () => {
+    const t = setup();
+    await t.service.start();
+    const id = '76561198000000000';
+    const event = parseBroadcast(`Login: badword (${id}) logged in`);
+    if (event.type !== 'login') throw new Error('Expected parsed login');
+    t.emitter.emit('login', {
+      serverId: 'eu1',
+      serverName: 'EU 1',
+      event,
+      player: { playFabId: id, name: 'badword', ping: null, team: null, joinedAt: new Date(NOW) },
+    });
+    t.chat('badword', id);
+    await t.service.flush();
+    expect(t.infractions.rows).toEqual([]);
+    expect(t.sent).toEqual([]);
+    expect(t.echoes).toEqual([]);
+    expect(t.records).toEqual([]);
+    await t.service.stop();
+  });
+
   it('keeps the latest edits when an older refresh completes last', async () => {
     const t = setup();
     await t.service.start();
@@ -527,6 +548,7 @@ describe('AutoModService', () => {
 
   it.each([
     '',
+    'OK',
     'Not authenticated',
     'Command not processed successfully.',
     'Unknown response',
@@ -555,6 +577,20 @@ describe('AutoModService', () => {
     await t.service.flush();
     expect(t.alerts[0]).toMatchObject({ action: 'kick', outcome: 'applied' });
     expect(t.records.map(({ type }) => type)).toEqual(['kick']);
+    await t.service.stop();
+  });
+
+  it('requires processed-successfully for timed punishments even when kick succeeded is accepted', async () => {
+    const t = setup({ reply: 'succeeded' });
+    await t.service.start();
+    for (let i = 0; i < 4; i += 1) t.chat('badword');
+    await t.service.flush();
+    expect(t.records.map(({ type }) => type)).toEqual(['kick']);
+    expect(t.alerts.slice(1).map(({ outcome }) => outcome)).toEqual([
+      'failed',
+      'applied',
+      'failed',
+    ]);
     await t.service.stop();
   });
 

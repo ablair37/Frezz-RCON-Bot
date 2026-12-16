@@ -70,3 +70,16 @@ need reconciliation. Partial startup uses the same cleanup path.
 
 Tests substitute external I/O. No live database, Discord guild, PlayFab account or game server
 was contacted to validate this wiring. Deployment still needs a live smoke test.
+
+### Additional review follow-ups
+
+AutoMod ignores outdated word-list snapshots. A saved edit whose reload fails reports that
+the live filter was not refreshed; retrying the edit reloads it. Entries normalize whitespace,
+must contain matchable text, and prefixes need at least three characters before `*`.
+Unsupported player IDs are skipped before persistence or enforcement until PlayFab identity
+resolution is available. A missing punishment actor produces a startup warning. AutoMod
+alerts include the server, source text, count and duration with Discord text escaped.
+
+RCON free-text paths share Unicode-aware control/delimiter removal and code-point length limits.
+Automated kick acknowledgments accept `succeeded` or `processed successfully`; timed
+punishments require `processed successfully`, matching in-game moderation.

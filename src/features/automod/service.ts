@@ -129,8 +129,7 @@ const FAILURE_RE =
   /\b(unknown\s+command|invalid|failed|failure|error|not\s+connected|denied|not\s+found|no\s+such|no\s+player)\b/i;
 
 // Mordhau may leave say unacknowledged or echo the message. Punishments require a status line.
-const PUNISHMENT_ACK =
-  /^(?:ok|(?:(?:command|kick|mute|ban)(?: request)? )?(?:processed successfully|succeeded))[.!]?$/i;
+const PUNISHMENT_ACK = /^(?:(?:command|kick|mute|ban)(?: request)? )?processed successfully[.!]?$/i;
 
 /** Alert outcome for a global fan-out: all, some or none of the attempted servers succeeded. */
 function globalOutcome(result: ApplyGlobalResult): { outcome: AutoModOutcome; detail: string } {
@@ -354,10 +353,20 @@ export class AutoModService {
     if (!this.loaded) await this.reloadWords();
   }
 
+  private supportedPlayer(id: string, serverId: string): boolean {
+    if (/^[A-F0-9]{14,16}$/.test(id)) return true;
+    this.logger?.warn(
+      { serverId, playerId: id },
+      'AutoMod skipped unsupported player ID; PlayFab identity required',
+    );
+    return false;
+  }
+
   private async handleChat(payload: ServerChatEvent): Promise<void> {
     await this.ensureWords();
     const { event } = payload;
     const playFabId = event.playFabId.trim().toUpperCase();
+    if (!this.supportedPlayer(playFabId, payload.serverId)) return;
     const matched = this.check(event.message);
     if (matched.length === 0) return;
     const server = this.servers.get(payload.serverId)!.config;
@@ -416,6 +425,7 @@ export class AutoModService {
     await this.ensureWords();
     const name = payload.player.name || payload.event.name;
     const playFabId = (payload.player.playFabId || payload.event.playFabId).trim().toUpperCase();
+    if (!this.supportedPlayer(playFabId, payload.serverId)) return;
     const matched = this.check(name);
     if (matched.length === 0) return;
     const server = this.servers.get(payload.serverId)!.config;
@@ -552,7 +562,8 @@ export class AutoModService {
     const response = reply.replace(/\0+$/g, '').trim();
     const status = response.split(/\r?\n/, 1)[0]?.trim() ?? '';
     const accepted = type
-      ? PUNISHMENT_ACK.test(status)
+      ? PUNISHMENT_ACK.test(status) ||
+        (type === 'kick' && /^(?:kick )?succeeded[.!]?$/i.test(status))
       : !FAILURE_RE.test(response) || /processed\s+successfully/i.test(response);
     if (!accepted) {
       cancelEcho?.();

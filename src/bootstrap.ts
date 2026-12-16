@@ -78,6 +78,17 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
   const pendingEvents = new Set<Promise<unknown>>();
   let acceptingCommands = false;
   let intakeStopped = false;
+  for (const server of config.servers) {
+    if (
+      !server.rcon.punishmentActor &&
+      (server.automod || config.warns.thresholds.some((step) => step.action !== 'message'))
+    ) {
+      logger.warn(
+        { serverId: server.id },
+        'Missing punishmentActor: automated punishments will fail closed on this server',
+      );
+    }
+  }
   const manager = new ServerManager({
     servers: config.servers,
     discordRoles: config.discord.roles,
@@ -92,7 +103,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         if (!acceptingCommands)
           return ctx.reply('The bot is stopping; try again after it restarts.');
         const task = Promise.resolve().then(() => command.execute(ctx));
-        track(task, 'Discord command');
+        track(task, 'Discord command', false, false);
         return task;
       },
     })),
@@ -294,7 +305,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     alertSink: async (alert) => {
       await sendChannelMessage(discord.client, alert.channelId, {
         content:
-          `AutoMod ${alert.kind}: ${escapeDiscordText(alert.playerName)} (${alert.playFabId})\n${alert.action ?? 'No action'}: ${alert.outcome}\n${escapeDiscordText(alert.detail ?? alert.matchedWords.join(', '))}`.slice(
+          `AutoMod ${alert.kind} on ${escapeDiscordText(alert.serverName)}: ${escapeDiscordText(alert.playerName)} (${alert.playFabId})\n${alert.action ?? 'No action'}: ${alert.outcome}; count: ${alert.count ?? 'unknown'}; duration: ${alert.durationMinutes ?? 'n/a'} minutes\n${escapeDiscordText(alert.detail ?? alert.matchedWords.join(', '))}${alert.text ? `\nText: ${escapeDiscordText(alert.text)}` : ''}`.slice(
             0,
             2000,
           ),
@@ -314,11 +325,16 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
   });
 
-  function track(operation: Promise<unknown>, label: string, events = false): void {
+  function track(
+    operation: Promise<unknown>,
+    label: string,
+    events = false,
+    logError = true,
+  ): void {
     const tasks = events ? pendingEvents : pending;
     const task = operation
       .catch((error: unknown) => {
-        logger.error({ err: error, service: label }, 'Runtime event handler failed');
+        if (logError) logger.error({ err: error, service: label }, 'Runtime event handler failed');
       })
       .finally(() => {
         tasks.delete(task);

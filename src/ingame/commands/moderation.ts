@@ -1,3 +1,4 @@
+import { sanitizeRconFreeText } from '../../rcon/text.js';
 import { randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
 import { resolvePlayer } from '../../discord/players.js';
@@ -103,11 +104,7 @@ function supportedIdentity(id: string, role: 'target' | 'admin'): string {
 }
 
 function cleanText(value: string, maxLength = 200): string {
-  const cleaned = value
-    .replace(/[\p{Cc}\p{Cf};|]+/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return Array.from(cleaned).slice(0, maxLength).join('');
+  return sanitizeRconFreeText(value, maxLength);
 }
 
 interface ParsedAction {

@@ -27,6 +27,20 @@ function context(action = 'add', word = ' BadWord* ', page: number | null = null
 afterEach(() => setDefaultAutoModService(undefined));
 
 describe('/automod', () => {
+  it.each(['*', '!!!', '--', 'a*', 'ab*'])(
+    'rejects ineffective or overly broad entry %s',
+    async (word) => {
+      const words = service();
+      await createAutoModCommand(words).execute(context('add', word));
+      expect(words.addWord).not.toHaveBeenCalled();
+    },
+  );
+  it('collapses internal whitespace for persisted edits', async () => {
+    const words = service();
+    await createAutoModCommand(words).execute(context('add', ' bad   word '));
+    expect(words.addWord).toHaveBeenCalledWith('bad word', '100000000000003');
+  });
+
   it.each(['add', 'remove'])(
     'reports a saved %s with an unconfirmed live refresh',
     async (action) => {

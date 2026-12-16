@@ -416,7 +416,7 @@ describe('production composition with external I/O stubbed', () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     runtime.manager.emit('chat', chat);
     expect(runtime.manager.stop).not.toHaveBeenCalled();
-    release('OK');
+    release('Command processed successfully.');
     await stopping;
     expect(send).toHaveBeenCalledOnce();
     expect(record).toHaveBeenCalledOnce();
@@ -455,7 +455,9 @@ describe('production composition with external I/O stubbed', () => {
       expect.objectContaining({ type: 'warn', suppressReport: true }),
     );
     vi.spyOn(runtime.manager, 'isLiveAdmin').mockReturnValue(false);
-    const send = vi.spyOn(runtime.manager, 'send').mockResolvedValue('OK');
+    const send = vi
+      .spyOn(runtime.manager, 'send')
+      .mockResolvedValue('Command processed successfully.');
     const echo = vi.spyOn(runtime.punishments, 'registerExpectedEcho');
     runtime.manager.emit('chat', {
       serverId: 'eu_1',
