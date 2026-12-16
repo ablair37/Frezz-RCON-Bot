@@ -31,6 +31,54 @@ Interactive reports use bot-authored channel messages because ordinary incoming 
 
 Tests use real policy and punishment services with in-memory persistence and synthetic RCON/Discord boundaries. Mongo compare-and-set/index shape is checked with model doubles. Live Mongo concurrency, Discord delivery and game-server protocol compatibility still require deployment smoke tests.
 
+## Delivery recovery (#135)
+
+New requests start as `delivering`, with a 30-second delivery lease. Only the conditional write
+that saves the notification changes them to reviewable `pending`. A create or delivery timeout
+is not cancellation: late completions are observed, and cleanup can only retire an undelivered
+request. A delayed notification save cannot overwrite a request that recovery already retired.
+Conversely, a successfully saved notification or concurrent reviewer claim is preserved when
+its acknowledgement times out. Replies include the UUID and reflect the authoritative state.
+
+Recovery is persisted, not dependent on the original process:
+
+- Before a replacement submission, the service recovers stale delivery work for that ban.
+- The configured owner can run `/escalationdelivery list` to discover up to 20 stale
+  deliveries or queued message edits, with active stale deliveries first and oldest first within
+  each group, or `/escalationdelivery list request:<UUID>` to inspect one
+  request even after cleanup finishes. If an uncertain create has not appeared yet, check again
+  after 30 seconds.
+- `/escalationdelivery recover` retires up to 20 stale deliveries and retries failed notification
+  edits. Run it again for additional batches. Failed edits cannot block recovery of newer active
+  deliveries; queued edits remain visible until their permission/network problem is fixed.
+  It never calls the policy or RCON, never approves a
+  request, and never changes delivered pending, processing, unknown, or decided requests.
+- The command is private, restricted to the exact configured owner in the configured guild,
+  and defaults to no member permissions. Grant the owner its Discord integration permission
+  when they are not a guild administrator.
+- Legacy pending rows without a saved notification become eligible after 30 seconds. Fresh
+  deliveries stay protected. Failed Discord edits retain a durable retry flag; failed recovery
+  writes remain discoverable. Fix missing Discord permissions before retrying.
+
+A late Discord message is saved and its controls are cleared when its response arrives.
+If the process died or Discord lost that response, the message UUID still identifies the saved
+request: clicking its stale control in the configured escalation channel retires any eligible
+orphan, records that location, and clears its controls without sending a punishment. Owners can
+also inspect the UUID and remove such a stale Discord message manually. Recovery does not scan
+all channel history or replay message creation. The original punishment report stays usable
+when delivery fails, so a fresh request can be submitted.
+
+The public component handler also binds an opening modal to its original channel/message and
+the punishment ID on that report's escalation button (N1). Expiry of delivered requests still
+runs on review/replacement and refreshes stale controls as described above (N3); there is no
+background expiry timer. Delivery recovery is available through the registered owner command
+without any new bootstrap wiring. Existing index initialization picks up the delivery indexes.
+
+Regression tests cover held creates, held/lost notification acknowledgements, late Discord
+responses, cleanup failures, a fresh service after restart, and concurrent approval. The smoke
+suite additionally checks the conditional writes and cleanup acknowledgements against a
+local disposable MongoDB. No live game or Discord server is used.
+
 ## Manual recovery
 
 After manually inspecting the server banlist, policy admission and canonical punishment audit, the configured bot owner (`discord.ownerId`, falling back to `OWNER_DISCORD_ID`) can use:
@@ -40,6 +88,6 @@ After manually inspecting the server banlist, policy admission and canonical pun
 
 New processing claims record `processingAt`; recovery waits at least two minutes from that timestamp. Legacy processing rows without it use the request date. Pending and completed decisions are not eligible. A concurrent final transition and resolution cannot both win. Existing Discord messages are not rewritten by this command; their controls reject further decisions against the saved terminal state. If persistence times out, re-read the list and saved record before retrying.
 
-Delivery orphan recovery (late create/notification writes and restart reconciliation) remains tracked in [#135](https://github.com/ablair37/Frezz-RCON-Bot/issues/135). Pending requests without notifications are outside this recovery command. Keep escalation disabled on real servers until the required review and deployment smoke checks are complete.
+Delivery orphan recovery is handled separately by `/escalationdelivery`, described above. Pending requests without notifications are outside `/escalationresolve`. Keep escalation disabled on real servers until the required review and deployment smoke checks are complete.
 
 Codex Banhammer (Adam's agent)
