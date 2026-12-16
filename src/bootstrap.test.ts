@@ -1007,6 +1007,7 @@ describe('ban escalation startup', () => {
     vi.spyOn(store, 'loadBan').mockResolvedValue(punishment);
     vi.spyOn(store, 'latestAction').mockResolvedValue(banId);
     vi.spyOn(store, 'expire').mockResolvedValue([]);
+    vi.spyOn(store, 'failUndelivered').mockResolvedValue(null);
     let saved: EscalationRequest | undefined;
     vi.spyOn(store, 'create').mockImplementation((request) => {
       saved = request;

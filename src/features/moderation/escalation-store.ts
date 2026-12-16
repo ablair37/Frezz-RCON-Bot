@@ -30,6 +30,7 @@ export interface EscalationRequest {
   denialReason?: string;
   outcome?: string;
 }
+export type UndeliveredMatch = { id: string } | { banId: string; before: Date };
 export interface EscalationStore {
   get(id: string): Promise<EscalationRequest | null>;
   create(request: EscalationRequest): Promise<void>;
@@ -39,6 +40,8 @@ export interface EscalationStore {
     patch: Partial<EscalationRequest>,
   ): Promise<EscalationRequest | null>;
   expire(banId: string, now: Date): Promise<EscalationRequest[]>;
+  /** Atomically fail a pending request, only while no notification message is bound to it. */
+  failUndelivered(match: UndeliveredMatch): Promise<EscalationRequest | null>;
   loadBan(id: string): Promise<PersistedPunishment | null>;
   latestAction(serverId: string, playerId: string): Promise<string | null>;
 }
@@ -112,6 +115,27 @@ export class MongoEscalationStore implements EscalationStore {
       if (!row) return expired;
       expired.push(row);
     }
+  }
+  async failUndelivered(match: UndeliveredMatch): Promise<EscalationRequest | null> {
+    // A notification write and this cleanup race on the same row: whichever commits
+    // first makes the other's condition false.
+    return EscalationModel.findOneAndUpdate(
+      {
+        ...('id' in match
+          ? { id: match.id }
+          : { banId: match.banId, date: { $lte: match.before } }),
+        status: 'pending',
+        notification: { $exists: false },
+      },
+      {
+        $set: {
+          status: 'failed',
+          active: false,
+          outcome: 'Request was not delivered; no punishment was sent.',
+        },
+      },
+      { new: true },
+    ).lean();
   }
   async loadBan(id: string): Promise<PersistedPunishment | null> {
     if (!/^[a-f0-9]{24}$/i.test(id)) return null;

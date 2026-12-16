@@ -80,40 +80,42 @@ export function createEscalationTransport(
       request.requestedMinutes === 0
         ? 'Permanent'
         : `${request.requestedMinutes} minutes from approval`;
-    const message = (await escalationBound(
-      rest.post(Routes.channelMessages(channelId), {
-        body: {
-          content: roleIds.map((id) => `<@&${id}>`).join(' '),
-          allowed_mentions: { parse: [], roles: roleIds },
-          embeds: [
-            {
-              title: 'Ban escalation request',
-              fields: [
-                {
-                  name: 'Player / server',
-                  value: `${safe(request.playerName).slice(0, 200)} (${request.playerId})\n${safe(request.serverId)}`,
-                },
-                {
-                  name: 'Current / requested',
-                  value: `${request.originalMinutes} minutes → ${minutes}`,
-                },
-                {
-                  name: 'Requested by',
-                  value: `${safe(request.requesterName).slice(0, 150)} (${request.requesterId})`,
-                },
-                { name: 'Reason', value: safe(request.reason).slice(0, 1000) },
-              ],
-              footer: { text: `Request ${request.id}; expires ${request.expiresAt.toISOString()}` },
-            },
-          ],
-          components: buttons(request.id),
-        },
-      }),
-    )) as APIMessage;
+    // No deadline here: EscalationService bounds this call, and needs the message ID
+    // if Discord delivers after that deadline.
+    const message = (await rest.post(Routes.channelMessages(channelId), {
+      body: {
+        content: roleIds.map((id) => `<@&${id}>`).join(' '),
+        allowed_mentions: { parse: [], roles: roleIds },
+        embeds: [
+          {
+            title: 'Ban escalation request',
+            fields: [
+              {
+                name: 'Player / server',
+                value: `${safe(request.playerName).slice(0, 200)} (${request.playerId})\n${safe(request.serverId)}`,
+              },
+              {
+                name: 'Current / requested',
+                value: `${request.originalMinutes} minutes → ${minutes}`,
+              },
+              {
+                name: 'Requested by',
+                value: `${safe(request.requesterName).slice(0, 150)} (${request.requesterId})`,
+              },
+              { name: 'Reason', value: safe(request.reason).slice(0, 1000) },
+            ],
+            footer: { text: `Request ${request.id}; expires ${request.expiresAt.toISOString()}` },
+          },
+        ],
+        components: buttons(request.id),
+      },
+    })) as APIMessage;
     return { channelId, messageId: message.id };
   }
-  async function update(request: EscalationRequest): Promise<void> {
-    const locations = [request.source, ...(request.notification ? [request.notification] : [])];
+  async function update(
+    request: EscalationRequest,
+    locations = [request.source, ...(request.notification ? [request.notification] : [])],
+  ): Promise<void> {
     const results = await Promise.allSettled(
       locations.map(async (location) => {
         const route = Routes.channelMessage(location.channelId, location.messageId);
