@@ -665,7 +665,7 @@ describe('ban escalation startup', () => {
     expect(discordStart).not.toHaveBeenCalled();
   });
 
-  it('keeps normal reports available without an RCON actor', async () => {
+  it('disables escalation when the verified RCON actor is missing', async () => {
     const { app, config, indexes } = configure();
     delete config.servers[0]!.rcon.punishmentActor;
     await app.start();
@@ -696,7 +696,7 @@ describe('ban escalation startup', () => {
       members: { fetch: fetchMember },
     } as never);
     vi.spyOn(defaultAdminIdentityService, 'resolveIdentity').mockResolvedValue(null);
-    vi.spyOn(playfab, 'lookupPlayer').mockResolvedValue(null as never);
+    vi.spyOn(playfab, 'lookupPlayer').mockResolvedValue(null);
     const moderationStore = MongoModerationStore.prototype;
     vi.spyOn(moderationStore, 'persistPunishment').mockImplementation((input) =>
       Promise.resolve({
@@ -715,8 +715,18 @@ describe('ban escalation startup', () => {
       playerName: 'Player',
       admin: { source: 'discord' as const, name: 'Mod', discordId: moderator },
     };
+    const plain = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(discord.client.channels, 'fetch').mockResolvedValue({
+      isSendable: () => true,
+      send: plain,
+    } as never);
+    post.mockRejectedValueOnce(new Error('Discord rejected interactive report'));
+    await punishments.recordPunishment(input);
+    await punishments.flush();
+    expect(plain).toHaveBeenCalledOnce();
     const { punishment } = await punishments.recordPunishment(input);
     await punishments.flush();
+    expect(plain).toHaveBeenCalledOnce();
     const buttonId = 'xesc:req:' + banId;
     expect(post).toHaveBeenCalledWith(
       '/channels/' + reports + '/messages',
