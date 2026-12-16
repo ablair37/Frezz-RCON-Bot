@@ -255,7 +255,10 @@ function toRefs(players: readonly OnlinePlayer[]): PlayerRef[] {
   return players.map((p) => ({ id: p.playFabId.toUpperCase(), name: p.name }));
 }
 
-function onlinePlayers(manager: ModerationManagerLike, serverId: string): PlayerRef[] {
+function onlinePlayers(
+  manager: Pick<ModerationManagerLike, 'getOnlinePlayers'>,
+  serverId: string,
+): PlayerRef[] {
   try {
     return toRefs(manager.getOnlinePlayers(serverId));
   } catch {
@@ -265,21 +268,19 @@ function onlinePlayers(manager: ModerationManagerLike, serverId: string): Player
 
 /** Online-player autocomplete across the servers the member may use (or the chosen one). */
 export function playerAutocomplete(deps: ModerationDeps) {
+  return onlinePlayerAutocomplete(() => resolveDeps(deps).manager);
+}
+
+/** Same as `playerAutocomplete`, for commands that resolve their manager another way. */
+export function onlinePlayerAutocomplete(
+  getManager: () => Pick<ModerationManagerLike, 'getOnlinePlayers'> | undefined,
+) {
   return (ctx: AutocompleteContext): { name: string; value: string }[] => {
-    const manager = resolveDeps(deps).manager;
+    const manager = getManager();
     if (!manager) return [];
     const focused = ctx.interaction.options.getFocused(true);
     if (focused.name !== PLAYER_OPTION) return [];
-    const seen = new Set<string>();
-    const players: PlayerRef[] = [];
-    for (const server of ctx.servers) {
-      for (const player of onlinePlayers(manager, server.id)) {
-        if (seen.has(player.id)) continue;
-        seen.add(player.id);
-        players.push(player);
-      }
-    }
-    return playerChoices(String(focused.value), players);
+    return playerChoices(String(focused.value), onlinePlayersOn(manager, ctx.servers));
   };
 }
 
@@ -297,8 +298,33 @@ export async function resolveTarget(
   server: ServerConfig,
   allowOffline: boolean,
 ): Promise<TargetResult> {
+  return resolvePlayerInput(ctx, onlinePlayers(manager, server.id), allowOffline);
+}
+
+/** Online players of every listed server, each player once. */
+export function onlinePlayersOn(
+  manager: Pick<ModerationManagerLike, 'getOnlinePlayers'>,
+  servers: readonly Pick<ServerConfig, 'id'>[],
+): PlayerRef[] {
+  const seen = new Set<string>();
+  const players: PlayerRef[] = [];
+  for (const server of servers) {
+    for (const player of onlinePlayers(manager, server.id)) {
+      if (seen.has(player.id)) continue;
+      seen.add(player.id);
+      players.push(player);
+    }
+  }
+  return players;
+}
+
+/** Resolves the `player` option against `players`, with the same prompts as `resolveTarget`. */
+export async function resolvePlayerInput(
+  ctx: CommandContext,
+  players: readonly PlayerRef[],
+  allowOffline: boolean,
+): Promise<TargetResult> {
   const input = readString(ctx, PLAYER_OPTION) ?? '';
-  const players = onlinePlayers(manager, server.id);
   const picked = await pickPlayer(ctx.interaction, input, players);
   switch (picked.kind) {
     case 'player':
