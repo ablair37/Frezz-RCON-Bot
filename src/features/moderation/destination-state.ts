@@ -76,6 +76,21 @@ export const destinationState = {
       .lean()
       .exec();
   },
+  /** Newest source event time for this player, server and kind, confirmed or uncertain.
+   * Event ordering must see a newer restriction even when its reply never arrived. */
+  async latestEventAt(
+    playFabId: string,
+    serverId: string,
+    kind: 'ban' | 'mute',
+  ): Promise<Date | null> {
+    const [row] = await model
+      .aggregate<{ latest: Date | null }>([
+        { $match: { playFabId, serverId, kind } },
+        { $group: { _id: null, latest: { $max: { $ifNull: ['$eventAt', '$date'] } } } },
+      ])
+      .exec();
+    return row?.latest ?? null;
+  },
   async longestPossibleEnd(
     playFabId: string,
     serverId: string,

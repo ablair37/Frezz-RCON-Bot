@@ -59,4 +59,15 @@ describe('destination delivery evidence', () => {
       })),
     );
   });
+
+  it('orders events by every receipt, including uncertain ones', async () => {
+    const aggregate = vi
+      .spyOn(model, 'aggregate')
+      .mockReturnValue({ exec: () => Promise.resolve([{ latest: new Date(5000) }]) } as never);
+    expect(await destinationState.latestEventAt('AABBCCDDEEFF0011', 'eu1', 'ban')).toEqual(
+      new Date(5000),
+    );
+    const [match] = aggregate.mock.calls[0]![0] as [{ $match: Record<string, unknown> }];
+    expect(match.$match).toEqual({ playFabId: 'AABBCCDDEEFF0011', serverId: 'eu1', kind: 'ban' });
+  });
 });

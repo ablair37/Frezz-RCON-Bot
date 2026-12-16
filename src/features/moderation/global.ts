@@ -715,7 +715,9 @@ export class GlobalPunishmentService {
       }
     }
     if (job.order) {
-      const confirmed = await destinationState.latestConfirmed(
+      // Persisted evidence includes uncertain attempts, so a restart cannot let an older
+      // release overtake a newer restriction whose reply never arrived.
+      const persisted = await destinationState.latestEventAt(
         job.playFabId,
         server.id,
         job.action === 'ban' || job.action === 'unban' ? 'ban' : 'mute',
@@ -725,7 +727,7 @@ export class GlobalPunishmentService {
         latest &&
         (latest.time > job.order.time ||
           (latest.time === job.order.time && latest.sequence > job.order.sequence));
-      if (newer || (confirmed && (confirmed.eventAt ?? confirmed.date) > job.eventAt))
+      if (newer || (persisted && persisted > job.eventAt))
         return { ...base, outcome: 'skipped', skipReason: 'stale_event' };
     }
     // The caller already reported a timeout for this server: never send a late, unaudited command.

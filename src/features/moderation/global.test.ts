@@ -63,6 +63,14 @@ beforeEach(() => {
         .sort((a, b) => b.date.getTime() - a.date.getTime())[0] ?? null,
     ),
   );
+  vi.spyOn(destinationState, 'latestEventAt').mockImplementation((id, server, kind) =>
+    Promise.resolve(
+      receipts
+        .filter((r) => r.serverId === server && r.playFabId === id && r.kind === kind)
+        .map((r) => r.eventAt ?? r.date)
+        .sort((a, b) => b.getTime() - a.getTime())[0] ?? null,
+    ),
+  );
   vi.spyOn(destinationState, 'longestPossibleEnd').mockImplementation(
     (id, server, kind, since, now) => {
       const candidates = receipts.filter(
@@ -1448,5 +1456,30 @@ describe('global punishment review races', () => {
     });
     expect(result?.results[0]?.skipReason).toBe('stale_event');
     expect(next.sent).toEqual([]);
+  });
+  it('an old sync release after restart cannot clear a newer restriction whose reply timed out', async () => {
+    fakePunishments([]);
+    const t = setup({
+      cfg: oneServer,
+      activeLookup: 'default',
+      reply: () => new Promise<string>(() => undefined),
+    });
+    const applied = await t.service.apply(ban);
+    expect(applied.uncertain).toBe(1);
+    const lookup = new MongoActivePunishmentLookup(() => NOW);
+    expect(await lookup.activeUntil(ID, 'eu2', 'ban')).not.toBeNull();
+
+    const next = setup({ cfg: oneServer, activeLookup: 'default' });
+    const result = await next.service.syncFromServer({
+      sourceServerId: 'eu1',
+      occurredAt: new Date(NOW - 1000),
+      action: 'unban',
+      playFabId: ID,
+      admin: ADMIN,
+      idempotencyKey: 'old-unban',
+    });
+    expect(result?.results[0]?.skipReason).toBe('stale_event');
+    expect(next.sent).toEqual([]);
+    expect(await lookup.activeUntil(ID, 'eu2', 'ban')).not.toBeNull();
   });
 });
