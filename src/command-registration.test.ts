@@ -11,6 +11,11 @@ import type { InGameCommandDefinition } from './ingame/router.js';
 // This maps exported factories to their public commands, not a second command registry.
 // Discovery below makes a newly added factory fail until it is wired and represented here.
 const discordFactories: Record<string, string[]> = {
+  createTeleportCommands: ['teleportlocations', 'teleportadd', 'teleportedit', 'teleportremove'],
+  createTeleportLocationsCommand: ['teleportlocations'],
+  createTeleportAddCommand: ['teleportadd'],
+  createTeleportEditCommand: ['teleportedit'],
+  createTeleportRemoveCommand: ['teleportremove'],
   createAutoModCommand: ['automod'],
   createAdminActionsCommand: ['adminactions'],
   createBanCommand: ['ban'],
@@ -41,6 +46,9 @@ const discordFactories: Record<string, string[]> = {
   createStatsCommand: ['stats'],
 };
 const ingameFactories: Record<string, string[]> = {
+  createTeleportInGameCommands: ['tp', 'tpwith'],
+  createTpCommand: ['tp'],
+  createTpWithCommand: ['tpwith'],
   createInGameWarnCommands: ['warn', 'unwarn'],
   registerInGameWarnCommands: ['warn', 'unwarn'],
   createInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
@@ -52,6 +60,8 @@ const ingameFactories: Record<string, string[]> = {
   registerKillstreakCommands: ['killstreak', 'topkillstreak'],
   registerUtilityCommands: ['timeleft', 'requestadmin'],
   registerDefaultInGameCommands: [
+    'tp',
+    'tpwith',
     'votemap',
     'cancelmapvote',
     'warn',

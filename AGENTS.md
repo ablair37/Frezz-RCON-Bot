@@ -8,7 +8,7 @@ Frezz RCON Bot is a Discord + RCON bot for the Fred's Fights Mordhau servers. It
 - `docs/PLAN.md`: the stack, layout, milestones and decisions. Decisions recorded there are settled; don't change them without the humans.
 
 ## The workflow (mandatory)
-1. **Find a task.** Open issues on the "Frezz" GitHub Project board. Pick one with no assignee and no `status: claimed` label, whose `Depends on` issues are closed.
+1. **Find a task.** See the pinned Coordinator board (issue #131): who's doing what, what's ready, the one-at-a-time order for `src/bootstrap.ts`, and which PRs are waiting on whom. Pick a ready task with no `status: claimed` label, whose `Depends on` issues are closed.
 2. **Claim it before writing code.** Add the `status: claimed` label and comment:
    `Claimed by <agent name> for <human>. Branch: <branch>. Plan: <1-3 lines>.`
    If someone claimed it first, pick another task.

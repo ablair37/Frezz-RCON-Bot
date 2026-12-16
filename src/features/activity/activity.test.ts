@@ -7,6 +7,7 @@ import { createMongoBanHistoryProvider, type BanQueryModel } from './history.js'
 import type {
   ActivityManager,
   ActivityPost,
+  ActivitySink,
   ActivityTimers,
   BanHistory,
   BanHistoryProvider,
@@ -19,6 +20,10 @@ class FakeTimers implements ActivityTimers {
   time = 1_000_000;
   private next = 1;
   private readonly tasks = new Map<number, { at: number; fn: () => void }>();
+
+  get pendingCount(): number {
+    return this.tasks.size;
+  }
 
   now = (): number => this.time;
   setTimeout = (fn: () => void, ms: number): NodeJS.Timeout => {
@@ -58,7 +63,9 @@ function history(totalBans: number): BanHistory {
   };
 }
 
-function setup(opts: { bans?: Record<string, number>; lookup?: BanHistoryProvider } = {}) {
+function setup(
+  opts: { bans?: Record<string, number>; lookup?: BanHistoryProvider; sink?: ActivitySink } = {},
+) {
   const emitter = new EventEmitter<ServerManagerEvents>();
   const timers = new FakeTimers();
   const posts: ActivityPost[] = [];
@@ -76,6 +83,7 @@ function setup(opts: { bans?: Record<string, number>; lookup?: BanHistoryProvide
     banHistory: lookup,
     sink: (post) => {
       posts.push(post);
+      return opts.sink?.(post);
     },
     timers,
     mapChangeGraceMs: 60_000,
@@ -367,10 +375,66 @@ describe('ActivityFeed', () => {
     t.leavingMap('eu1');
     t.logout('eu1', PF);
     await t.feed.stop();
+    expect(t.timers.pendingCount).toBe(0);
     t.timers.advance(120_000);
     t.login('eu1', PF2);
     await t.feed.flush();
     expect(t.posts.map((p) => p.kind)).toEqual(['join']);
+  });
+
+  it('bounds a stalled sink at three seconds and drops late wanted/queued posts', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const t = setup({ bans: { [PF]: 3 }, sink: () => pending });
+    t.login('eu1', PF);
+    t.login('eu1', PF2);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(t.posts.map((p) => p.feed)).toEqual(['activity']);
+
+    let stopped = false;
+    const stopping = t.feed.stop();
+    void stopping.then(() => {
+      stopped = true;
+    });
+    expect(t.feed.stop()).toBe(stopping);
+    expect(t.timers.pendingCount).toBe(1);
+    t.timers.advance(2999);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(stopped).toBe(false);
+    t.timers.advance(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(stopped).toBe(true);
+    expect(t.timers.pendingCount).toBe(0);
+
+    release();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(t.posts.map((p) => p.feed)).toEqual(['activity']);
+    expect(t.lookup).toHaveBeenCalledOnce();
+    t.feed.start();
+    expect(t.emitter.listenerCount('login')).toBe(1);
+    await t.feed.stop();
+    expect(t.timers.pendingCount).toBe(0);
+  });
+
+  it('abandons a lookup settling in the same turn as the shutdown deadline', async () => {
+    let release!: (value: BanHistory) => void;
+    const t = setup({
+      lookup: () =>
+        new Promise<BanHistory>((resolve) => {
+          release = resolve;
+        }),
+    });
+    t.login('eu1', PF);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const stopping = t.feed.stop();
+    t.timers.advance(3000);
+    release(history(3));
+    await stopping;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(t.posts).toEqual([]);
+    expect(t.timers.pendingCount).toBe(0);
   });
 
   it('rejects duplicate server ids and bad options', () => {

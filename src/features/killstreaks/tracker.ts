@@ -46,6 +46,8 @@ export interface KillstreakTrackerOptions {
   /** Global `killstreaks.messages` config: kill count key -> template. */
   messages?: Readonly<Record<string, string>>;
   sender?: KillstreakSender;
+  /** Independent report sink, e.g. the configured Discord killstreak channel. */
+  report?: KillstreakSender;
   /** Fallback sender: sends announcements in-game via throttled `say`. */
   manager?: KillstreakSaySender;
   logger?: Logger;
@@ -141,6 +143,7 @@ export class KillstreakTracker {
   private readonly states = new Map<string, ServerState>();
   private readonly messages: Readonly<Record<string, string>>;
   private readonly sender: KillstreakSender | undefined;
+  private readonly report: KillstreakSender | undefined;
   private readonly logger: Logger | undefined;
   private readonly now: () => number;
   private readonly endedThreshold: number;
@@ -154,6 +157,7 @@ export class KillstreakTracker {
     }
 
     this.messages = options.messages ?? {};
+    this.report = options.report;
     this.logger = options.logger;
     this.now = options.now ?? Date.now;
     this.endedThreshold = threshold;
@@ -513,14 +517,16 @@ export class KillstreakTracker {
   }
 
   private async announce(serverId: string, message: string): Promise<void> {
-    if (!this.sender) {
-      return;
-    }
-    try {
-      await this.sender(serverId, message);
-    } catch (err) {
-      this.logError(serverId, err, 'announce');
-    }
+    await Promise.all(
+      [this.sender, this.report].map(async (send) => {
+        if (!send) return;
+        try {
+          await send(serverId, message);
+        } catch (err) {
+          this.logError(serverId, err, 'announce');
+        }
+      }),
+    );
   }
 
   private runSafely(serverId: string, context: string, action: () => void): void {

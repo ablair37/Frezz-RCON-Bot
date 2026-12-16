@@ -47,6 +47,8 @@ adminActivitySchema.index({ playFabId: 1, serverId: 1, date: 1, startedAt: 1 }, 
 adminActivitySchema.index({ playFabId: 1, serverId: 1, date: -1 });
 adminActivitySchema.index({ serverId: 1, date: -1 });
 adminActivitySchema.index({ date: -1 });
+// A normal index includes null/missing endedAt values used by startup recovery.
+adminActivitySchema.index({ endedAt: 1 });
 
 export const AdminActivityModel: Model<AdminActivity> =
   (mongoose.models.AdminActivity as Model<AdminActivity> | undefined) ??

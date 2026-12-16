@@ -1,4 +1,5 @@
 import { sanitizeRconFreeText as rconText } from '../../rcon/text.js';
+import { isConfirmedPunishmentResponse } from '../../rcon/punishment-response.js';
 import type { Logger } from 'pino';
 import type {
   ExpectedEchoInput,
@@ -19,6 +20,15 @@ export const AUTOMOD_ADMIN = { source: 'automod' as const, name: 'AutoMod' };
 export const RCON_ECHO_ADMIN = { source: 'automod' as const, name: 'RCON' };
 const NAME_KICK_REASON = 'Inappropriate name';
 const DEFAULT_WARNING = 'watch your language.';
+
+export class AutoModRefreshError extends Error {
+  constructor() {
+    super(
+      'The word-list change was saved, but the live filter refresh could not be confirmed. Check the list and retry the edit to reload it.',
+    );
+    this.name = 'AutoModRefreshError';
+  }
+}
 
 export interface AutoModSettings {
   adminsBypass: boolean;
@@ -119,10 +129,6 @@ export interface AutoModServiceOptions {
 const FAILURE_RE =
   /\b(unknown\s+command|invalid|failed|failure|error|not\s+connected|denied|not\s+found|no\s+such|no\s+player)\b/i;
 
-// Mordhau may leave say unacknowledged or echo the message. Punishments require a status line.
-const PUNISHMENT_ACK =
-  /^(?:ok|(?:(?:command|kick|mute|ban)(?: request)? )?(?:processed successfully|succeeded))[.!]?$/i;
-
 /** Alert outcome for a global fan-out: all, some or none of the attempted servers succeeded. */
 function globalOutcome(result: ApplyGlobalResult): { outcome: AutoModOutcome; detail: string } {
   const counts = `${result.succeeded} applied, ${result.failed} failed, ${result.skipped} skipped`;
@@ -169,6 +175,8 @@ export class AutoModService {
   private readonly servers = new Map<string, ServerRuntime>();
   private compiled: CompiledEntry[] = [];
   private loaded = false;
+  private reloadRevision = 0;
+  private latestReload: Promise<boolean> | undefined;
   private running = false;
   /** The start in progress, shared by concurrent `start()` calls. */
   private starting: Promise<void> | null = null;
@@ -242,27 +250,42 @@ export class AutoModService {
 
   async addWord(word: string, addedBy?: string): Promise<boolean> {
     const added = await this.words.add(word, addedBy);
-    await this.reloadWords();
+    if (!(await this.reloadWords())) throw new AutoModRefreshError();
     return added;
   }
 
   async removeWord(word: string): Promise<boolean> {
     const removed = await this.words.remove(word);
-    await this.reloadWords();
+    if (!(await this.reloadWords())) throw new AutoModRefreshError();
     return removed;
   }
 
-  /** Reloads the compiled list; on failure the previous list stays in use. */
-  async reloadWords(): Promise<void> {
-    try {
-      this.compiled = compileWordList(await this.words.list());
-      this.loaded = true;
-    } catch (error) {
-      this.logger?.warn(
-        { err: error },
-        'Could not load the AutoMod word list; keeping the last one',
-      );
-    }
+  /** Only the newest refresh may publish; failed refreshes keep the last good list. */
+  reloadWords(): Promise<boolean> {
+    const revision = ++this.reloadRevision;
+    const generation = this.generation;
+    const reload = (async (): Promise<boolean> => {
+      try {
+        const words = await this.words.list();
+        if (generation !== this.generation) return false;
+        // A later refresh includes writes completed before this read. Await its outcome
+        // so concurrent edits do not report success if that authoritative refresh failed.
+        if (revision !== this.reloadRevision) return this.latestReload!;
+        this.compiled = compileWordList(words);
+        this.loaded = true;
+        return true;
+      } catch (error) {
+        this.logger?.warn(
+          { err: error },
+          'Could not load the AutoMod word list; keeping the last one',
+        );
+        if (generation === this.generation && revision !== this.reloadRevision)
+          return this.latestReload!;
+        return false;
+      }
+    })();
+    this.latestReload = reload;
+    return reload;
   }
 
   /** Banned words in `text` according to the current list. */
@@ -328,10 +351,20 @@ export class AutoModService {
     if (!this.loaded) await this.reloadWords();
   }
 
+  private supportedPlayer(id: string, serverId: string): boolean {
+    if (/^[A-F0-9]{14,16}$/.test(id)) return true;
+    this.logger?.warn(
+      { serverId, playerId: id },
+      'AutoMod skipped unsupported player ID; PlayFab identity required',
+    );
+    return false;
+  }
+
   private async handleChat(payload: ServerChatEvent): Promise<void> {
     await this.ensureWords();
     const { event } = payload;
     const playFabId = event.playFabId.trim().toUpperCase();
+    if (!this.supportedPlayer(playFabId, payload.serverId)) return;
     const matched = this.check(event.message);
     if (matched.length === 0) return;
     const server = this.servers.get(payload.serverId)!.config;
@@ -390,6 +423,7 @@ export class AutoModService {
     await this.ensureWords();
     const name = payload.player.name || payload.event.name;
     const playFabId = (payload.player.playFabId || payload.event.playFabId).trim().toUpperCase();
+    if (!this.supportedPlayer(playFabId, payload.serverId)) return;
     const matched = this.check(name);
     if (matched.length === 0) return;
     const server = this.servers.get(payload.serverId)!.config;
@@ -524,9 +558,9 @@ export class AutoModService {
       return { outcome: 'failed', detail: error instanceof Error ? error.message : String(error) };
     }
     const response = reply.replace(/\0+$/g, '').trim();
-    const status = response.split(/\r?\n/, 1)[0]?.trim() ?? '';
+    // Mordhau may leave say unacknowledged or echo the message. Punishments require a status line.
     const accepted = type
-      ? PUNISHMENT_ACK.test(status)
+      ? isConfirmedPunishmentResponse(type, response)
       : !FAILURE_RE.test(response) || /processed\s+successfully/i.test(response);
     if (!accepted) {
       cancelEcho?.();
