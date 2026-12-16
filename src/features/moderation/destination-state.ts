@@ -65,6 +65,10 @@ export const destinationState = {
       })
       .exec();
   },
+  /** Servers where this operation was confirmed. */
+  async confirmedServerIds(this: void, operationId: string): Promise<string[]> {
+    return model.distinct('serverId', { operationId, uncertain: false }).exec();
+  },
   async latestConfirmed(
     playFabId: string,
     serverId: string,

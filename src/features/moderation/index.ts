@@ -124,12 +124,36 @@ export {
   type GlobalResult,
   type GlobalServerConfig,
   type GlobalServerManagerLike,
+  type RedeliveryOutcome,
+  type RetryQueueSettings,
   type ServerAction,
   type ServerOutcome,
   type ServerResult,
   type SkipReason,
   type SyncInput,
 } from './global.js';
+export {
+  DEFAULT_RETRY_BACKOFF_MS,
+  DEFAULT_RETRY_MAX_ATTEMPTS,
+  DEFAULT_RETRY_TTL_HOURS,
+  GlobalRetryModel,
+  MongoGlobalRetryStore,
+  type ClaimedRetryEntry,
+  type GlobalRetryEntry,
+  type GlobalRetryStore,
+  type NewRetryEntry,
+  type RetryResolution,
+} from './global-retry-store.js';
+export {
+  DEFAULT_RETRY_LEASE_MS,
+  DEFAULT_RETRY_SWEEP_LIMIT,
+  formatRetryNotice,
+  startGlobalPunishmentRetry,
+  type GlobalRetryManagerLike,
+  type GlobalRetryWorker,
+  type GlobalRetryWorkerOptions,
+  type RetryNotice,
+} from './global-retry.js';
 export {
   createPunishmentSyncHandler,
   type PunishmentSyncConfig,

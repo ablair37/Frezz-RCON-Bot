@@ -1,4 +1,11 @@
 import { destinationState, type DestinationReceipt } from './destination-state.js';
+import {
+  DEFAULT_RETRY_BACKOFF_MS,
+  DEFAULT_RETRY_TTL_HOURS,
+  type GlobalRetryEntry,
+  type GlobalRetryStore,
+  type NewRetryEntry,
+} from './global-retry-store.js';
 import type { PunishmentType } from '../../db/models/index.js';
 import { PunishmentModel } from '../../db/models/index.js';
 import { RconTimeoutError, type SendOptions } from '../../rcon/index.js';
@@ -46,10 +53,22 @@ export interface GlobalServerConfig {
   ignoreGlobalPunishments?: boolean;
 }
 
+/** `globalPunishments.retryQueue` (see the config schema for defaults). */
+export interface RetryQueueSettings {
+  enabled?: boolean;
+  maxAttempts?: number;
+  backoffMs?: number;
+  ttlHours?: number;
+}
+
 export interface GlobalPunishmentConfig {
   servers: readonly GlobalServerConfig[];
   syncServerPunishments?: boolean;
-  globalPunishments?: { perServerTimeoutMs?: number; maxConcurrency?: number };
+  globalPunishments?: {
+    perServerTimeoutMs?: number;
+    maxConcurrency?: number;
+    retryQueue?: RetryQueueSettings;
+  };
 }
 
 /** The `ServerManager` surface used here; `ServerManager` satisfies it. */
@@ -100,6 +119,8 @@ export interface ServerResult {
   uncertain?: true;
   /** Local socket write time; absent if the command never left the queue. */
   dispatchedAt?: Date;
+  /** The command never reached this server and it was queued for redelivery. */
+  queued?: true;
 }
 
 export interface GlobalResult {
@@ -122,7 +143,18 @@ export interface GlobalResult {
   recorded: boolean;
   /** False if destination evidence could not be saved; never blindly replay this operation. */
   statePersisted?: false;
+  /** Servers queued for redelivery (the command provably never reached them). */
+  queued?: number;
 }
+
+/**
+ * What one redelivery of a queued destination did. Only `retry` and `waiting` keep the entry
+ * pending; `waiting` (server not connected) is not counted as an attempt.
+ */
+export type RedeliveryOutcome =
+  | { status: 'applied'; result: ServerResult; recorded: boolean }
+  | { status: 'refused' | 'uncertain'; result: ServerResult }
+  | { status: 'superseded' | 'expired' | 'waiting' | 'retry'; detail: string };
 
 export interface GlobalPunishmentInput {
   type: GlobalPunishmentType;
@@ -173,6 +205,12 @@ export interface GlobalPunishmentServiceOptions {
   now?: () => number;
   /** Bound for each receipt/audit write. Defaults to DEFAULT_PERSISTENCE_TIMEOUT_MS. */
   persistenceTimeoutMs?: number;
+  /**
+   * Durable redelivery queue (`MongoGlobalRetryStore`). Destinations the command provably never
+   * reached are queued here (unless `globalPunishments.retryQueue.enabled` is false), and
+   * `redeliver` needs it. Without it nothing is queued.
+   */
+  retryQueue?: Pick<GlobalRetryStore, 'enqueue' | 'isSuperseded'>;
 }
 
 export const DEFAULT_PER_SERVER_TIMEOUT_MS = 5000;
@@ -324,8 +362,10 @@ const noopLogger: ModerationLogger = { warn: () => undefined, error: () => undef
  *
  * - Fans out to every server in parallel (at most `maxConcurrency` at once), each bounded by
  *   `perServerTimeoutMs`, so one hung server never stalls the rest.
- * - Skips servers with `ignoreGlobalPunishments` and servers that are not connected (reported as
- *   skipped, so a retry queue can pick them up later).
+ * - Skips servers with `ignoreGlobalPunishments` and servers that are not connected. With a
+ *   `retryQueue`, every destination the command provably never reached (not connected, deadline
+ *   or queue timeout before sending, send/lookup error before dispatch) is queued for
+ *   `redeliver`; uncertain sends and definitive refusals are never queued.
  * - Never lifts an existing punishment first, so a failed apply can't lose a temporary ban; with
  *   the active-punishment lookup, a ban or mute is not sent where a longer one is already active.
  * - Checks every RCON reply (explicit success only) and reports a result per server. One GLOBAL
@@ -349,6 +389,9 @@ export class GlobalPunishmentService {
   private sequence = 0;
   private readonly dispatchTimes = new Map<string, number>();
   private readonly settlements = new Set<Promise<void>>();
+  private readonly retryQueue: GlobalPunishmentServiceOptions['retryQueue'];
+  /** Results whose command provably never left this process: safe to deliver later. */
+  private readonly neverSent = new WeakSet<ServerResult>();
 
   /** Drain reconciliation work already observed; does not wait forever for silent servers. */
   async flush(): Promise<void> {
@@ -507,6 +550,7 @@ export class GlobalPunishmentService {
     this.maxConcurrency =
       options.config.globalPunishments?.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
     this.persistenceTimeoutMs = options.persistenceTimeoutMs ?? DEFAULT_PERSISTENCE_TIMEOUT_MS;
+    this.retryQueue = options.retryQueue;
   }
 
   /**
@@ -565,6 +609,19 @@ export class GlobalPunishmentService {
       const summary = summarize('global', input.type, playFabId, results);
 
       await this.saveDestinations(summary, idempotencyKey, action, duration, eventAt);
+      await this.queueRetries(summary, {
+        operationId: idempotencyKey,
+        origin: 'global',
+        type: input.type,
+        action,
+        playFabId,
+        ...(input.playerName ? { playerName: input.playerName } : {}),
+        ...(duration !== undefined ? { durationMinutes: duration } : {}),
+        reason,
+        admin: input.admin,
+        eventAt,
+        recordDate: startedAt,
+      });
 
       // An uncertain send counts: its echo is registered, so its broadcast would not be logged.
       if (summary.succeeded > 0 || summary.uncertain > 0) {
@@ -668,9 +725,219 @@ export class GlobalPunishmentService {
         duration,
         input.occurredAt,
       );
+      await this.queueRetries(summary, {
+        operationId: input.idempotencyKey.trim(),
+        origin: 'sync',
+        type: GLOBAL_TYPE[input.action],
+        action: input.action,
+        playFabId,
+        ...(duration !== undefined ? { durationMinutes: duration } : {}),
+        reason: sanitizeRconText(input.reason, MAX_REASON_LENGTH),
+        admin: input.admin,
+        eventAt: input.occurredAt,
+        recordDate: input.occurredAt,
+      });
       return summary;
     } finally {
       settlement.complete();
+    }
+  }
+
+  /**
+   * Redelivers one queued destination under its original operation key: no new policy
+   * admission, admin slot or punishment row. It runs in the player's queue with the same checks
+   * as a live operation, and is dropped when a newer decision exists for that player on that
+   * server. A temporary ban/mute is sent with only the time left until its original end (never
+   * `0`, which is permanent), so a resend can never extend it.
+   */
+  async redeliver(entry: GlobalRetryEntry): Promise<RedeliveryOutcome> {
+    const queue = this.retryQueue;
+    if (!queue) throw new Error('redeliver needs the retryQueue option');
+    const playFabId = normalizePlayFabId(entry.playFabId, 'playFabId');
+    return await this.serialize(playFabId, () => this.redeliverOperation(entry, playFabId, queue));
+  }
+
+  private async redeliverOperation(
+    entry: GlobalRetryEntry,
+    playFabId: string,
+    queue: Pick<GlobalRetryStore, 'isSuperseded'>,
+  ): Promise<RedeliveryOutcome> {
+    const server = this.config.servers.find((candidate) => candidate.id === entry.serverId);
+    if (!server || server.ignoreGlobalPunishments)
+      return { status: 'superseded', detail: 'the server no longer takes global punishments' };
+    if (this.manager.getServerState?.(server.id)?.connected === false)
+      return { status: 'waiting', detail: 'not connected' };
+    let duration = this.validateDuration(entry.action, entry.durationMinutes);
+    if (duration) {
+      const end = entry.endsAt?.getTime() ?? entry.eventAt.getTime() + duration * 60_000;
+      const left = Math.ceil((end - this.now()) / 60_000);
+      if (left <= 0) return { status: 'expired', detail: 'the temporary punishment already ended' };
+      duration = left;
+    }
+    const superseded = await boundedWrite(
+      queue.isSuperseded(entry),
+      this.persistenceTimeoutMs,
+      'Retry supersession check',
+    );
+    if (superseded)
+      return { status: 'superseded', detail: 'a newer decision exists for this player there' };
+
+    const global = entry.origin === 'global';
+    const settlement = this.settlement(
+      entry.operationId,
+      playFabId,
+      entry.action,
+      duration,
+      entry.eventAt,
+      global,
+    );
+    try {
+      const [delivered] = await this.fanOut({
+        action: entry.action,
+        echoType: entry.type,
+        playFabId,
+        durationMinutes: duration,
+        reason: entry.reason,
+        exclude: null,
+        eventAt: entry.eventAt,
+        // Strictly newer events only: the original operation observed this same time.
+        order: {
+          key: `${playFabId}:${entry.kind}`,
+          time: entry.eventAt.getTime(),
+          sequence: Number.POSITIVE_INFINITY,
+        },
+        onResult: settlement.onResult,
+        targets: [server],
+      });
+      if (!delivered) throw new Error('redelivery produced no result');
+      const summary = summarize(entry.origin, entry.type, playFabId, [delivered]);
+      await this.saveDestinations(
+        summary,
+        entry.operationId,
+        entry.action,
+        duration,
+        entry.eventAt,
+      );
+      if (delivered.outcome === 'ok') {
+        const recorded = global ? await this.recordRedelivery(entry, playFabId, server.id) : true;
+        return { status: 'applied', result: delivered, recorded };
+      }
+      if (delivered.outcome === 'skipped')
+        return delivered.skipReason === 'disconnected'
+          ? { status: 'waiting', detail: 'not connected' }
+          : { status: 'superseded', detail: delivered.skipReason ?? 'skipped' };
+      if (this.neverSent.has(delivered))
+        return { status: 'retry', detail: delivered.detail ?? delivered.outcome };
+      return { status: delivered.uncertain ? 'uncertain' : 'refused', result: delivered };
+    } finally {
+      settlement.complete();
+    }
+  }
+
+  /**
+   * Adds a redelivered server to the GLOBAL row, or writes that row once if no server had
+   * confirmed the operation before (same key, so never a second row or admin count).
+   */
+  private async recordRedelivery(
+    entry: GlobalRetryEntry,
+    playFabId: string,
+    serverId: string,
+  ): Promise<boolean> {
+    const addApplied = (ids: string[]) =>
+      boundedWrite(
+        PunishmentModel.updateOne(
+          { idempotencyKey: entry.operationId, serverId: GLOBAL_SERVER_ID },
+          { $addToSet: { appliedServerIds: { $each: ids } } },
+        ).exec(),
+        this.persistenceTimeoutMs,
+        'GLOBAL row redelivery update',
+      );
+    try {
+      if ((await addApplied([serverId])).matchedCount > 0) return true;
+      const confirmed = await boundedWrite(
+        destinationState.confirmedServerIds(entry.operationId),
+        this.persistenceTimeoutMs,
+        'Confirmed destination read',
+      );
+      const applied = [...new Set([...confirmed, serverId])];
+      await boundedWrite(
+        this.recorder.recordPunishment({
+          playerId: playFabId,
+          playerName: entry.playerName ?? null,
+          serverId: GLOBAL_SERVER_ID,
+          serverName: 'All servers',
+          type: entry.type,
+          ...(entry.durationMinutes !== undefined
+            ? { durationMinutes: entry.durationMinutes }
+            : {}),
+          ...(entry.reason ? { reason: entry.reason } : {}),
+          admin: entry.admin,
+          date: entry.recordDate,
+          idempotencyKey: entry.operationId,
+          appliedServerIds: applied,
+        }),
+        this.persistenceTimeoutMs,
+        'Global punishment record',
+      );
+      // A late original insert may have won the key with its own server list.
+      await addApplied(applied);
+      return true;
+    } catch (error) {
+      this.logger.error(
+        {
+          event: 'global_redelivery_record_failed',
+          operationId: entry.operationId,
+          errorName: nameOf(error),
+        },
+        'Redelivered global punishment could not be recorded',
+      );
+      return false;
+    }
+  }
+
+  /** Queues every destination the command provably never reached (see `neverSent`). */
+  private async queueRetries(
+    summary: GlobalResult,
+    base: Omit<
+      NewRetryEntry,
+      'serverId' | 'kind' | 'endsAt' | 'nextAttemptAt' | 'expiresAt' | 'purgeAt'
+    >,
+  ): Promise<void> {
+    const settings = this.config.globalPunishments?.retryQueue;
+    if (!this.retryQueue || settings?.enabled === false) return;
+    const targets = summary.results.filter((result) => this.neverSent.has(result));
+    if (!targets.length) return;
+    const now = this.now();
+    const ttlMs = (settings?.ttlHours ?? DEFAULT_RETRY_TTL_HOURS) * 3_600_000;
+    const duration = base.durationMinutes;
+    const shared = {
+      ...base,
+      kind: base.action === 'ban' || base.action === 'unban' ? 'ban' : 'mute',
+      ...(duration ? { endsAt: new Date(base.eventAt.getTime() + duration * 60_000) } : {}),
+      nextAttemptAt: new Date(now + (settings?.backoffMs ?? DEFAULT_RETRY_BACKOFF_MS)),
+      expiresAt: new Date(now + ttlMs),
+      purgeAt: new Date(now + 2 * ttlMs),
+    } as const;
+    try {
+      await boundedWrite(
+        this.retryQueue.enqueue(
+          targets.map((result) => ({ ...shared, serverId: result.serverId })),
+        ),
+        this.persistenceTimeoutMs,
+        'Retry queue write',
+      );
+      for (const result of targets) result.queued = true;
+      summary.queued = targets.length;
+    } catch (error) {
+      this.logger.error(
+        {
+          event: 'global_retry_enqueue_failed',
+          operationId: base.operationId,
+          servers: targets.map((result) => result.serverId),
+          errorName: nameOf(error),
+        },
+        'Undelivered destinations could not be queued for retry',
+      );
     }
   }
 
@@ -736,6 +1003,8 @@ export class GlobalPunishmentService {
     eventAt: Date;
     order?: { key: string; time: number; sequence: number };
     onResult: (result: ServerResult) => void;
+    /** Defaults to every configured server. */
+    targets?: readonly GlobalServerConfig[];
   }): Promise<ServerResult[]> {
     const command = buildServerCommand(job.action, job.playFabId, job.durationMinutes, job.reason);
     const newEnd: ActiveUntil =
@@ -745,7 +1014,11 @@ export class GlobalPunishmentService {
           ? 'permanent'
           : new Date(this.now() + job.durationMinutes * 60_000);
 
-    return mapLimited(this.config.servers, this.maxConcurrency, async (server) => {
+    const neverSent = (result: ServerResult): ServerResult => {
+      this.neverSent.add(result);
+      return result;
+    };
+    return mapLimited(job.targets ?? this.config.servers, this.maxConcurrency, async (server) => {
       const base = { serverId: server.id, serverName: server.name };
       if (server.id === job.exclude) {
         return { ...base, outcome: 'skipped', skipReason: 'source_server' } as const;
@@ -754,7 +1027,7 @@ export class GlobalPunishmentService {
         return { ...base, outcome: 'skipped', skipReason: 'ignores_global' } as const;
       }
       if (this.manager.getServerState?.(server.id)?.connected === false) {
-        return { ...base, outcome: 'skipped', skipReason: 'disconnected' } as const;
+        return neverSent({ ...base, outcome: 'skipped', skipReason: 'disconnected' });
       }
       try {
         return await withDeadline(
@@ -763,23 +1036,24 @@ export class GlobalPunishmentService {
           job.onResult,
         );
       } catch (error) {
+        // Errors here never follow a socket write (applyOnServer reports those itself), and
+        // work that missed the deadline before sending never sends afterwards.
         if (error instanceof TimeoutError) {
-          return {
-            ...base,
-            outcome: 'timeout',
-            detail: error.message,
-            ...(error.dispatchedAt ? { uncertain: true, dispatchedAt: error.dispatchedAt } : {}),
-          } as const;
+          if (error.dispatchedAt)
+            return {
+              ...base,
+              outcome: 'timeout',
+              detail: error.message,
+              uncertain: true,
+              dispatchedAt: error.dispatchedAt,
+            } as const;
+          return neverSent({ ...base, outcome: 'timeout', detail: error.message });
         }
         if (error instanceof RconTimeoutError) {
           // The client can expire a command while queued, before any socket write.
-          return {
-            ...base,
-            outcome: 'timeout',
-            detail: detailOf(messageOf(error)),
-          } as const;
+          return neverSent({ ...base, outcome: 'timeout', detail: detailOf(messageOf(error)) });
         }
-        return { ...base, outcome: 'failed', detail: detailOf(messageOf(error)) } as const;
+        return neverSent({ ...base, outcome: 'failed', detail: detailOf(messageOf(error)) });
       }
     });
   }
@@ -1001,6 +1275,11 @@ export function formatGlobalResult(
       'Warning: destination state could not be saved. Verify affected servers before another action.',
     );
   }
+  if (result.queued) {
+    footer.push(
+      `Note: ${result.queued} server(s) never received the command; it will be retried when they are reachable.`,
+    );
+  }
   // A sync records nothing itself: the source punishment was already logged.
   if (
     result.kind === 'global' &&
@@ -1011,16 +1290,17 @@ export function formatGlobalResult(
   }
 
   const lines = result.results.map((r) => {
+    const queued = r.queued ? ' (queued to retry)' : '';
     const status =
       r.outcome === 'ok'
         ? 'applied'
         : r.outcome === 'skipped'
-          ? skip[r.skipReason ?? 'disconnected']
+          ? `${skip[r.skipReason ?? 'disconnected']}${queued}`
           : r.outcome === 'timeout'
             ? r.uncertain
               ? 'timed out after sending (may have applied)'
-              : 'timed out'
-            : `failed${r.detail ? `: ${escapeDiscordText(truncateText(r.detail, MAX_REPORT_DETAIL_LENGTH))}` : ''}`;
+              : `timed out${queued}`
+            : `failed${queued}${r.detail ? `: ${escapeDiscordText(truncateText(r.detail, MAX_REPORT_DETAIL_LENGTH))}` : ''}`;
     return `- ${escapeDiscordText(truncateText(r.serverName, 100))}: ${status}`;
   });
 
