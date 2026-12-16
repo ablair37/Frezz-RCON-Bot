@@ -23,6 +23,10 @@ import {
 import { linkCommand } from './link.js';
 import {
   banCommand,
+  globalBanCommand,
+  globalMuteCommand,
+  globalUnbanCommand,
+  globalUnmuteCommand,
   kickCommand,
   killCommand,
   muteCommand,
@@ -122,6 +126,10 @@ export const commands: readonly SlashCommand[] = [
   muteCommand,
   unbanCommand,
   unmuteCommand,
+  globalBanCommand,
+  globalMuteCommand,
+  globalUnbanCommand,
+  globalUnmuteCommand,
   killCommand,
   renameCommand,
   sayCommand,
