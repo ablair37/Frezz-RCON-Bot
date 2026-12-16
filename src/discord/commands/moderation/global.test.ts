@@ -77,6 +77,7 @@ function harness(
   opts: {
     reply?: (serverId: string) => string | Promise<string>;
     disconnected?: string[];
+    recordFails?: boolean;
   } = {},
 ): Harness {
   const sent: Harness['sent'] = [];
@@ -96,6 +97,7 @@ function harness(
     },
     recorder: {
       recordPunishment: (input) => {
+        if (opts.recordFails) return Promise.reject(new Error('db down'));
         records.push(input);
         return Promise.resolve({
           duplicate: false,
@@ -297,9 +299,44 @@ describe('/globalban, /globalmute, /globalunban, /globalunmute', () => {
       { succeeded: 0, failed: 0, uncertain: 0, skipped: 3 },
       'Not applied: every server was skipped.',
     ],
-    [{ succeeded: 3, failed: 0, uncertain: 0, skipped: 0 }, 'Done on every server.'],
+    [
+      { succeeded: 3, failed: 0, uncertain: 0, skipped: 0, recorded: true },
+      'Done on every server.',
+    ],
+    [
+      { succeeded: 3, failed: 0, uncertain: 0, skipped: 0, recorded: false },
+      'Applied, but not logged',
+    ],
+    [
+      { succeeded: 3, failed: 0, uncertain: 0, skipped: 0, recorded: true, statePersisted: false },
+      "Applied, but destination state wasn't saved",
+    ],
   ])('status line for %j', (counts, expected) => {
     expect(globalStatusLine({ ...counts } as GlobalResult)).toContain(expected);
+  });
+
+  it('does not open with Done when every server applied but the GLOBAL row was not written', async () => {
+    const h = harness({ recordFails: true });
+    const { replies } = await run(createGlobalBanCommand(h.deps), { player: BOB, duration: 60 });
+    expect(h.sent).toHaveLength(3);
+    const content = last(replies).content;
+    expect(content.split('\n')[0]).toBe(
+      'Applied, but not logged: the punishment log could not be written, so it has no attribution and does not count toward ban limits.',
+    );
+    expect(content).not.toMatch(/\bDone\b/);
+  });
+
+  it('does not open with Done when every server applied but destination state was not saved', async () => {
+    const h = harness();
+    vi.mocked(destinationState.save).mockRejectedValueOnce(new Error('db down'));
+    const { replies } = await run(createGlobalMuteCommand(h.deps), { player: BOB, duration: 60 });
+    expect(h.sent).toHaveLength(3);
+    expect(h.records).toHaveLength(1);
+    const content = last(replies).content;
+    expect(content.split('\n')[0]).toBe(
+      "Applied, but destination state wasn't saved: verify the servers below before another action on this player.",
+    );
+    expect(content).not.toMatch(/\bDone\b/);
   });
 
   it('sends nothing when the shared policy denies it (ban limits)', async () => {

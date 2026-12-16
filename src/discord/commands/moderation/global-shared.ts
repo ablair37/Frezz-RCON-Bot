@@ -90,8 +90,9 @@ export function globalOperationKey(interactionId: string, type: GlobalPunishment
 const running = new Set<string>();
 
 /**
- * First line of the reply. Anything short of every destination confirming is never called a
- * success: a failed or unconfirmed server makes it a (partial) failure.
+ * First line of the reply. Anything short of every destination confirming, being logged and
+ * having its destination state saved is never called a success: a failed or unconfirmed server
+ * makes it a (partial) failure, and a missing log row or unsaved state gets its own warning.
  */
 export function globalStatusLine(result: GlobalResult): string {
   if (result.failed > 0) {
@@ -100,6 +101,11 @@ export function globalStatusLine(result: GlobalResult): string {
       : 'Partial failure: it was not confirmed on every server. Check the servers below before retrying.';
   }
   if (result.succeeded === 0) return 'Not applied: every server was skipped.';
+  // The service refuses further actions on this player until someone checks the servers.
+  if (result.statePersisted === false)
+    return "Applied, but destination state wasn't saved: verify the servers below before another action on this player.";
+  if (!result.recorded)
+    return 'Applied, but not logged: the punishment log could not be written, so it has no attribution and does not count toward ban limits.';
   return result.skipped > 0
     ? 'Done on the servers marked applied. Skipped servers were not changed.'
     : 'Done on every server.';
