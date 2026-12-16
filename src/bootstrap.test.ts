@@ -1004,6 +1004,7 @@ describe('ban escalation startup', () => {
       }),
     );
     const store = MongoEscalationStore.prototype;
+    vi.spyOn(store, 'deliveryCandidates').mockResolvedValue([]);
     vi.spyOn(store, 'loadBan').mockResolvedValue(punishment);
     vi.spyOn(store, 'latestAction').mockResolvedValue(banId);
     vi.spyOn(store, 'expire').mockResolvedValue([]);
@@ -1022,7 +1023,7 @@ describe('ban escalation startup', () => {
     const base = {
       guildId: config.discord.guildId,
       channelId: reports,
-      message: { id: message },
+      message: { id: message, components: [{ components: [{ customId: buttonId }] }] },
       user: { id: moderator, username: 'Moderator' },
       customId: buttonId,
       isButton: () => true,
@@ -1040,6 +1041,7 @@ describe('ban escalation startup', () => {
       isButton: () => false,
       isModalSubmit: () => true,
       customId: form,
+      isFromMessage: () => true,
       deferred: true,
       fields: {
         getTextInputValue: (field: string) => (field === 'minutes' ? '120' : 'Repeated FFA'),

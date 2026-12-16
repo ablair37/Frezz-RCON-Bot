@@ -69,13 +69,66 @@ class MemoryStore implements EscalationStore {
   get(id: string) {
     return Promise.resolve(structuredClone(this.rows.get(id) ?? null));
   }
+  deliveryCandidates(now: Date, banId?: string) {
+    return Promise.resolve(
+      [...this.rows.values()]
+        .filter(
+          (row) =>
+            (!banId || row.banId === banId) &&
+            ((row.status === 'failed' && row.deliveryFailed && row.deliveryNeedsUpdate) ||
+              (row.active &&
+                ((row.status === 'delivering' &&
+                  (row.deliveryDeadline?.getTime() ?? row.date.getTime() + 30_000) <=
+                    now.getTime()) ||
+                  (row.status === 'pending' &&
+                    !row.notification?.messageId &&
+                    row.date.getTime() + 30_000 <= now.getTime())))),
+        )
+        .slice(0, 20)
+        .map((row) => structuredClone(row)),
+    );
+  }
+  async failDelivery(id: string, now: Date, immediate = false) {
+    const row = this.rows.get(id);
+    const eligible =
+      row?.active &&
+      ((row.status === 'delivering' &&
+        (immediate ||
+          (row.deliveryDeadline?.getTime() ?? row.date.getTime() + 30_000) <= now.getTime())) ||
+        (row.status === 'pending' &&
+          !row.notification?.messageId &&
+          row.date.getTime() + 30_000 <= now.getTime()));
+    if (!row || !eligible) return null;
+    return this.transition(id, row.status, {
+      status: 'failed',
+      active: false,
+      deliveryFailed: true,
+      deliveryNeedsUpdate: true,
+      outcome: 'Delivery did not finish; this request cannot send a punishment.',
+    });
+  }
+  deliveryUpdated(id: string, notification?: { channelId: string; messageId: string }) {
+    const row = this.rows.get(id);
+    if (
+      row?.status === 'failed' &&
+      row.deliveryFailed &&
+      row.notification?.messageId === notification?.messageId &&
+      row.notification?.channelId === notification?.channelId
+    )
+      row.deliveryNeedsUpdate = false;
+    return Promise.resolve();
+  }
   create(row: EscalationRequest) {
     if ([...this.rows.values()].some((r) => r.banId === row.banId && r.active))
       return Promise.reject(new Error('Duplicate'));
     this.rows.set(row.id, structuredClone(row));
     return Promise.resolve();
   }
-  transition(id: string, from: EscalationStatus, patch: Partial<EscalationRequest>) {
+  transition(
+    id: string,
+    from: EscalationStatus,
+    patch: Partial<EscalationRequest>,
+  ): Promise<EscalationRequest | null> {
     const row = this.rows.get(id);
     if (!row || row.status !== from) return Promise.resolve(null);
     Object.assign(row, structuredClone(patch));
@@ -578,5 +631,198 @@ describe('escalation moderation pipeline', () => {
       suppressed: true,
     });
     expect((await h.punishments.handlePunishmentBroadcast('eu', event)).suppressed).toBe(false);
+  });
+});
+
+describe('durable escalation delivery', () => {
+  it('retires and disables a late orphan notification clicked after restart', async () => {
+    const h = harness();
+    const row = await h.submit();
+    Object.assign(h.store.rows.get(row.id)!, { status: 'delivering', notification: undefined });
+    h.advance(31_000);
+    expect(await h.service.review(row.id, HEAD, NOTICE, true)).toContain('cannot send');
+    expect(await h.store.get(row.id)).toMatchObject({
+      status: 'failed',
+      active: false,
+      notification: NOTICE,
+    });
+    expect(h.apply).not.toHaveBeenCalled();
+    expect(h.update).toHaveBeenCalledWith(
+      expect.objectContaining({ notification: NOTICE, deliveryFailed: true }),
+    );
+  });
+
+  it('does not resurrect delivery when a held notification save commits after retirement', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const transition = h.store.transition.bind(h.store);
+    let release!: () => void;
+    vi.spyOn(h.store, 'transition').mockImplementation(async (id, from, patch) => {
+      if (from === 'delivering' && patch.notification)
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      return transition(id, from, patch);
+    });
+    const submit = h.submit().catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(await submit).toBeInstanceOf(Error);
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect([...h.store.rows.values()][0]).toMatchObject({ status: 'failed', active: false });
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
+  it('recovers after a cleanup write fails and the original process is gone', async () => {
+    const h = harness();
+    h.post.mockRejectedValue(new Error('Discord unavailable'));
+    const cleanup = vi
+      .spyOn(h.store, 'failDelivery')
+      .mockRejectedValue(new Error('database unavailable'));
+    const failure = await h.submit().catch((error: Error) => error);
+    const row = [...h.store.rows.values()][0]!;
+    expect((failure as Error).message).toContain(row.id);
+    expect(row.status).toBe('delivering');
+    cleanup.mockRestore();
+    const restarted = new EscalationService({
+      config: h.cfg,
+      store: h.store,
+      identities: h.identities,
+      getRoleIds: h.getRoleIds,
+      apply: h.apply,
+      post: h.post,
+      update: h.update,
+      now: () => NOW + 31_000,
+    });
+    await restarted.recoverDelivery();
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'failed', active: false });
+  });
+
+  it('retires a create that commits after its deadline and reports its UUID', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const create = h.store.create.bind(h.store);
+    let release!: () => void;
+    let id = '';
+    vi.spyOn(h.store, 'create').mockImplementation(async (row) => {
+      id = row.id;
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await create(row);
+    });
+    const submit = h.submit().catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(((await submit) as Error).message).toContain(id);
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await h.store.get(id)).toMatchObject({ status: 'failed', active: false });
+    expect(h.post).not.toHaveBeenCalled();
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
+  it('cleans up a late Discord message and keeps the failed row inactive', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    let release!: () => void;
+    h.post.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(NOTICE);
+        }),
+    );
+    const submit = h.submit().catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(await submit).toBeInstanceOf(Error);
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect([...h.store.rows.values()][0]).toMatchObject({
+      status: 'failed',
+      active: false,
+      notification: NOTICE,
+    });
+    expect(h.update).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'failed', notification: NOTICE }),
+    );
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
+  it('reads back a notification save that committed despite a lost acknowledgement', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const transition = h.store.transition.bind(h.store);
+    vi.spyOn(h.store, 'transition').mockImplementation(async (id, from, patch) => {
+      const saved = await transition(id, from, patch);
+      if (patch.notification) await new Promise(() => undefined);
+      return saved;
+    });
+    const submit = h.submit().catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(await submit).toMatchObject({ status: 'pending', active: true, notification: NOTICE });
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
+  it('recovers persisted undelivered rows using a fresh service after restart', async () => {
+    const h = harness();
+    const row = await h.submit();
+    Object.assign(h.store.rows.get(row.id)!, { status: 'pending', notification: undefined });
+    h.advance(31_000);
+    // New instance, same durable store: no promise callback from the old instance.
+    const restarted = new EscalationService({
+      config: h.cfg,
+      store: h.store,
+      identities: h.identities,
+      getRoleIds: h.getRoleIds,
+      apply: h.apply,
+      post: h.post,
+      update: h.update,
+      now: () => NOW + 31_000,
+    });
+    await restarted.recoverDelivery(BAN);
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'failed', active: false });
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
+  it('retains cleanup work durably when editing the message fails', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    let release!: () => void;
+    h.post.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve(NOTICE);
+        }),
+    );
+    h.update.mockRejectedValue(new Error('Discord unavailable'));
+    const submit = h.submit().catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(5001);
+    await submit;
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    const row = [...h.store.rows.values()][0]!;
+    expect(row).toMatchObject({ status: 'failed', deliveryNeedsUpdate: true });
+    h.update.mockResolvedValue(undefined);
+    await h.service.recoverDelivery(BAN);
+    expect(await h.store.get(row.id)).toMatchObject({ deliveryNeedsUpdate: false });
+  });
+
+  it('never retires a notification that was claimed while its acknowledgement was delayed', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const transition = h.store.transition.bind(h.store);
+    vi.spyOn(h.store, 'transition').mockImplementation(async (id, from, patch) => {
+      const saved = await transition(id, from, patch);
+      if (patch.notification) {
+        await transition(id, 'pending', { status: 'processing', reviewerId: HEAD.id });
+        await new Promise(() => undefined);
+      }
+      return saved;
+    });
+    const submit = h.submit().catch((error: Error) => error);
+    await vi.advanceTimersByTimeAsync(5001);
+    const result = await submit;
+    expect(result).toMatchObject({ status: 'processing', active: true, notification: NOTICE });
+    expect(h.update).not.toHaveBeenCalled();
+    expect(h.apply).not.toHaveBeenCalled();
   });
 });

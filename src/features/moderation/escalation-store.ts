@@ -3,7 +3,14 @@ import { PunishmentModel } from '../../db/models/index.js';
 import type { PersistedPunishment } from './types.js';
 
 export type EscalationStatus =
-  'pending' | 'processing' | 'approved' | 'denied' | 'failed' | 'unknown' | 'expired';
+  | 'delivering'
+  | 'pending'
+  | 'processing'
+  | 'approved'
+  | 'denied'
+  | 'failed'
+  | 'unknown'
+  | 'expired';
 export interface MessageLocation {
   channelId: string;
   messageId: string;
@@ -25,12 +32,18 @@ export interface EscalationRequest {
   active: boolean;
   source: MessageLocation;
   notification?: MessageLocation;
+  deliveryDeadline?: Date;
+  deliveryFailed?: boolean;
+  deliveryNeedsUpdate?: boolean;
   reviewerId?: string;
   reviewerName?: string;
   denialReason?: string;
   outcome?: string;
 }
 export interface EscalationStore {
+  deliveryCandidates(now: Date, banId?: string): Promise<EscalationRequest[]>;
+  failDelivery(id: string, now: Date, immediate?: boolean): Promise<EscalationRequest | null>;
+  deliveryUpdated(id: string, notification?: MessageLocation): Promise<void>;
   get(id: string): Promise<EscalationRequest | null>;
   create(request: EscalationRequest): Promise<void>;
   transition(
@@ -62,12 +75,24 @@ const schema = new Schema<EscalationRequest>(
     expiresAt: Date,
     status: {
       type: String,
-      enum: ['pending', 'processing', 'approved', 'denied', 'failed', 'unknown', 'expired'],
+      enum: [
+        'delivering',
+        'pending',
+        'processing',
+        'approved',
+        'denied',
+        'failed',
+        'unknown',
+        'expired',
+      ],
       required: true,
     },
     active: { type: Boolean, required: true },
     source: location,
     notification: location,
+    deliveryDeadline: Date,
+    deliveryFailed: Boolean,
+    deliveryNeedsUpdate: Boolean,
     reviewerId: String,
     reviewerName: String,
     denialReason: { type: String, maxlength: 1000 },
@@ -77,11 +102,85 @@ const schema = new Schema<EscalationRequest>(
 );
 schema.index({ banId: 1 }, { unique: true, partialFilterExpression: { active: true } });
 schema.index({ status: 1, expiresAt: 1 });
+schema.index({ status: 1, deliveryDeadline: 1 });
+schema.index({ deliveryNeedsUpdate: 1, date: 1 });
 export const EscalationModel =
   (mongoose.models.BanEscalation as mongoose.Model<EscalationRequest> | undefined) ??
   mongoose.model<EscalationRequest>('BanEscalation', schema);
 
+export const DELIVERY_LEASE_MS = 30_000;
+export const DELIVERY_BATCH_SIZE = 20;
+export function staleDelivery(now: Date, immediate = false) {
+  const cutoff = new Date(now.getTime() - DELIVERY_LEASE_MS);
+  return {
+    active: true,
+    $or: [
+      {
+        status: 'delivering' as const,
+        ...(immediate
+          ? {}
+          : {
+              $or: [
+                { deliveryDeadline: { $lte: now } },
+                { deliveryDeadline: { $exists: false }, date: { $lte: cutoff } },
+              ],
+            }),
+      },
+      {
+        status: 'pending' as const,
+        'notification.messageId': { $exists: false },
+        date: { $lte: cutoff },
+      },
+    ],
+  };
+}
 export class MongoEscalationStore implements EscalationStore {
+  async deliveryCandidates(now: Date, banId?: string): Promise<EscalationRequest[]> {
+    return EscalationModel.find({
+      ...(banId ? { banId } : {}),
+      $or: [
+        staleDelivery(now),
+        { status: 'failed', deliveryFailed: true, deliveryNeedsUpdate: true },
+      ],
+    })
+      .sort({ date: 1 })
+      .limit(DELIVERY_BATCH_SIZE)
+      .lean();
+  }
+  async failDelivery(id: string, now: Date, immediate = false): Promise<EscalationRequest | null> {
+    return EscalationModel.findOneAndUpdate(
+      { id, ...staleDelivery(now, immediate) },
+      {
+        $set: {
+          status: 'failed',
+          active: false,
+          deliveryFailed: true,
+          deliveryNeedsUpdate: true,
+          outcome: 'Delivery did not finish; this request cannot send a punishment.',
+        },
+      },
+      { new: true },
+    ).lean();
+  }
+  async deliveryUpdated(id: string, notification?: MessageLocation): Promise<void> {
+    // A late notification may arrive while an earlier cleanup is running. Only
+    // acknowledge the exact location that this cleanup actually updated.
+    await EscalationModel.updateOne(
+      {
+        id,
+        status: 'failed',
+        deliveryFailed: true,
+        ...(notification
+          ? {
+              'notification.channelId': notification.channelId,
+              'notification.messageId': notification.messageId,
+            }
+          : { 'notification.messageId': { $exists: false } }),
+      },
+      { $set: { deliveryNeedsUpdate: false } },
+    );
+  }
+
   async get(id: string): Promise<EscalationRequest | null> {
     return EscalationModel.findOne({ id }).lean();
   }
@@ -105,7 +204,7 @@ export class MongoEscalationStore implements EscalationStore {
     // or loses the same pending-state comparison; processing/unknown stay active.
     for (;;) {
       const row = await EscalationModel.findOneAndUpdate(
-        { banId, status: 'pending', expiresAt: { $lte: now } },
+        { banId, status: 'pending' as const, expiresAt: { $lte: now } },
         { $set: { status: 'expired', active: false, outcome: 'Request expired; no action sent.' } },
         { new: true },
       ).lean();
