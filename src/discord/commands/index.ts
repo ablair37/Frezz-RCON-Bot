@@ -22,6 +22,7 @@ import {
   statsCommand,
 } from './info/index.js';
 import { linkCommand } from './link.js';
+import { lookupPlayerCommand } from './lookupplayer.js';
 import {
   banCommand,
   kickCommand,
@@ -62,6 +63,13 @@ export { createGlobalAddAdminCommand, globalAddAdminCommand } from './globaladda
 export { createGlobalRemoveAdminCommand, globalRemoveAdminCommand } from './globalremoveadmin.js';
 export * from './info/index.js';
 export * from './history/index.js';
+export {
+  createLookupPlayerCommand,
+  lookupPlayerCommand,
+  setDefaultLookupPlayerService,
+  type LookupPlayerCommandOptions,
+  type LookupPlayerServiceLike,
+} from './lookupplayer.js';
 export {
   canManageAdminLinks,
   createLinkCommand,
@@ -111,6 +119,7 @@ export const commands: readonly SlashCommand[] = [
   globalAddAdminCommand,
   globalRemoveAdminCommand,
   linkCommand,
+  lookupPlayerCommand,
   profileCommand,
   playersCommand,
   serverCommand,
