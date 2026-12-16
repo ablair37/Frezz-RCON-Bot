@@ -1,3 +1,4 @@
+import { registerMapVoteCommands, type MapVoteService } from '../../features/mapvote/index.js';
 import type { KillstreakTracker } from '../../features/killstreaks/index.js';
 import {
   registerInGameWarnCommands,
@@ -20,6 +21,7 @@ export interface DefaultInGameCommandOptions {
   requestAdmin: RequestAdminOptions;
   moderation: Omit<InGameModerationOptions, 'manager'>;
   link?: InGameLinkOptions;
+  mapvote?: MapVoteService;
   warns?: WarnCommandOptions;
 }
 
@@ -28,6 +30,7 @@ export function registerDefaultInGameCommands(
   router: Pick<InGameCommandRouter, 'register'>,
   options: DefaultInGameCommandOptions,
 ): void {
+  registerMapVoteCommands(router, options.mapvote);
   router.register(createTimeleftCommand(options.manager));
   router.register(createRequestAdminCommand(options.requestAdmin));
   router.register(createInGameLinkCommand(options.link));
