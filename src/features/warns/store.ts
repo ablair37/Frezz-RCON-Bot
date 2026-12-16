@@ -33,6 +33,33 @@ export class MongoWarnStore implements WarnStore {
   async reset(playerId: string): Promise<void> {
     await WarnModel.deleteMany({ playFabId: playerId });
   }
+  /**
+   * Read-only summary for player profiles. Expired rows still waiting for the TTL purge count
+   * as expired; rows MongoDB already purged are gone and cannot be counted.
+   */
+  async summarizeForPlayer(playerId: string, now: Date, limit: number): Promise<WarnSummary> {
+    const [totals, latest] = await Promise.all([
+      WarnModel.aggregate<{ _id: boolean; total: number }>([
+        { $match: { playFabId: playerId } },
+        { $group: { _id: { $gt: ['$expiresAt', now] }, total: { $sum: '$count' } } },
+      ]),
+      WarnModel.find({ playFabId: playerId }, { _id: 0 })
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(limit)
+        .lean(),
+    ]);
+    return {
+      active: totals.find((row) => row._id === true)?.total ?? 0,
+      expired: totals.find((row) => row._id === false)?.total ?? 0,
+      latest,
+    };
+  }
+}
+
+export interface WarnSummary {
+  active: number;
+  expired: number;
+  latest: Warn[];
 }
 
 export class InMemoryWarnStore implements WarnStore {

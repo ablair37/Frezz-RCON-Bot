@@ -1,6 +1,7 @@
 import type { Logger } from 'pino';
 import type { ServerConfig } from '../../config/index.js';
 import type { ServerLiveState, TimerScheduler } from '../../servers/index.js';
+import { countryFlag } from './country.js';
 import type { StatusDiscordApi } from './discord.js';
 import { buildStatusPayload } from './embed.js';
 import type { StatusMessageStore } from './store.js';
@@ -86,6 +87,16 @@ export class StatusUpdater {
       return;
     }
     this.started = true;
+
+    for (const server of this.servers) {
+      const country = server.status.country;
+      if (country !== undefined && countryFlag(country) === null) {
+        this.logger?.warn(
+          { serverId: server.id, country },
+          'Invalid status.country: expected an ISO 3166-1 alpha-2 country code; no flag will be shown',
+        );
+      }
+    }
 
     const initial: Promise<void>[] = [];
     for (const server of this.servers) {
