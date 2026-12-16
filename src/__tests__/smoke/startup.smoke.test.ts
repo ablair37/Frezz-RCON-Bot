@@ -17,6 +17,7 @@ import {
   PLAYFAB_ID_A,
   PLAYFAB_ID_B,
 } from '../../rcon/fixtures/mordhau-lines.js';
+import type { ServerPunishmentEvent } from '../../servers/index.js';
 import { FakeDiscordBoundary } from './fake-discord.js';
 import { FakeMordhauRconServer } from './fake-rcon-server.js';
 
@@ -401,35 +402,48 @@ describe('application startup smoke test', () => {
       'in-game !timeleft round-trip',
     );
 
-    // Assertion 6: Discord `/kick` round-trips -> RCON command sent, echo suppressed (recorded once), report posted.
-    const kickReply = await fakeDiscord.dispatchSlashCommand({
-      commandName: 'kick',
-      userId: MOD_USER_ID,
-      username: 'ModAdam',
-      roleIds: [MOD_ROLE_ID],
-      stringOptions: {
-        server: 'eu_1',
-        player: PLAYFAB_ID_A,
-        reason: 'Smoke test kick',
-      },
-    });
-    expect(kickReply.replies.length).toBeGreaterThanOrEqual(1);
-    expect(eu1.receivedCommands).toContain(`kick ${PLAYFAB_ID_A} Smoke test kick`);
+    // Assertion 6: Discord `/kick` round-trips -> RCON command sent, echo received & suppressed (recorded once), report posted.
+    let sawKickEcho = false;
+    const onPunishmentEcho = (payload: ServerPunishmentEvent): void => {
+      if (
+        payload.serverId === 'eu_1' &&
+        payload.event.action === 'kick' &&
+        payload.event.targetId.toUpperCase() === PLAYFAB_ID_A.toUpperCase()
+      ) {
+        sawKickEcho = true;
+      }
+    };
+    runtime.manager.on('punishment', onPunishmentEcho);
+    try {
+      const kickReply = await fakeDiscord.dispatchSlashCommand({
+        commandName: 'kick',
+        userId: MOD_USER_ID,
+        username: 'ModAdam',
+        roleIds: [MOD_ROLE_ID],
+        stringOptions: {
+          server: 'eu_1',
+          player: PLAYFAB_ID_A,
+          reason: 'Smoke test kick',
+        },
+      });
+      expect(kickReply.replies.length).toBeGreaterThanOrEqual(1);
+      expect(eu1.receivedCommands).toContain(`kick ${PLAYFAB_ID_A} Smoke test kick`);
 
-    await waitFor(
-      () =>
-        fakeDiscord.channelMessages.some(
-          (m) =>
-            m.channelId === CHANNELS.euPunishments &&
-            payloadText(m.payload).includes('KICK') &&
-            payloadText(m.payload).includes(PLAYFAB_ID_A),
-        ),
-      'Discord kick punishment report posted',
-    );
-    await runtime.drain();
+      await waitFor(
+        () =>
+          fakeDiscord.channelMessages.some(
+            (m) =>
+              m.channelId === CHANNELS.euPunishments &&
+              payloadText(m.payload).includes('KICK') &&
+              payloadText(m.payload).includes(PLAYFAB_ID_A),
+          ),
+        'Discord kick punishment report posted',
+      );
+      await waitFor(() => sawKickEcho, 'RCON Punishment kick echo received by ServerManager');
+    } finally {
+      runtime.manager.off('punishment', onPunishmentEcho);
+    }
 
-    // Wait briefly for the async broadcast echo from FakeMordhauRconServer to settle and verify zero duplicates.
-    await new Promise((resolve) => setTimeout(resolve, 100));
     await runtime.drain();
     const kickDocs = await PunishmentModel.find({ playFabId: PLAYFAB_ID_A, type: 'kick' }).lean();
     expect(kickDocs).toHaveLength(1);
