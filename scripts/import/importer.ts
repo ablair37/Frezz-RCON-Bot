@@ -123,6 +123,10 @@ function finalizeSummary(summary: MutableSummary): SourceSummary {
   };
 }
 
+function isDuplicateKeyError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'code' in err && err.code === 11000;
+}
+
 async function writeRecord<T>(
   target: TargetCollection<T>,
   filter: Filter,
@@ -138,11 +142,20 @@ async function writeRecord<T>(
     }
     return;
   }
-  const outcome = await target.upsert(filter, doc);
-  if (outcome === 'inserted') {
-    summary.inserted += 1;
-  } else {
-    summary.updated += 1;
+  try {
+    const outcome = await target.upsert(filter, doc);
+    if (outcome === 'inserted') {
+      summary.inserted += 1;
+    } else {
+      summary.updated += 1;
+    }
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      summary.invalid += 1;
+      addReason(summary.reasons, 'duplicate_key_conflict');
+      return;
+    }
+    throw err;
   }
 }
 
