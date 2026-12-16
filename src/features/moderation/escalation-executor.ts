@@ -1,4 +1,5 @@
 import { parseBanList } from '../../discord/commands/history/banned.js';
+import { sanitizeRconFreeText } from '../../rcon/text.js';
 import type { ServerManager } from '../../servers/index.js';
 import { escalationBound, type EscalationOptions, type EscalationOutcome } from './escalation.js';
 import type { ModerationPolicy } from './policy.js';
@@ -55,8 +56,7 @@ export function createEscalationExecutor(options: {
       targetId: request.playerId,
       admin: { source: 'unknown', name: 'RCON' },
     });
-    // eslint-disable-next-line no-control-regex -- Strip controls before interpolation into RCON.
-    const reason = request.reason.replace(/[\x00-\x1f\x7f;"\\]/g, ' ').slice(0, 250);
+    const reason = sanitizeRconFreeText(request.reason, 250);
     try {
       // Never lift the existing ban first. A server rejecting an in-place extension
       // leaves it in effect; the operator can reconcile that explicit failure.

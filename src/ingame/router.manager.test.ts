@@ -76,7 +76,6 @@ function makeServerConfig(): ServerConfig {
     teleportSystem: false,
     automod: false,
     whitelist: { enabled: false, kickOnlineOnEnable: true },
-    punishments: { save: true },
     killstreaks: { enabled: false, countBotKills: false },
     status: { updateIntervalSeconds: 60, showPlayerList: true, hideIpPort: false },
     mapVote: {
@@ -92,7 +91,6 @@ function makeServerConfig(): ServerConfig {
       channel: '100000000000000011',
       pingRoles: ['100000000000000002'],
     },
-    stats: {},
     logChannels: {},
     ingameCommands: ['kick'],
   };

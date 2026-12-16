@@ -39,6 +39,7 @@ const logger = pino({ level: 'silent' });
 const apps: ReturnType<typeof createApplication>[] = [];
 afterEach(async () => {
   for (const app of apps.splice(0)) await app.stop().catch(() => undefined);
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -92,6 +93,7 @@ function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) =
     createServices: vi.fn<typeof createRuntimeServices>((appConfig, appLogger) => {
       const runtime = createRuntimeServices(appConfig, appLogger);
       vi.spyOn(runtime.policyStore, 'initialize').mockResolvedValue();
+      vi.spyOn(runtime.teleportStore, 'initialize').mockResolvedValue();
       vi.spyOn(runtime.policy, 'flushNotifications').mockResolvedValue();
       vi.spyOn(runtime.manager, 'start').mockImplementation(() => {
         order.push('rcon:start');
@@ -209,7 +211,7 @@ describe('production composition with external I/O stubbed', () => {
     expect(payload.allowedMentions).toEqual({ parse: [] });
   });
 
-  it('drains an in-flight warning before closing MongoDB', async () => {
+  it('drains an in-flight warning before closing RCON and MongoDB', async () => {
     vi.spyOn(PunishmentService.prototype, 'recordPunishment').mockResolvedValue({} as never);
     vi.spyOn(MongoWarnStore.prototype, 'countActive').mockResolvedValue(0);
     let release!: () => void;
@@ -229,6 +231,7 @@ describe('production composition with external I/O stubbed', () => {
     const stopping = app.stop();
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(deps.disconnect).not.toHaveBeenCalled();
+    expect(app.services!.manager.stop).not.toHaveBeenCalled();
     const reply = vi.fn().mockResolvedValue(undefined);
     await app
       .services!.discord.registry.get('warn')!
@@ -238,6 +241,194 @@ describe('production composition with external I/O stubbed', () => {
     release();
     await Promise.all([warning, stopping]);
     expect(deps.disconnect).toHaveBeenCalledOnce();
+  });
+  it('lets a pending Discord RCON command finish and audit before stopping its connection', async () => {
+    const { app, config, order } = setup();
+    config.servers[0]!.logChannels.audit = '100000000000000004';
+    await app.start();
+    const runtime = app.services!;
+    let release!: (reply: string) => void;
+    const sent = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(runtime.manager, 'send').mockReturnValue(sent);
+    vi.spyOn(runtime.discord.client.rest, 'post').mockImplementation(() => {
+      order.push('audit');
+      return Promise.resolve({});
+    });
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const command = runtime.discord.registry.get('say')!.execute({
+      server: config.servers[0],
+      config,
+      logger,
+      reply,
+      interaction: {
+        user: { id: '100000000000000003', username: 'Admin' },
+        options: { getString: () => 'Hello' },
+      },
+    } as unknown as CommandContext);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const stopping = app.stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(runtime.manager.stop).not.toHaveBeenCalled();
+    expect(runtime.manager.listenerCount('punishment')).toBeGreaterThan(0);
+    release('OK');
+    await Promise.all([command, stopping]);
+    expect(order.indexOf('audit')).toBeLessThan(order.indexOf('rcon:stop'));
+    expect(reply).toHaveBeenCalledWith(expect.stringContaining('Done: said'));
+  });
+
+  it('tracks in-game work and rejects new command intake during shutdown', async () => {
+    const { app } = setup();
+    await app.start();
+    const runtime = app.services!;
+    const stopMapVote = vi.spyOn(runtime.mapvote, 'stop');
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const handle = vi.spyOn(runtime.router, 'handleChatEvent').mockImplementation(async () => {
+      await pending;
+      return { status: 'handled', serverId: 'eu_1' };
+    });
+    const chat = {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      event: {
+        type: 'chat' as const,
+        playFabId: 'AABBCCDDEEFF0011',
+        name: 'Player',
+        channel: 'ALL',
+        message: '!timeleft',
+        raw: '',
+      },
+    };
+    runtime.manager.emit('chat', chat);
+    const stopping = app.stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(stopMapVote).toHaveBeenCalledOnce();
+    runtime.manager.emit('chat', chat);
+    expect(handle).toHaveBeenCalledOnce();
+    expect(runtime.manager.stop).not.toHaveBeenCalled();
+    release();
+    await stopping;
+  });
+
+  it('continues cleanup after a command never settles', async () => {
+    const { app, deps } = setup();
+    await app.start();
+    const runtime = app.services!;
+    vi.useFakeTimers();
+    vi.spyOn(runtime.automod, 'listWords').mockReturnValue(new Promise(() => {}));
+    void runtime.discord.registry.get('automod')!.execute({
+      logger,
+      reply: vi.fn().mockResolvedValue(undefined),
+      interaction: { options: { getSubcommand: () => 'list', getInteger: () => null } },
+    } as unknown as CommandContext);
+    const stopped = expect(app.stop()).rejects.toThrow('Application cleanup failed');
+    await vi.advanceTimersByTimeAsync(4001);
+    await stopped;
+    expect(runtime.manager.stop).toHaveBeenCalledOnce();
+    expect(runtime.policy.flushNotifications).toHaveBeenCalled();
+    expect(deps.disconnect).toHaveBeenCalledOnce();
+    expect(getDefaultInfoServerManager()).toBeUndefined();
+  });
+
+  it('bounds the remaining cleanup when a service stop never settles', async () => {
+    const { app, deps } = setup();
+    await app.start();
+    const runtime = app.services!;
+    vi.useFakeTimers();
+    vi.spyOn(runtime.status, 'stop').mockReturnValue(new Promise(() => {}));
+    const stopped = expect(app.stop()).rejects.toThrow('Application cleanup failed');
+    await vi.advanceTimersByTimeAsync(8001);
+    await stopped;
+    expect(runtime.manager.stop).toHaveBeenCalledOnce();
+    expect(deps.disconnect).toHaveBeenCalledOnce();
+    expect(getDefaultInfoServerManager()).toBeUndefined();
+  });
+
+  it('finishes a punishment broadcast received during RCON teardown before closing MongoDB', async () => {
+    const { app, deps } = setup();
+    await app.start();
+    const runtime = app.services!;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(runtime.punishments.handlePunishmentBroadcast).mockImplementation(async () => {
+      await pending;
+      return { suppressed: true };
+    });
+    vi.mocked(runtime.manager.stop).mockImplementation(() => {
+      runtime.manager.emit('punishment', {
+        serverId: 'eu_1',
+        serverName: 'EU 1',
+        event: {
+          type: 'punishment',
+          action: 'kick',
+          adminId: 'RCON',
+          adminName: 'RCON',
+          targetId: 'AABBCCDDEEFF0011',
+          targetName: 'Player',
+          durationMinutes: null,
+          reason: null,
+          raw: 'test',
+        },
+      });
+      return Promise.resolve();
+    });
+    const stopping = app.stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(runtime.punishments.handlePunishmentBroadcast).toHaveBeenCalledOnce();
+    expect(deps.disconnect).not.toHaveBeenCalled();
+    release();
+    await stopping;
+    expect(deps.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('drains an AutoMod punishment while preventing new AutoMod work during shutdown', async () => {
+    vi.spyOn(MongoInfractionStore.prototype, 'countActive').mockResolvedValue(0);
+    vi.spyOn(MongoInfractionStore.prototype, 'record').mockResolvedValue();
+    const record = vi
+      .spyOn(PunishmentService.prototype, 'recordPunishment')
+      .mockResolvedValue({} as never);
+    const { app, config } = setup();
+    config.servers[0]!.automod = true;
+    config.servers[0]!.rcon.punishmentActor = { name: 'RCON' };
+    config.automod.adminsBypass = false;
+    config.automod.thresholds = [{ at: 1, action: 'kick' }];
+    vi.mocked(MongoWordListStore.prototype.list).mockResolvedValue(['badword']);
+    await app.start();
+    const runtime = app.services!;
+    let release!: (reply: string) => void;
+    const pending = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+    const send = vi.spyOn(runtime.manager, 'send').mockReturnValue(pending);
+    const chat = {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      event: {
+        type: 'chat' as const,
+        playFabId: 'AABBCCDDEEFF0011',
+        name: 'Player',
+        channel: 'ALL',
+        message: 'badword',
+        raw: '',
+      },
+    };
+    runtime.manager.emit('chat', chat);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(send).toHaveBeenCalledOnce();
+    const stopping = app.stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    runtime.manager.emit('chat', chat);
+    expect(runtime.manager.stop).not.toHaveBeenCalled();
+    release('Command processed successfully.');
+    await stopping;
+    expect(send).toHaveBeenCalledOnce();
+    expect(record).toHaveBeenCalledOnce();
   });
   it('dispatches registered warnings and AutoMod through the shared punishment service', async () => {
     const record = vi
@@ -273,7 +464,9 @@ describe('production composition with external I/O stubbed', () => {
       expect.objectContaining({ type: 'warn', suppressReport: true }),
     );
     vi.spyOn(runtime.manager, 'isLiveAdmin').mockReturnValue(false);
-    const send = vi.spyOn(runtime.manager, 'send').mockResolvedValue('OK');
+    const send = vi
+      .spyOn(runtime.manager, 'send')
+      .mockResolvedValue('Command processed successfully.');
     const echo = vi.spyOn(runtime.punishments, 'registerExpectedEcho');
     runtime.manager.emit('chat', {
       serverId: 'eu_1',
@@ -436,6 +629,22 @@ describe('production composition with external I/O stubbed', () => {
     expect(await store.findOpenActivity()).toHaveLength(1);
   });
 
+  it('keeps startup working and disables teleport when teleport store initialization fails on bad legacy data', async () => {
+    const { app, discordStart, deps } = setup((runtime) => {
+      vi.mocked(runtime.teleportStore.initialize).mockRejectedValue(
+        Object.assign(new Error('E11000 duplicate key on lookupKeys'), { code: 11000 }),
+      );
+    });
+    await expect(app.start()).resolves.toBeUndefined();
+    const runtime = app.services!;
+    expect(discordStart).toHaveBeenCalledOnce();
+    expect(runtime.manager.start).toHaveBeenCalledOnce();
+    expect(deps.disconnect).not.toHaveBeenCalled();
+    expect(runtime.teleport.isDisabled()).toBe(true);
+    expect(runtime.teleport.isEnabledOnServer('eu_1')).toBe(false);
+    await app.stop();
+  });
+
   it('fails startup before Discord login when policy store initialization fails', async () => {
     const { app, discordStart, deps } = setup((runtime) => {
       vi.mocked(runtime.policyStore.initialize).mockRejectedValue(new Error('policy init failed'));
@@ -564,6 +773,8 @@ describe('production composition with external I/O stubbed', () => {
       'requestadmin',
       'timeleft',
       'topkillstreak',
+      'tp',
+      'tpwith',
       'unban',
       'unmute',
       'unwarn',
