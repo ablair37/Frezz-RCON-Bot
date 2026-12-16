@@ -171,6 +171,18 @@ function formatIdentityLinkOutcome(link: AdminIdentityLinkOutcome): string {
   return `${prefix}: ${error}${error.endsWith('.') ? '' : '.'}`;
 }
 
+function boundedReply(text: string): string {
+  if (text.length <= 2000) return text;
+  const suffix = '\nDetails shortened; see logs for full errors.';
+  return text.slice(0, 2000 - suffix.length - 1) + '…' + suffix;
+}
+
+function reconciliationWarning(results: readonly ServerAdminResult[]): string {
+  return results.some((result) => result.error?.includes('Admin roster persistence failed'))
+    ? 'Database and game may disagree; reconcile the admin roster.\n'
+    : '';
+}
+
 export function formatServerAdminResult(result: ServerAdminResult): string {
   const serverName = escapeMarkdown(result.serverName || result.serverId);
   const scope = result.action === 'add' ? 'on' : 'from';
@@ -178,7 +190,7 @@ export function formatServerAdminResult(result: ServerAdminResult): string {
     result.identityLink !== undefined ? ` ${formatIdentityLinkOutcome(result.identityLink)}` : '';
   if (result.ok) {
     const verb = result.action === 'add' ? 'Added' : 'Removed';
-    return `${verb} admin \`${result.playFabId}\` ${scope} ${serverName}.${linkNote}`;
+    return boundedReply(`${verb} admin \`${result.playFabId}\` ${scope} ${serverName}.${linkNote}`);
   }
   const rollback =
     result.rolledBack === true
@@ -186,7 +198,10 @@ export function formatServerAdminResult(result: ServerAdminResult): string {
       : result.rolledBack === false
         ? ' RCON rollback failed; server state may still be changed.'
         : '';
-  return `Failed to ${result.action} admin \`${result.playFabId}\` ${scope} ${serverName}: ${escapeMarkdown(result.error ?? 'unknown error')}.${rollback}${linkNote}`;
+  const error = escapeMarkdown(result.error ?? 'unknown error');
+  return boundedReply(
+    `${reconciliationWarning([result])}Failed to ${result.action} admin \`${result.playFabId}\` ${scope} ${serverName}: ${error}${error.endsWith('.') ? '' : '.'}${rollback}${linkNote}`,
+  );
 }
 
 export function formatGlobalAdminResult(result: GlobalAdminResult): string {
@@ -210,7 +225,9 @@ export function formatGlobalAdminResult(result: GlobalAdminResult): string {
   if (result.identityLink !== undefined) {
     lines.push(formatIdentityLinkOutcome(result.identityLink));
   }
-  return [headline, ...lines].join('\n');
+  return boundedReply(
+    [headline, reconciliationWarning(result.results).trim(), ...lines].filter(Boolean).join('\n'),
+  );
 }
 
 export function replyMissingService(ctx: CommandContext): Promise<void> {

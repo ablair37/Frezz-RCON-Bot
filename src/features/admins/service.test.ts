@@ -110,6 +110,349 @@ function setup(options?: { now?: () => Date; persistenceTimeoutMs?: number; logg
   return { manager, rosterStore, activityStore, linkStore, linkService, service };
 }
 
+describe('AdminService mutation follow-ups (#163)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function held() {
+    let release!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { promise, release };
+  }
+
+  it.each(['add', 'remove'] as const)(
+    'preserves prior state after a redundant %s fails persistence',
+    async (action) => {
+      const h = setup();
+      if (action === 'add') await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+      h.manager.events.length = 0;
+      vi.spyOn(h.rosterStore, action === 'add' ? 'upsert' : 'remove').mockRejectedValueOnce(
+        new Error('DB rejected.'),
+      );
+      const result =
+        action === 'add'
+          ? await h.service.addAdmin('eu_1', { playFabId: PLAYFAB })
+          : await h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+      expect(result.ok).toBe(false);
+      expect(h.manager.events.filter((event) => event.startsWith('send:'))).toEqual([
+        `send:eu_1:${action === 'add' ? 'addadmin' : 'removeadmin'} ${PLAYFAB}`,
+      ]);
+      expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(action === 'add');
+    },
+  );
+
+  it('revokes a cache refreshed during add when inverse removal is confirmed', async () => {
+    const h = setup();
+    vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(() => {
+      h.manager.setLiveAdmin('eu_1', PLAYFAB, true); // adminlist observed the successful add
+      return Promise.reject(new Error('DB rejected'));
+    });
+    expect(await h.service.addAdmin('eu_1', { playFabId: PLAYFAB })).toMatchObject({
+      rolledBack: true,
+    });
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+  });
+
+  it.each(['add', 'remove'] as const)(
+    'does not guess an inverse %s when prior membership is unknown',
+    async (action) => {
+      const h = setup();
+      const manager: AdminManagerPort = {
+        ...h.manager,
+        send: h.manager.send.bind(h.manager),
+        getServer: h.manager.getServer.bind(h.manager),
+        getAllServers: h.manager.getAllServers.bind(h.manager),
+        setLiveAdmin: h.manager.setLiveAdmin.bind(h.manager),
+        isLiveAdmin: () => null,
+      };
+      const service = new AdminService({
+        manager,
+        rosterStore: h.rosterStore,
+        activityStore: h.activityStore,
+      });
+      vi.spyOn(h.rosterStore, action === 'add' ? 'upsert' : 'remove').mockRejectedValueOnce(
+        new Error('DB rejected'),
+      );
+      const result =
+        action === 'add'
+          ? await service.addAdmin('eu_1', { playFabId: PLAYFAB })
+          : await service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+      expect(result.error).toMatch(/prior.*unknown/i);
+      expect(h.manager.events.filter((event) => event.startsWith('send:'))).toHaveLength(1);
+    },
+  );
+
+  it.each(['mutation', 'login'] as const)(
+    'releases the queue while a %s activity opening is stalled and closes only that session later',
+    async (source) => {
+      vi.useFakeTimers();
+      const h = setup({ persistenceTimeoutMs: 25 });
+      const server = h.manager.getServer('eu_1')!;
+      server.online.set(PLAYFAB, { name: 'Mod' });
+      const gate = held();
+      const create = h.activityStore.createOpenActivity.bind(h.activityStore);
+      vi.spyOn(h.activityStore, 'createOpenActivity').mockImplementationOnce(async (row) => {
+        await gate.promise;
+        await create(row);
+      });
+      const first =
+        source === 'mutation'
+          ? h.service.addAdmin('eu_1', {
+              playFabId: PLAYFAB,
+              now: new Date('2026-01-01T10:00:00Z'),
+            })
+          : h.service.activity.startSession({
+              serverId: 'eu_1',
+              playFabId: PLAYFAB,
+              startedAt: new Date('2026-01-01T10:00:00Z'),
+            });
+      await vi.advanceTimersByTimeAsync(26);
+      let removed: ServerAdminResult | undefined;
+      const removing = h.service
+        .removeAdmin('eu_1', { playFabId: PLAYFAB, now: new Date('2026-01-01T10:01:00Z') })
+        .then((value) => {
+          removed = value;
+        });
+      await vi.advanceTimersByTimeAsync(26);
+      expect(removed?.ok).toBe(true);
+      expect(
+        await h.service.addAdmin('eu_1', {
+          playFabId: PLAYFAB,
+          now: new Date('2026-01-01T10:02:00Z'),
+        }),
+      ).toMatchObject({ ok: true });
+      gate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.all([first, removing]);
+      expect(h.service.activity.getActiveSessions()).toEqual([
+        expect.objectContaining({ startedAt: new Date('2026-01-01T10:02:00Z') }),
+      ]);
+      expect(await h.activityStore.findOpenActivity()).toEqual([
+        expect.objectContaining({ startedAt: new Date('2026-01-01T10:02:00Z') }),
+      ]);
+    },
+  );
+
+  it('bounds activity closing without letting its late completion close a newer session', async () => {
+    vi.useFakeTimers();
+    const h = setup({ persistenceTimeoutMs: 25 });
+    h.manager.getServer('eu_1')!.online.set(PLAYFAB, { name: 'Mod' });
+    await h.service.addAdmin('eu_1', { playFabId: PLAYFAB, now: new Date('2026-01-01T10:00:00Z') });
+    const gate = held();
+    const save = h.activityStore.saveActivitySegment.bind(h.activityStore);
+    vi.spyOn(h.activityStore, 'saveActivitySegment').mockImplementationOnce(async (row) => {
+      await gate.promise;
+      await save(row);
+    });
+    let removed: ServerAdminResult | undefined;
+    const removing = h.service
+      .removeAdmin('eu_1', { playFabId: PLAYFAB, now: new Date('2026-01-01T10:01:00Z') })
+      .then((value) => {
+        removed = value;
+      });
+    await vi.advanceTimersByTimeAsync(26);
+    expect(removed?.ok).toBe(true);
+    await h.service.addAdmin('eu_1', { playFabId: PLAYFAB, now: new Date('2026-01-01T10:02:00Z') });
+    gate.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await removing;
+    expect(await h.activityStore.findOpenActivity()).toEqual([
+      expect.objectContaining({ startedAt: new Date('2026-01-01T10:02:00Z') }),
+    ]);
+  });
+
+  it.each(['add', 'remove'] as const)(
+    'repairs a late %s write after newer opposite decisions',
+    async (firstAction) => {
+      vi.useFakeTimers();
+      const warn = vi.fn();
+      const error = vi.fn();
+      const h = setup({ persistenceTimeoutMs: 25, logger: { warn, error } as unknown as Logger });
+      if (firstAction === 'remove') await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+      const gate = held();
+      if (firstAction === 'add') {
+        const write = h.rosterStore.upsert.bind(h.rosterStore);
+        vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(async (row) => {
+          await gate.promise;
+          return write(row);
+        });
+      } else {
+        const write = h.rosterStore.remove.bind(h.rosterStore);
+        vi.spyOn(h.rosterStore, 'remove').mockImplementationOnce(async (server, player) => {
+          await gate.promise;
+          return write(server, player);
+        });
+      }
+      const first =
+        firstAction === 'add'
+          ? h.service.addAdmin('eu_1', { playFabId: PLAYFAB })
+          : h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+      await vi.advanceTimersByTimeAsync(26);
+      expect((await first).ok).toBe(false);
+      if (firstAction === 'add') {
+        await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+        await h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+      } else {
+        await h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+        await h.service.addAdmin('eu_1', { playFabId: PLAYFAB, adminName: 'Latest name' });
+      }
+      const sends = h.manager.events.filter((event) => event.startsWith('send:')).length;
+      gate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await h.rosterStore.findAll()).toHaveLength(firstAction === 'add' ? 0 : 1);
+      if (firstAction === 'remove')
+        expect((await h.rosterStore.findAll())[0]?.adminName).toBe('Latest name');
+      expect(h.manager.events.filter((event) => event.startsWith('send:'))).toHaveLength(sends);
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({ event: 'admin_roster_late_settlement' }),
+        expect.any(String),
+      );
+    },
+  );
+
+  it('does not close a newer session returned by an older stalled activity read', async () => {
+    vi.useFakeTimers();
+    const h = setup({ persistenceTimeoutMs: 25 });
+    const gate = held();
+    const find = h.activityStore.findOpenActivity.bind(h.activityStore);
+    vi.spyOn(h.activityStore, 'findOpenActivity').mockImplementationOnce(async () => {
+      await gate.promise;
+      return find();
+    });
+    let result: ServerAdminResult | undefined;
+    const removing = h.service
+      .removeAdmin('eu_1', {
+        playFabId: PLAYFAB,
+        now: new Date('2026-01-01T10:00:00Z'),
+      })
+      .then((value) => {
+        result = value;
+      });
+    await vi.advanceTimersByTimeAsync(26);
+    expect(result?.ok).toBe(true);
+    h.manager.getServer('eu_1')!.online.set(PLAYFAB, { name: 'Mod' });
+    await h.service.addAdmin('eu_1', {
+      playFabId: PLAYFAB,
+      now: new Date('2026-01-01T10:01:00Z'),
+    });
+    gate.release();
+    await vi.advanceTimersByTimeAsync(0);
+    await removing;
+    expect(await h.activityStore.findOpenActivity()).toEqual([
+      expect.objectContaining({ startedAt: new Date('2026-01-01T10:01:00Z') }),
+    ]);
+  });
+
+  it('reconciles again when a timed-out repair lands after a newer add', async () => {
+    vi.useFakeTimers();
+    const h = setup({ persistenceTimeoutMs: 25 });
+    const staleAdd = held();
+    const staleRepair = held();
+    const upsert = h.rosterStore.upsert.bind(h.rosterStore);
+    const remove = h.rosterStore.remove.bind(h.rosterStore);
+    vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(async (row) => {
+      await staleAdd.promise;
+      return upsert(row);
+    });
+    const adding = h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    await vi.advanceTimersByTimeAsync(26);
+    await adding;
+    vi.spyOn(h.rosterStore, 'remove').mockImplementationOnce(async (server, player) => {
+      await staleRepair.promise;
+      return remove(server, player);
+    });
+    staleAdd.release();
+    await vi.advanceTimersByTimeAsync(26);
+    expect(
+      await h.service.addAdmin('eu_1', { playFabId: PLAYFAB, adminName: 'Latest' }),
+    ).toMatchObject({ ok: true });
+    staleRepair.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await h.rosterStore.findAll()).toEqual([
+      expect.objectContaining({ adminName: 'Latest' }),
+    ]);
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
+  });
+
+  it('logs a failed repair without replaying RCON or retrying forever', async () => {
+    vi.useFakeTimers();
+    const warn = vi.fn();
+    const error = vi.fn();
+    const h = setup({ persistenceTimeoutMs: 25, logger: { warn, error } as unknown as Logger });
+    const gate = held();
+    const upsert = h.rosterStore.upsert.bind(h.rosterStore);
+    vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(async (row) => {
+      await gate.promise;
+      return upsert(row);
+    });
+    const adding = h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    await vi.advanceTimersByTimeAsync(26);
+    await adding;
+    const remove = vi
+      .spyOn(h.rosterStore, 'remove')
+      .mockRejectedValue(new Error('Repair unavailable'));
+    const sends = h.manager.events.length;
+    gate.release();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(h.manager.events).toHaveLength(sends);
+    expect(error).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'admin_roster_reconciliation_failed' }),
+      expect.any(String),
+    );
+  });
+
+  it('does not repair a stale roster write using an uncertain newer game decision', async () => {
+    vi.useFakeTimers();
+    const warn = vi.fn();
+    const error = vi.fn();
+    const h = setup({ persistenceTimeoutMs: 25, logger: { warn, error } as unknown as Logger });
+    const gate = held();
+    const upsert = h.rosterStore.upsert.bind(h.rosterStore);
+    vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(async (row) => {
+      await gate.promise;
+      return upsert(row);
+    });
+    const adding = h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    await vi.advanceTimersByTimeAsync(26);
+    await adding;
+    h.manager.getServer('eu_1')!.handler = () => {
+      throw new Error('RCON timeout');
+    };
+    await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    const remove = vi.spyOn(h.rosterStore, 'remove');
+    gate.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(remove).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'admin_roster_reconciliation_failed' }),
+      expect.any(String),
+    );
+  });
+
+  it.each([true, false])(
+    'reports uncertain removal without changing the trusted cache (applied=%s)',
+    async (applied) => {
+      const h = setup();
+      await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+      let actualAdmin = true;
+      h.manager.getServer('eu_1')!.handler = () => {
+        if (applied) actualAdmin = false;
+        throw new Error('RCON timeout');
+      };
+      const result = await h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+      expect(result.error).toMatch(/removal.*unconfirmed.*verify/i);
+      expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
+      expect(actualAdmin).toBe(!applied);
+      expect(await h.rosterStore.findAll()).toHaveLength(1);
+    },
+  );
+});
+
 describe('isAdminCommandSuccessResponse', () => {
   it('accepts explicit success responses and rejects empty/failure responses', () => {
     expect(isAdminCommandSuccessResponse('add', `Added admin ${PLAYFAB}`, PLAYFAB)).toBe(true);
@@ -255,6 +598,7 @@ describe('AdminService per-server mutations', () => {
     expect(manager.events).toEqual([
       `send:eu_1:addadmin ${PLAYFAB}`,
       `send:eu_1:removeadmin ${PLAYFAB}`,
+      `cache:eu_1:${PLAYFAB}:false`,
     ]);
     expect(manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
 
@@ -1253,8 +1597,9 @@ describe('AdminService persistence failures', () => {
     await adding;
     expect(timedOut).toMatchObject({ ok: false, rolledBack: true });
     expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
-    // The underlying store is not cancellable: the staff failure must explicitly warn about this.
-    expect(await h.rosterStore.findByServer('eu_1')).toHaveLength(1);
+    // The late write is reconciled to the confirmed inverse removal; the original result
+    // remains a failure because a timeout could not establish the database outcome then.
+    expect(await h.rosterStore.findByServer('eu_1')).toHaveLength(0);
     expect(timedOut?.error).toMatch(/outcome.*unknown/i);
   });
 });
