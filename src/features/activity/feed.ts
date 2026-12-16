@@ -135,7 +135,7 @@ export class ActivityFeed {
     }
   }
 
-  /** Attaches the `ServerManager` listeners. Idempotent. */
+  /** Attaches listeners; idempotent while running. Throws until an in-flight stop completes. */
   start(): void {
     if (this.running) return;
     if (this.stopping) throw new Error('Activity feed is still stopping');
@@ -174,7 +174,11 @@ export class ActivityFeed {
       const timedOut = await Promise.race([
         this.flush().then(() => false),
         new Promise<boolean>((resolve) => {
-          timer = this.timers.setTimeout(() => resolve(true), SHUTDOWN_FLUSH_TIMEOUT_MS);
+          timer = this.timers.setTimeout(() => {
+            // Invalidate synchronously: a lookup may settle before the race resumes.
+            this.generation += 1;
+            resolve(true);
+          }, SHUTDOWN_FLUSH_TIMEOUT_MS);
         }),
       ]);
       if (timedOut) {

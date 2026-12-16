@@ -418,6 +418,25 @@ describe('ActivityFeed', () => {
     expect(t.timers.pendingCount).toBe(0);
   });
 
+  it('abandons a lookup settling in the same turn as the shutdown deadline', async () => {
+    let release!: (value: BanHistory) => void;
+    const t = setup({
+      lookup: () =>
+        new Promise<BanHistory>((resolve) => {
+          release = resolve;
+        }),
+    });
+    t.login('eu1', PF);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const stopping = t.feed.stop();
+    t.timers.advance(3000);
+    release(history(3));
+    await stopping;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(t.posts).toEqual([]);
+    expect(t.timers.pendingCount).toBe(0);
+  });
+
   it('rejects duplicate server ids and bad options', () => {
     const base = {
       manager: new EventEmitter() as unknown as ActivityManager,
