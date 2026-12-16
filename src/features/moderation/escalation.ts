@@ -127,7 +127,7 @@ export class EscalationService {
       active: true,
       source,
     };
-    await escalationBound(this.options.store.expire(id, new Date(now)));
+    await this.expireRequests(id);
     try {
       await escalationBound(this.options.store.create(request));
     } catch {
@@ -171,23 +171,42 @@ export class EscalationService {
       throw new EscalationError('Could not publish the request. No punishment was sent.');
     }
   }
-  async review(
+  private async publishOutcome(result: EscalationRequest): Promise<string> {
+    try {
+      await escalationBound(this.options.update(result));
+    } catch {
+      return `${result.outcome} Message update failed; the saved decision remains authoritative.`;
+    }
+    return result.outcome ?? 'Request handled.';
+  }
+
+  private async expireRequests(banId: string): Promise<Map<string, string>> {
+    const expired = await escalationBound(this.options.store.expire(banId, new Date(this.now())));
+    const outcomes = new Map<string, string>();
+    for (const request of expired) outcomes.set(request.id, await this.publishOutcome(request));
+    return outcomes;
+  }
+
+  /** Check message binding and current grants before opening or submitting a decision modal. */
+  async prepareReview(
     id: string,
     actor: EscalationActor,
     location: MessageLocation,
     approve: boolean,
-  ): Promise<string> {
+  ): Promise<EscalationRequest | string> {
     const request = await escalationBound(this.options.store.get(id));
-    if (!request || request.status !== 'pending')
-      return 'Request already handled, in progress, or unavailable.';
+    if (!request) return 'Request already handled, in progress, or unavailable.';
     if (
       request.notification?.channelId !== location.channelId ||
       request.notification.messageId !== location.messageId
     )
       throw new EscalationError('Wrong escalation message.');
+    if (request.status === 'expired') return this.publishOutcome(request);
+    if (request.status !== 'pending')
+      return 'Request already handled, in progress, or unavailable.';
     if (request.expiresAt.getTime() <= this.now()) {
-      await escalationBound(this.options.store.expire(request.banId, new Date(this.now())));
-      return 'Request expired. No action was sent.';
+      const outcomes = await this.expireRequests(request.banId);
+      return outcomes.get(id) ?? 'Another reviewer already handled this request.';
     }
     const [roles, identity] = await Promise.all([
       escalationBound(this.options.getRoleIds(actor.id)),
@@ -213,13 +232,28 @@ export class EscalationService {
     );
     if (!granted)
       throw new EscalationError('A current duration/permanent override grant is required.');
+    return request;
+  }
+
+  async review(
+    id: string,
+    actor: EscalationActor,
+    location: MessageLocation,
+    approve: boolean,
+    denialReason = '',
+  ): Promise<string> {
+    const request = await this.prepareReview(id, actor, location, approve);
+    if (typeof request === 'string') return request;
+    denialReason = denialReason.trim();
+    if (!approve && denialReason.length > 1000)
+      throw new EscalationError('Denial reason must be at most 1000 characters.');
     const claimed = await escalationBound(
       this.options.store.transition(id, 'pending', {
         status: approve ? 'processing' : 'denied',
         active: approve,
         reviewerId: actor.id,
         reviewerName: actor.name,
-        ...(!approve ? { outcome: 'Denied; existing ban unchanged.' } : {}),
+        ...(!approve ? { outcome: 'Denied; existing ban unchanged.', denialReason } : {}),
       }),
     );
     if (!claimed) return 'Another reviewer already handled this request.';
@@ -247,11 +281,6 @@ export class EscalationService {
         }),
       )) ?? { ...claimed, outcome: 'Result persistence failed; manual reconciliation required.' };
     }
-    try {
-      await escalationBound(this.options.update(result));
-    } catch {
-      return `${result.outcome} Message update failed; the saved decision remains authoritative.`;
-    }
-    return result.outcome ?? 'Request handled.';
+    return this.publishOutcome(result);
   }
 }

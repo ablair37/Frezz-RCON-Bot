@@ -81,7 +81,8 @@ export function createEscalationExecutor(options: {
           'Server did not confirm the requested duration. Do not retry; inspect the ban.',
         );
     } catch {
-      cancelEcho();
+      // Dispatch may have succeeded. Keep the one-shot expectation until its TTL
+      // so a late broadcast cannot create a second, unrelated RCON punishment.
       return unknown(
         'Dispatch or verification failed; the ban may have changed. Do not retry automatically.',
       );

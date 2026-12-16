@@ -27,6 +27,7 @@ export interface EscalationRequest {
   notification?: MessageLocation;
   reviewerId?: string;
   reviewerName?: string;
+  denialReason?: string;
   outcome?: string;
 }
 export interface EscalationStore {
@@ -37,7 +38,7 @@ export interface EscalationStore {
     from: EscalationStatus,
     patch: Partial<EscalationRequest>,
   ): Promise<EscalationRequest | null>;
-  expire(banId: string, now: Date): Promise<void>;
+  expire(banId: string, now: Date): Promise<EscalationRequest[]>;
   loadBan(id: string): Promise<PersistedPunishment | null>;
   latestAction(serverId: string, playerId: string): Promise<string | null>;
 }
@@ -69,6 +70,7 @@ const schema = new Schema<EscalationRequest>(
     notification: location,
     reviewerId: String,
     reviewerName: String,
+    denialReason: { type: String, maxlength: 1000 },
     outcome: String,
   },
   { collection: 'ban_escalations', versionKey: false },
@@ -97,11 +99,19 @@ export class MongoEscalationStore implements EscalationStore {
       { new: true },
     ).lean();
   }
-  async expire(banId: string, now: Date): Promise<void> {
-    await EscalationModel.updateMany(
-      { banId, status: 'pending', expiresAt: { $lte: now } },
-      { $set: { status: 'expired', active: false, outcome: 'Request expired; no action sent.' } },
-    );
+  async expire(banId: string, now: Date): Promise<EscalationRequest[]> {
+    const expired: EscalationRequest[] = [];
+    // Return only rows this caller actually expires. A concurrent decision wins
+    // or loses the same pending-state comparison; processing/unknown stay active.
+    for (;;) {
+      const row = await EscalationModel.findOneAndUpdate(
+        { banId, status: 'pending', expiresAt: { $lte: now } },
+        { $set: { status: 'expired', active: false, outcome: 'Request expired; no action sent.' } },
+        { new: true },
+      ).lean();
+      if (!row) return expired;
+      expired.push(row);
+    }
   }
   async loadBan(id: string): Promise<PersistedPunishment | null> {
     if (!/^[a-f0-9]{24}$/i.test(id)) return null;

@@ -82,10 +82,17 @@ class MemoryStore implements EscalationStore {
     return Promise.resolve(structuredClone(row));
   }
   expire(banId: string, now: Date) {
+    const expired: EscalationRequest[] = [];
     for (const row of this.rows.values())
-      if (row.banId === banId && row.status === 'pending' && row.expiresAt <= now)
-        Object.assign(row, { status: 'expired', active: false });
-    return Promise.resolve();
+      if (row.banId === banId && row.status === 'pending' && row.expiresAt <= now) {
+        Object.assign(row, {
+          status: 'expired',
+          active: false,
+          outcome: 'Request expired; no action sent.',
+        });
+        expired.push(structuredClone(row));
+      }
+    return Promise.resolve(expired);
   }
 }
 function harness() {
@@ -231,6 +238,41 @@ describe('ban escalation decisions', () => {
     expect(await h.store.get(row.id)).toMatchObject({ status: 'denied', active: false });
     expect(h.apply).not.toHaveBeenCalled();
   });
+  it.each(['  Insufficient evidence  ', ''])(
+    'persists an optional denial reason %j with reviewer attribution',
+    async (reason) => {
+      const h = harness();
+      const row = await h.submit();
+      await h.service.review(row.id, HEAD, NOTICE, false, reason);
+      expect(await h.store.get(row.id)).toMatchObject({
+        status: 'denied',
+        active: false,
+        reviewerId: HEAD.id,
+        reviewerName: HEAD.name,
+        denialReason: reason.trim(),
+      });
+      expect(h.update).toHaveBeenCalledWith(
+        expect.objectContaining({ denialReason: reason.trim(), status: 'denied' }),
+      );
+      expect(h.apply).not.toHaveBeenCalled();
+    },
+  );
+  it('rechecks grants at denial submission and rejects oversized reasons before claiming', async () => {
+    const h = harness();
+    const row = await h.submit();
+    expect(await h.service.prepareReview(row.id, HEAD, NOTICE, false)).toMatchObject({
+      id: row.id,
+    });
+    await expect(h.service.review(row.id, HEAD, NOTICE, false, 'x'.repeat(1001))).rejects.toThrow(
+      '1000',
+    );
+    h.getRoleIds.mockResolvedValue([ROLE]);
+    await expect(h.service.review(row.id, HEAD, NOTICE, false, 'No evidence')).rejects.toThrow(
+      'override',
+    );
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'pending', active: true });
+    expect(h.update).not.toHaveBeenCalled();
+  });
   it('stops approval if the canonical ban changed after submission', async () => {
     const h = harness();
     const row = await h.submit();
@@ -257,6 +299,46 @@ describe('ban escalation decisions', () => {
     h.advance(3600001);
     expect(await h.service.review(row.id, HEAD, NOTICE, true)).toContain('expired');
     expect(h.apply).not.toHaveBeenCalled();
+    expect(h.update).toHaveBeenCalledWith(
+      expect.objectContaining({ id: row.id, status: 'expired', active: false }),
+    );
+  });
+  it('refreshes already-expired messages and retries a failed edit without changing the decision', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.advance(3600001);
+    await h.store.expire(BAN, new Date(NOW + 3600001));
+    h.update.mockRejectedValueOnce(new Error('Discord offline'));
+    expect(await h.service.review(row.id, HEAD, NOTICE, false)).toContain('Message update failed');
+    expect(await h.service.review(row.id, HEAD, NOTICE, true)).toContain('expired');
+    expect(h.update).toHaveBeenCalledTimes(2);
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+  it('publishes expiry before creating a replacement request for a still-active ban', async () => {
+    const h = harness();
+    h.store.ban.durationMinutes = 2880;
+    const old = await h.submit('5000');
+    h.advance(86400001);
+    const replacement = await h.submit('5000');
+    expect(replacement.id).not.toBe(old.id);
+    expect(await h.store.get(old.id)).toMatchObject({ status: 'expired', active: false });
+    expect(h.update).toHaveBeenCalledWith(
+      expect.objectContaining({ id: old.id, status: 'expired' }),
+    );
+    expect(h.update.mock.invocationCallOrder[0]).toBeLessThan(h.post.mock.invocationCallOrder[1]!);
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+  it('returns atomically expired Mongo rows for message updates without claiming decisions in progress', async () => {
+    const now = new Date(NOW);
+    const row = { id: 'expired', status: 'expired', active: false };
+    const lean = vi.fn().mockResolvedValueOnce(row).mockResolvedValue(null);
+    const update = vi.spyOn(EscalationModel, 'findOneAndUpdate').mockReturnValue({ lean } as never);
+    expect(await new MongoEscalationStore().expire(BAN, now)).toEqual([row]);
+    expect(update).toHaveBeenCalledWith(
+      { banId: BAN, status: 'pending', expiresAt: { $lte: now } },
+      { $set: { status: 'expired', active: false, outcome: 'Request expired; no action sent.' } },
+      { new: true },
+    );
   });
   it('uses conditional Mongo transitions and a unique active-ban index', async () => {
     const lean = vi.fn().mockResolvedValue(null);
@@ -406,6 +488,56 @@ describe('escalation moderation pipeline', () => {
     expect(result.status).toBe('unknown');
     expect(result.detail).toContain('Ban applied');
     expect(h.send).toHaveBeenCalledTimes(3);
+  });
+  it.each(['dispatch', 'readback'] as const)(
+    'keeps the expected echo after uncertain %s',
+    async (failure) => {
+      const h = await executorHarness();
+      h.send.mockReset().mockResolvedValueOnce(`${PLAYER}, 30`);
+      if (failure === 'readback') h.send.mockResolvedValueOnce('OK');
+      h.send.mockRejectedValueOnce(new Error('RCON timeout'));
+      expect((await h.apply(h.row, HEAD)).status).toBe('unknown');
+      const event = {
+        type: 'punishment' as const,
+        action: 'ban' as const,
+        adminId: 'RCON',
+        adminName: 'RCON',
+        targetId: PLAYER,
+        targetName: 'Player',
+        durationMinutes: 120,
+        reason: null,
+        raw: 'test',
+      };
+      expect(await h.punishments.handlePunishmentBroadcast('eu', event)).toEqual({
+        suppressed: true,
+      });
+      expect(h.persisted).toEqual([]);
+      expect((await h.punishments.handlePunishmentBroadcast('eu', event)).suppressed).toBe(false);
+      expect(h.persisted).toHaveLength(1);
+    },
+  );
+  it('cancels its expectation only when the extension is explicitly rejected', async () => {
+    const h = await executorHarness();
+    h.send
+      .mockReset()
+      .mockResolvedValueOnce(`${PLAYER}, 30`)
+      .mockResolvedValueOnce('Error: denied');
+    expect((await h.apply(h.row, HEAD)).status).toBe('failed');
+    expect(
+      (
+        await h.punishments.handlePunishmentBroadcast('eu', {
+          type: 'punishment',
+          action: 'ban',
+          adminId: 'RCON',
+          adminName: 'RCON',
+          targetId: PLAYER,
+          targetName: 'Player',
+          durationMinutes: 60,
+          reason: null,
+          raw: 'independent action',
+        })
+      ).suppressed,
+    ).toBe(false);
   });
   it('cancels only its own expected echo after a rejected dispatch', async () => {
     const h = await executorHarness();

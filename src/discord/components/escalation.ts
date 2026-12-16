@@ -124,8 +124,16 @@ export function createEscalationTransport(
             body: {
               components: [],
               allowed_mentions: { parse: [] },
+              ...(request.denialReason
+                ? { content: `Denial reason: ${safe(request.denialReason).slice(0, 1900)}` }
+                : {}),
               embeds: message.embeds.map((embed, index) =>
-                index === 0 ? { ...embed, footer: { text: outcome.slice(0, 500) } } : embed,
+                index === 0
+                  ? {
+                      ...embed,
+                      footer: { text: outcome.slice(0, 500) },
+                    }
+                  : embed,
               ),
             },
           }),
@@ -190,6 +198,24 @@ export function createEscalationHandler(config: AppConfig, service: EscalationSe
         await interaction.showModal(modal);
       } else if (
         interaction.isModalSubmit() &&
+        parts[1] === 'deny' &&
+        parts.length === 4 &&
+        parts[3] === actor.id &&
+        /^[a-f0-9-]{36}$/i.test(parts[2] ?? '') &&
+        interaction.isFromMessage()
+      ) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        await reply(
+          await service.review(
+            parts[2]!,
+            actor,
+            { channelId: interaction.channelId, messageId: interaction.message.id },
+            false,
+            interaction.fields.getTextInputValue('reason'),
+          ),
+        );
+      } else if (
+        interaction.isModalSubmit() &&
         parts[1] === 'form' &&
         parts.length === 6 &&
         parts[5] === actor.id &&
@@ -211,15 +237,33 @@ export function createEscalationHandler(config: AppConfig, service: EscalationSe
         parts.length === 3 &&
         /^[a-f0-9-]{36}$/i.test(parts[2] ?? '')
       ) {
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-        await reply(
-          await service.review(
-            parts[2]!,
-            actor,
-            { channelId: interaction.channelId, messageId: interaction.message.id },
-            parts[1] === 'yes',
-          ),
-        );
+        const location = { channelId: interaction.channelId, messageId: interaction.message.id };
+        if (parts[1] === 'no') {
+          const prepared = await escalationBound(
+            service.prepareReview(parts[2]!, actor, location, false),
+            1800,
+          );
+          if (typeof prepared === 'string') await reply(prepared);
+          else
+            await interaction.showModal(
+              new ModalBuilder()
+                .setCustomId(`xesc:deny:${parts[2]!}:${actor.id}`)
+                .setTitle('Deny ban escalation')
+                .addComponents(
+                  new ActionRowBuilder<TextInputBuilder>().addComponents(
+                    new TextInputBuilder()
+                      .setCustomId('reason')
+                      .setLabel('Reason (optional)')
+                      .setStyle(TextInputStyle.Paragraph)
+                      .setRequired(false)
+                      .setMaxLength(1000),
+                  ),
+                ),
+            );
+        } else {
+          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+          await reply(await service.review(parts[2]!, actor, location, true));
+        }
       } else await reply('Invalid or expired escalation control.');
     } catch (error) {
       await reply(
