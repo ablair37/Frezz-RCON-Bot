@@ -182,6 +182,40 @@ describe('AdminActivityTracker', () => {
     expect(day2[0]).toMatchObject({ durationSeconds: 1200 });
   });
 
+  it('closes a persisted row where a live session started during recovery begins (#125)', async () => {
+    const { store, tracker, setNow } = setup([
+      {
+        playFabId: PLAYFAB,
+        adminName: 'ModGuy',
+        serverId: 'eu_1',
+        date: '2026-01-01',
+        startedAt: new Date('2026-01-01T07:00:00Z'),
+        durationSeconds: 0,
+      },
+    ]);
+    const recoveryNow = new Date('2026-01-01T10:00:00Z');
+    // A login handled while recovery was starting opens a newer live session.
+    setNow('2026-01-01T10:00:05Z');
+    await tracker.startSession({ serverId: 'eu_1', playFabId: PLAYFAB, adminName: 'ModGuy' });
+    const recovered = await tracker.recoverOpenSessions({
+      now: recoveryNow,
+      isAdminOnline: () => true,
+    });
+    // The old row is closed at recovery time; the live session's own row is continued.
+    expect(recovered).toEqual({ closed: 1, continued: 1, closedSeconds: 3 * 60 * 60 });
+    expect(tracker.getActiveSessions()).toMatchObject([
+      { startedAt: new Date('2026-01-01T10:00:05Z') },
+    ]);
+    await tracker.endSession({
+      serverId: 'eu_1',
+      playFabId: PLAYFAB,
+      endedAt: new Date('2026-01-01T11:00:05Z'),
+    });
+    expect(await store.findOpenActivity()).toEqual([]);
+    const all = await store.findActivityInRange('2026-01-01', '2026-01-01');
+    expect(all.reduce((sum, row) => sum + row.durationSeconds, 0)).toBe(4 * 60 * 60);
+  });
+
   it('continues open sessions on startup when the admin is still online, then ends normally', async () => {
     const { store, tracker } = setup([
       {

@@ -503,8 +503,19 @@ describe('RconClient', () => {
     await client.connect();
 
     const head = client.send('slow-head', { timeoutMs: 300 });
-    const q1 = client.send('expires-in-queue', { timeoutMs: 40 });
-    const q2 = client.send('runs-after-head', { timeoutMs: 300 });
+    const writes: string[] = [];
+    const q1 = client.send('expires-in-queue', {
+      timeoutMs: 40,
+      onDispatched: () => {
+        writes.push('expired');
+      },
+    });
+    const q2 = client.send('runs-after-head', {
+      timeoutMs: 300,
+      onDispatched: () => {
+        writes.push('sent');
+      },
+    });
     const overflow = client.send('overflow-cmd', { timeoutMs: 300 });
 
     await expect(overflow).rejects.toBeInstanceOf(RconQueueFullError);
@@ -512,6 +523,32 @@ describe('RconClient', () => {
     expect(await head).toBe('ok:slow-head');
     expect(await q2).toBe('ok:runs-after-head');
     expect(server.receivedCommands).toEqual(['slow-head', 'runs-after-head']);
+    expect(writes).toEqual(['sent']);
+  });
+
+  it('drops a queued command when its caller deadline expires before the socket write', async () => {
+    const server = await startServer({
+      onCommand: (packet, socket) => {
+        setImmediate(() => socket.write(encodePacket(packet.id, PacketType.ResponseValue, 'ok')));
+      },
+    });
+    const client = makeClient(server.port);
+    await client.connect();
+    const head = client.send('head');
+    const controller = new AbortController();
+    let written = false;
+    const queued = client.send('expired', {
+      signal: controller.signal,
+      onDispatched: () => {
+        written = true;
+      },
+    });
+    controller.abort();
+    await expect(queued).rejects.toBeInstanceOf(RconTimeoutError);
+    await head;
+    expect(written).toBe(false);
+    expect(await client.send('next')).toBe('ok');
+    expect(server.receivedCommands).toEqual(['head', 'next']);
   });
 
   it('rejects queued commands with RconDisconnectedError when the in-flight command times out', async () => {
