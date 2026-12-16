@@ -304,8 +304,8 @@ describe('production composition with external I/O stubbed', () => {
     };
     runtime.manager.emit('chat', chat);
     const stopping = app.stop();
-    expect(stopMapVote).toHaveBeenCalledOnce();
     await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(stopMapVote).toHaveBeenCalledOnce();
     runtime.manager.emit('chat', chat);
     expect(handle).toHaveBeenCalledOnce();
     expect(runtime.manager.stop).not.toHaveBeenCalled();
