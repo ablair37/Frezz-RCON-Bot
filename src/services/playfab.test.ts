@@ -1037,8 +1037,8 @@ describe('Player rank statistics lookup', () => {
     const cached = await service.lookupPlayerStats(PLAYFAB_16);
     expect(cached).toEqual(stats);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    cached.duel.mmr = 99;
-    expect((await service.lookupPlayerStats(PLAYFAB_16)).duel.mmr).toBe(1200);
+    cached!.duel.mmr = 99;
+    expect((await service.lookupPlayerStats(PLAYFAB_16))!.duel.mmr).toBe(1200);
 
     nowMs += 60_001;
     await service.lookupPlayerStats(PLAYFAB_16);
@@ -1069,6 +1069,24 @@ describe('Player rank statistics lookup', () => {
     const statsRequest = requests.find((r) => r.url.endsWith('/Client/GetPlayerCombinedInfo'));
     expect(statsRequest).toBeDefined();
     expect(new Headers(statsRequest!.headers).get('X-Authorization')).toBe('ticket-stats');
+    const statsRequestCount = requests.filter((r) =>
+      r.url.endsWith('/Client/GetPlayerCombinedInfo'),
+    ).length;
+    await service.lookupPlayerStats(PLAYFAB_16);
+    expect(requests.filter((r) => r.url.endsWith('/Client/GetPlayerCombinedInfo')).length).toBe(
+      statsRequestCount,
+    );
+  });
+
+  it('returns null without caching when PlayFab omits PlayerStatistics', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>(() =>
+      Promise.resolve(playFabOk({ InfoResultPayload: {} })),
+    );
+    const service = new PlayFabService({ playFabSecretKey: 'srv-key', fetch: fetchMock });
+
+    expect(await service.lookupPlayerStats(PLAYFAB_16)).toBeNull();
+    expect(await service.lookupPlayerStats(PLAYFAB_16)).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('never caches failed or timed-out statistics and succeeds after recovery', async () => {
@@ -1093,7 +1111,7 @@ describe('Player rank statistics lookup', () => {
     await expect(service.lookupPlayerStats(PLAYFAB_16)).rejects.toBeInstanceOf(PlayFabTimeoutError);
     mode = 'ok';
     const recovered = await service.lookupPlayerStats(PLAYFAB_16);
-    expect(recovered.teamfight).toEqual({ mmr: 1450, fights: 12 });
+    expect(recovered!.teamfight).toEqual({ mmr: 1450, fights: 12 });
     const callsBefore = fetchMock.mock.calls.length;
     await service.lookupPlayerStats(PLAYFAB_16);
     expect(fetchMock.mock.calls.length).toBe(callsBefore);

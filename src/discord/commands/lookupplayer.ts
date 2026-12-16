@@ -32,7 +32,7 @@ const RANK_MODES: readonly { key: keyof PlayerRankStats; label: string }[] = [
 /** The PlayFab service surface `/lookupplayer` uses; `PlayFabService` satisfies it. */
 export interface LookupPlayerServiceLike {
   lookupPlayer(id: string): Promise<PlayerProfile | null>;
-  lookupPlayerStats(playFabId: string): Promise<PlayerRankStats>;
+  lookupPlayerStats(playFabId: string): Promise<PlayerRankStats | null>;
 }
 
 export interface LookupPlayerCommandOptions {
@@ -119,7 +119,11 @@ function formatAdmin(status: AdminLookup): string {
   return `Admin: Yes\n${lines.join('\n')}`;
 }
 
-function formatProfile(profile: PlayerProfile, stats: PlayerRankStats, admin: AdminLookup): string {
+function formatProfile(
+  profile: PlayerProfile,
+  stats: PlayerRankStats | null,
+  admin: AdminLookup,
+): string {
   const lines = [
     '**Player Data**',
     `Name: ${escapeDiscordText(profile.name)}`,
@@ -127,10 +131,14 @@ function formatProfile(profile: PlayerProfile, stats: PlayerRankStats, admin: Ad
     `Steam ID: ${profile.steamId ? inlineCode(profile.steamId) : 'unknown'}`,
     formatAdmin(admin),
   ];
-  for (const mode of RANK_MODES) {
-    const value = stats[mode.key];
-    const fights = `${value.fights} fight${value.fights === 1 ? '' : 's'}`;
-    lines.push(`${mode.label} MMR: ${value.mmr} (${fights})`);
+  if (!stats) {
+    lines.push('MMR: unavailable');
+  } else {
+    for (const mode of RANK_MODES) {
+      const value = stats[mode.key];
+      const fights = `${value.fights} fight${value.fights === 1 ? '' : 's'}`;
+      lines.push(`${mode.label} MMR: ${value.mmr} (${fights})`);
+    }
   }
   return fitDiscordMessage(lines.join('\n'));
 }
@@ -145,6 +153,7 @@ function lookupFailureMessage(error: unknown): string {
   if (error instanceof PlayFabError) {
     return 'PlayFab lookup failed. Try again later.';
   }
+  // Non-PlayFab failures can still surface a timeout (e.g. from a wrapper or mock).
   if (error instanceof Error && /timed? ?out/i.test(error.message)) {
     return 'Player lookup timed out. Try again shortly.';
   }
@@ -221,7 +230,7 @@ export function createLookupPlayerCommand(options: LookupPlayerCommandOptions = 
 
       const service = resolveService(ctx, options);
       let profile: PlayerProfile | null;
-      let stats: PlayerRankStats;
+      let stats: PlayerRankStats | null;
       try {
         profile = await service.lookupPlayer(lookupId);
         if (!profile) {

@@ -594,7 +594,7 @@ export class PlayFabService {
   private readonly inFlightPlayFab = new Map<string, Promise<PlayerProfile | null>>();
   private readonly inFlightSteam = new Map<string, Promise<PlayerProfile | null>>();
   private readonly inFlightSteamToPlayFab = new Map<string, Promise<string | null>>();
-  private readonly inFlightStats = new Map<string, Promise<PlayerRankStats>>();
+  private readonly inFlightStats = new Map<string, Promise<PlayerRankStats | null>>();
 
   private sessionTicket: string | null = null;
   private inFlightLogin: Promise<string> | null = null;
@@ -679,10 +679,12 @@ export class PlayFabService {
 
   /**
    * Looks up Mordhau ranked statistics (Teamfight/Duel/Casual MMR and fight counts) for a
-   * canonical PlayFab ID. Successful results are cached for `cacheTtlMs`; failures are never
-   * cached and can be retried immediately.
+   * canonical PlayFab ID. Successful non-empty results are cached for `cacheTtlMs`; failures,
+   * timeouts and responses without `PlayerStatistics` are never cached and can be retried.
+   * Returns `null` when PlayFab omitted `PlayerStatistics` (statistics unavailable); an empty
+   * `PlayerStatistics` array is a genuine 0/0 result.
    */
-  async lookupPlayerStats(rawPlayFabId: string): Promise<PlayerRankStats> {
+  async lookupPlayerStats(rawPlayFabId: string): Promise<PlayerRankStats | null> {
     const playFabId = normalizePlayFabId(rawPlayFabId);
     if (!playFabId) {
       throw new PlayFabInvalidIdError(
@@ -695,11 +697,16 @@ export class PlayFabService {
     if (cached) return cloneRankStats(cached);
 
     const existing = this.inFlightStats.get(playFabId);
-    if (existing) return cloneRankStats(await existing);
+    if (existing) {
+      const stats = await existing;
+      return stats ? cloneRankStats(stats) : null;
+    }
 
     const promise = this.fetchPlayerStats(playFabId)
       .then((stats) => {
-        this.statsCache.set(playFabId, cloneRankStats(stats), this.now() + this.cacheTtlMs);
+        if (stats) {
+          this.statsCache.set(playFabId, cloneRankStats(stats), this.now() + this.cacheTtlMs);
+        }
         return stats;
       })
       .finally(() => {
@@ -707,7 +714,8 @@ export class PlayFabService {
       });
     this.inFlightStats.set(playFabId, promise);
 
-    return cloneRankStats(await promise);
+    const stats = await promise;
+    return stats ? cloneRankStats(stats) : null;
   }
 
   /** Looks up a single player by canonical 14-16 char hexadecimal PlayFab ID. */
@@ -1389,7 +1397,7 @@ export class PlayFabService {
     }
   }
 
-  private async fetchPlayerStats(playFabId: string): Promise<PlayerRankStats> {
+  private async fetchPlayerStats(playFabId: string): Promise<PlayerRankStats | null> {
     this.assertPlayFabConfigured();
     const endpoint =
       this.playFabSecretKey !== undefined
@@ -1406,7 +1414,9 @@ export class PlayFabService {
         `PlayFab ${endpoint} returned an invalid player statistics payload`,
       );
     }
-    return parseRankStats(parsed.data.InfoResultPayload.PlayerStatistics ?? []);
+    const statistics = parsed.data.InfoResultPayload.PlayerStatistics;
+    if (statistics === undefined) return null;
+    return parseRankStats(statistics);
   }
 
   private async fetchSingleSteamToPlayFab(steamId: string): Promise<string | null> {

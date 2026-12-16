@@ -166,6 +166,18 @@ describe('/lookupplayer', () => {
     expect(text()).toContain('Admin: No');
   });
 
+  it('renders MMR as unavailable when PlayFab omits statistics', async () => {
+    const { lookupPlayerStats, service } = makeService();
+    lookupPlayerStats.mockResolvedValue(null);
+    const command = createLookupPlayerCommand({ service, manager: makeManager() });
+    const { ctx, text } = makeContext(PLAYFAB_ID);
+
+    await command.execute(ctx);
+
+    expect(text()).toContain('MMR: unavailable');
+    expect(text()).not.toContain('Teamfight MMR: 0');
+  });
+
   it('reports an unknown player ID without fetching statistics', async () => {
     const { lookupPlayer, lookupPlayerStats, service } = makeService();
     lookupPlayer.mockResolvedValue(null);
