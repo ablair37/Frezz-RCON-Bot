@@ -57,6 +57,12 @@ export class ServerManager extends EventEmitter<ServerManagerEvents> {
         clientFactory: options.clientFactory,
         timers: options.timers,
         refreshIntervalMs: options.refreshIntervalMs,
+        adminRefreshRetryMs: options.adminRefreshRetryMs,
+        adminListMultiPacket: options.adminListMultiPacket,
+        adminListMaxSinglePacketBytes: options.adminListMaxSinglePacketBytes,
+        adminStaleAlertFailures: options.adminStaleAlertFailures,
+        adminStaleAlertAfterMs: options.adminStaleAlertAfterMs,
+        adminErrorLogIntervalMs: options.adminErrorLogIntervalMs,
         keepaliveEnabled: options.keepaliveEnabled,
         rconOptions: options.rconOptions,
       });
@@ -184,6 +190,8 @@ export class ServerManager extends EventEmitter<ServerManagerEvents> {
     connection.on('rawBroadcast', (payload) => this.emitSafe('rawBroadcast', payload));
     connection.on('stateChange', (payload) => this.emitSafe('stateChange', payload));
     connection.on('adminListDiff', (payload) => this.emitSafe('adminListDiff', payload));
+    connection.on('adminListStale', (payload) => this.emitSafe('adminListStale', payload));
+    connection.on('adminListRecovered', (payload) => this.emitSafe('adminListRecovered', payload));
     connection.on('serverDown', (payload) => this.emitSafe('serverDown', payload));
     connection.on('serverUp', (payload) => this.emitSafe('serverUp', payload));
     connection.on('error', (payload) => this.emitErrorSafe(payload));

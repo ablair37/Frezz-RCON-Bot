@@ -14,6 +14,21 @@ export {
 } from './ping.js';
 export { createPlayersCommand, playersCommand, type PlayersCommandOptions } from './players.js';
 export { createServerCommand, serverCommand, type ServerCommandOptions } from './server.js';
+
+export {
+  computeCpuPercent,
+  createStatsCommand,
+  DEFAULT_CPU_SAMPLE_MS,
+  formatBytes,
+  formatStatsReply,
+  formatUptime,
+  sampleCpuPercent,
+  statsCommand,
+  type CpuSample,
+  type StatsCommandOptions,
+  type StatsServerEntry,
+  type StatsSnapshot,
+} from './stats.js';
 export {
   captureChatEvents,
   DEFAULT_CHAT_LOG_CAPACITY,

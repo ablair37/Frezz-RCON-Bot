@@ -1,5 +1,5 @@
 import mongoose, { Schema, type Model } from 'mongoose';
-import { InfractionModel, type InfractionSource } from '../../db/models/index.js';
+import { InfractionModel, type Infraction, type InfractionSource } from '../../db/models/index.js';
 
 /** One editable banned-word entry. A trailing `*` matches any word starting with it. */
 export interface AutomodWord {
@@ -122,4 +122,31 @@ export class MongoInfractionStore implements InfractionStore {
     ]).exec();
     return rows[0]?.total ?? 0;
   }
+
+  /** Read-only: all-time weighted total and the newest rows, for player profiles. */
+  async summarizeForPlayer(playFabId: string, limit: number): Promise<InfractionSummary> {
+    const id = playFabId.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = { playFabId: { $regex: `^${id}$`, $options: 'i' } };
+    const [rows, latest] = await Promise.all([
+      InfractionModel.aggregate<{ total: number }>([
+        { $match: match },
+        { $group: { _id: null, total: { $sum: '$count' } } },
+      ]).exec(),
+      InfractionModel.find(match, { _id: 0 })
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(limit)
+        .lean()
+        .exec(),
+    ]);
+    return {
+      total: rows[0]?.total ?? 0,
+      latest,
+    };
+  }
+}
+
+export interface InfractionSummary {
+  /** Weighted count of every stored infraction, including legacy imports. */
+  total: number;
+  latest: Infraction[];
 }
