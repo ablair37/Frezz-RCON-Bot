@@ -122,6 +122,7 @@ export class AdminService {
   private readonly nowFn: () => Date;
   private readonly logger: Logger | undefined;
   private readonly concurrency: number;
+  private readonly mutationTails = new Map<string, Promise<void>>();
 
   constructor(options: AdminServiceOptions) {
     this.manager = options.manager;
@@ -239,6 +240,30 @@ export class AdminService {
   }
 
   private async mutateServer(
+    action: AdminMutationAction,
+    serverId: string,
+    normalized: NormalizedMutation,
+  ): Promise<ServerAdminResult> {
+    // Single-server and global requests share this queue. Keep persistence, compensation,
+    // cache updates and activity in the same turn as RCON so an older completion cannot
+    // overwrite a newer decision. Inputs have already been normalized by the public methods.
+    const key = JSON.stringify([serverId, normalized.playFabId]);
+    const previous = this.mutationTails.get(key) ?? Promise.resolve();
+    const task = previous.then(() => this.mutateServerNow(action, serverId, normalized));
+    // A rejected mutation must still release the next request, without hiding its own error.
+    const tail = task.then(
+      () => {},
+      () => {},
+    );
+    this.mutationTails.set(key, tail);
+    try {
+      return await task;
+    } finally {
+      if (this.mutationTails.get(key) === tail) this.mutationTails.delete(key);
+    }
+  }
+
+  private async mutateServerNow(
     action: AdminMutationAction,
     serverId: string,
     normalized: NormalizedMutation,
