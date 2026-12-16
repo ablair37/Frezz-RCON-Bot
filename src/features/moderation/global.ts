@@ -79,7 +79,12 @@ export interface ActivePunishmentLookup {
 
 export type ServerOutcome = 'ok' | 'failed' | 'timeout' | 'skipped';
 export type SkipReason =
-  'ignores_global' | 'disconnected' | 'longer_existing' | 'unknown_existing' | 'source_server';
+  | 'ignores_global'
+  | 'disconnected'
+  | 'longer_existing'
+  | 'unknown_existing'
+  | 'source_server'
+  | 'stale_event';
 
 export interface ServerResult {
   serverId: string;
@@ -137,6 +142,8 @@ export interface GlobalPunishmentInput {
 }
 
 export interface SyncInput {
+  /** Timestamp of the source event, retained across delayed delivery/retries. */
+  occurredAt: Date;
   /** The server where the punishment already happened (and was already recorded). */
   sourceServerId: string;
   action: ServerAction;
@@ -235,6 +242,7 @@ interface Attempt {
   expired: boolean;
   controller: AbortController;
   dispatchedAt?: Date;
+  broadcastConfirmed?: boolean;
 }
 
 /**
@@ -242,7 +250,11 @@ interface Attempt {
  * is already in flight (that is the RCON client's own `commandTimeoutMs`, and an in-flight
  * timeout there drops the connection), it only stops waiting for it.
  */
-function withDeadline<T>(work: (attempt: Attempt) => Promise<T>, ms: number): Promise<T> {
+function withDeadline<T>(
+  work: (attempt: Attempt) => Promise<T>,
+  ms: number,
+  onLate: (result: T) => void,
+): Promise<T> {
   const attempt: Attempt = { expired: false, controller: new AbortController() };
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
@@ -252,7 +264,14 @@ function withDeadline<T>(work: (attempt: Attempt) => Promise<T>, ms: number): Pr
       reject(new TimeoutError(ms, attempt.dispatchedAt));
     }, ms);
   });
-  return Promise.race([work(attempt), timeout]).finally(() => clearTimeout(timer));
+  const running = work(attempt);
+  void running.then(
+    (result) => {
+      if (attempt.expired) onLate(result);
+    },
+    () => undefined,
+  );
+  return Promise.race([running, timeout]).finally(() => clearTimeout(timer));
 }
 
 async function mapLimited<T, R>(
@@ -304,6 +323,98 @@ export class GlobalPunishmentService {
   private readonly now: () => number;
   private readonly perServerTimeoutMs: number;
   private readonly maxConcurrency: number;
+  private readonly blockedPlayers = new Set<string>();
+  private readonly playerQueues = new Map<string, Promise<unknown>>();
+  private readonly latestEvents = new Map<string, { time: number; sequence: number }>();
+  private sequence = 0;
+  private readonly dispatchTimes = new Map<string, number>();
+  private readonly settlements = new Set<Promise<void>>();
+
+  /** Drain reconciliation work already observed; does not wait forever for silent servers. */
+  async flush(): Promise<void> {
+    while (this.settlements.size) await Promise.all([...this.settlements]);
+  }
+
+  private serialize<T>(id: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.playerQueues.get(id) ?? Promise.resolve();
+    const next = previous
+      .catch(() => undefined)
+      .then(() => {
+        if (this.blockedPlayers.has(id))
+          throw new PunishmentValidationError(
+            'Destination evidence could not be saved. Reconcile this player before restarting the service or issuing another operation.',
+          );
+        return run();
+      });
+    this.playerQueues.set(id, next);
+    void next
+      .finally(() => {
+        if (this.playerQueues.get(id) === next) this.playerQueues.delete(id);
+      })
+      .catch(() => undefined);
+    return next;
+  }
+
+  private observe(id: string, action: ServerAction, date: Date) {
+    const key = `${id}:${action === 'ban' || action === 'unban' ? 'ban' : 'mute'}`;
+    const order = { time: date.getTime(), sequence: ++this.sequence };
+    const latest = this.latestEvents.get(key);
+    if (!latest || order.time >= latest.time) this.latestEvents.set(key, order);
+    return { key, ...order };
+  }
+
+  private settlement(
+    operationId: string,
+    playFabId: string,
+    action: ServerAction,
+    duration: number | undefined,
+    eventAt: Date,
+    global: boolean,
+  ) {
+    let complete!: () => void;
+    let tail = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    const onResult = (result: ServerResult) => {
+      if (
+        !result.dispatchedAt ||
+        (result.outcome !== 'ok' && (result.uncertain || result.outcome !== 'failed'))
+      )
+        return;
+      const receipt: DestinationReceipt = {
+        operationId,
+        playFabId,
+        serverId: result.serverId,
+        kind: action === 'ban' || action === 'unban' ? 'ban' : 'mute',
+        action,
+        date: result.dispatchedAt,
+        eventAt,
+        uncertain: false,
+        ...(duration
+          ? { endsAt: new Date(result.dispatchedAt.getTime() + duration * 60_000) }
+          : {}),
+      };
+      const task = tail
+        .then(async () => {
+          await destinationState.settle(receipt, result.outcome === 'ok');
+          if (global && result.outcome === 'ok')
+            await PunishmentModel.updateOne(
+              { idempotencyKey: operationId, serverId: GLOBAL_SERVER_ID },
+              { $addToSet: { appliedServerIds: result.serverId } },
+            ).exec();
+        })
+        .catch((error: unknown) => {
+          this.logger.error(
+            { operationId, serverId: result.serverId, errorName: nameOf(error) },
+            'Late punishment outcome could not be reconciled',
+          );
+        });
+      tail = task;
+      this.settlements.add(task);
+      void task.finally(() => this.settlements.delete(task));
+    };
+    return { complete, onResult };
+  }
 
   constructor(options: GlobalPunishmentServiceOptions) {
     this.config = options.config;
@@ -341,6 +452,16 @@ export class GlobalPunishmentService {
    * logical operation; never admit each destination separately.
    */
   async apply(input: GlobalPunishmentInput): Promise<GlobalResult> {
+    const id = normalizePlayFabId(input.playFabId, 'playFabId');
+    this.validateDuration(SERVER_ACTION[input.type], input.durationMinutes);
+    validateAdmin(input.admin);
+    requireIdempotencyKey(input.idempotencyKey);
+    const eventAt = new Date(this.now());
+    this.observe(id, SERVER_ACTION[input.type], eventAt);
+    return await this.serialize(id, () => this.applyOperation(input, eventAt));
+  }
+
+  private async applyOperation(input: GlobalPunishmentInput, eventAt: Date): Promise<GlobalResult> {
     const action = SERVER_ACTION[input.type];
     const playFabId = normalizePlayFabId(input.playFabId, 'playFabId');
     const duration = this.validateDuration(action, input.durationMinutes);
@@ -349,44 +470,55 @@ export class GlobalPunishmentService {
     const reason = sanitizeRconText(input.reason, MAX_REASON_LENGTH);
 
     const startedAt = new Date(this.now());
-    const results = await this.fanOut({
-      action,
-      echoType: input.type,
-      playFabId,
-      durationMinutes: duration,
-      reason,
-      exclude: null,
-    });
-    const summary = summarize('global', input.type, playFabId, results);
+    const settlement = this.settlement(idempotencyKey, playFabId, action, duration, eventAt, true);
+    try {
+      const results = await this.fanOut({
+        action,
+        echoType: input.type,
+        playFabId,
+        durationMinutes: duration,
+        reason,
+        exclude: null,
+        eventAt,
+        onResult: settlement.onResult,
+      });
+      const summary = summarize('global', input.type, playFabId, results);
 
-    await this.saveDestinations(summary, idempotencyKey, action, duration);
+      await this.saveDestinations(summary, idempotencyKey, action, duration, eventAt);
 
-    // An uncertain send counts: its echo is registered, so its broadcast would not be logged.
-    if (summary.succeeded > 0 || summary.uncertain > 0) {
-      try {
-        await this.recorder.recordPunishment({
-          playerId: playFabId,
-          playerName: input.playerName ?? null,
-          serverId: GLOBAL_SERVER_ID,
-          serverName: 'All servers',
-          type: input.type,
-          ...(duration !== undefined ? { durationMinutes: duration } : {}),
-          ...(reason ? { reason } : {}),
-          admin: input.admin,
-          date: startedAt,
-          idempotencyKey,
-          // Only confirmed servers: the lookup must not treat this row as active elsewhere.
-          appliedServerIds: results.filter((r) => r.outcome === 'ok').map((r) => r.serverId),
-        });
-        summary.recorded = true;
-      } catch (error) {
-        this.logger.error(
-          { event: 'global_punishment_record_failed', type: input.type, errorName: nameOf(error) },
-          'Global punishment applied but could not be recorded',
-        );
+      // An uncertain send counts: its echo is registered, so its broadcast would not be logged.
+      if (summary.succeeded > 0 || summary.uncertain > 0) {
+        try {
+          await this.recorder.recordPunishment({
+            playerId: playFabId,
+            playerName: input.playerName ?? null,
+            serverId: GLOBAL_SERVER_ID,
+            serverName: 'All servers',
+            type: input.type,
+            ...(duration !== undefined ? { durationMinutes: duration } : {}),
+            ...(reason ? { reason } : {}),
+            admin: input.admin,
+            date: startedAt,
+            idempotencyKey,
+            // Only confirmed servers: the lookup must not treat this row as active elsewhere.
+            appliedServerIds: results.filter((r) => r.outcome === 'ok').map((r) => r.serverId),
+          });
+          summary.recorded = true;
+        } catch (error) {
+          this.logger.error(
+            {
+              event: 'global_punishment_record_failed',
+              type: input.type,
+              errorName: nameOf(error),
+            },
+            'Global punishment applied but could not be recorded',
+          );
+        }
       }
+      return summary;
+    } finally {
+      settlement.complete();
     }
-    return summary;
   }
 
   /**
@@ -399,22 +531,60 @@ export class GlobalPunishmentService {
    * `idempotencyKey`. Do not re-admit each destination.
    */
   async syncFromServer(input: SyncInput): Promise<GlobalResult | null> {
+    if (!this.config.syncServerPunishments) return Promise.resolve(null);
+    if (!(input.occurredAt instanceof Date) || !Number.isFinite(input.occurredAt.getTime()))
+      return Promise.reject(
+        new PunishmentValidationError('occurredAt must be the source event timestamp'),
+      );
+    const id = normalizePlayFabId(input.playFabId, 'playFabId');
+    this.validateDuration(input.action, input.durationMinutes);
+    validateAdmin(input.admin);
+    requireIdempotencyKey(input.idempotencyKey);
+    const order = this.observe(id, input.action, input.occurredAt);
+    return await this.serialize(id, () => this.syncOperation(input, order));
+  }
+
+  private async syncOperation(
+    input: SyncInput,
+    order: { key: string; time: number; sequence: number },
+  ): Promise<GlobalResult | null> {
     if (!this.config.syncServerPunishments) return null;
     const playFabId = normalizePlayFabId(input.playFabId, 'playFabId');
     const duration = this.validateDuration(input.action, input.durationMinutes);
     validateAdmin(input.admin);
     requireIdempotencyKey(input.idempotencyKey);
-    const results = await this.fanOut({
-      action: input.action,
-      echoType: GLOBAL_TYPE[input.action],
+    const settlement = this.settlement(
+      input.idempotencyKey.trim(),
       playFabId,
-      durationMinutes: duration,
-      reason: sanitizeRconText(input.reason, MAX_REASON_LENGTH),
-      exclude: input.sourceServerId,
-    });
-    const summary = summarize('sync', GLOBAL_TYPE[input.action], playFabId, results);
-    await this.saveDestinations(summary, input.idempotencyKey.trim(), input.action, duration);
-    return summary;
+      input.action,
+      duration,
+      input.occurredAt,
+      false,
+    );
+    try {
+      const results = await this.fanOut({
+        action: input.action,
+        echoType: GLOBAL_TYPE[input.action],
+        playFabId,
+        durationMinutes: duration,
+        reason: sanitizeRconText(input.reason, MAX_REASON_LENGTH),
+        exclude: input.sourceServerId,
+        eventAt: input.occurredAt,
+        order,
+        onResult: settlement.onResult,
+      });
+      const summary = summarize('sync', GLOBAL_TYPE[input.action], playFabId, results);
+      await this.saveDestinations(
+        summary,
+        input.idempotencyKey.trim(),
+        input.action,
+        duration,
+        input.occurredAt,
+      );
+      return summary;
+    } finally {
+      settlement.complete();
+    }
   }
 
   private async saveDestinations(
@@ -422,6 +592,7 @@ export class GlobalPunishmentService {
     operationId: string,
     action: ServerAction,
     duration: number | undefined,
+    eventAt: Date,
   ): Promise<void> {
     const receipts: DestinationReceipt[] = [];
     for (const result of summary.results) {
@@ -433,6 +604,7 @@ export class GlobalPunishmentService {
         kind: action === 'ban' || action === 'unban' ? 'ban' : 'mute',
         action,
         date: result.dispatchedAt,
+        eventAt,
         ...(duration
           ? { endsAt: new Date(result.dispatchedAt.getTime() + duration * 60_000) }
           : {}),
@@ -442,6 +614,7 @@ export class GlobalPunishmentService {
     try {
       await destinationState.save(receipts);
     } catch (error) {
+      this.blockedPlayers.add(summary.playFabId);
       summary.statePersisted = false;
       this.logger.error(
         { operationId, errorName: nameOf(error) },
@@ -468,6 +641,9 @@ export class GlobalPunishmentService {
     durationMinutes: number | undefined;
     reason: string;
     exclude: string | null;
+    eventAt: Date;
+    order?: { key: string; time: number; sequence: number };
+    onResult: (result: ServerResult) => void;
   }): Promise<ServerResult[]> {
     const command = buildServerCommand(job.action, job.playFabId, job.durationMinutes, job.reason);
     const newEnd: ActiveUntil =
@@ -492,6 +668,7 @@ export class GlobalPunishmentService {
         return await withDeadline(
           (attempt) => this.applyOnServer(server, job, command, newEnd, attempt),
           this.perServerTimeoutMs,
+          job.onResult,
         );
       } catch (error) {
         if (error instanceof TimeoutError) {
@@ -521,6 +698,9 @@ export class GlobalPunishmentService {
       action: ServerAction;
       echoType: GlobalPunishmentType;
       playFabId: string;
+      eventAt: Date;
+      order?: { key: string; time: number; sequence: number };
+      onResult: (result: ServerResult) => void;
     },
     command: string,
     newEnd: ActiveUntil,
@@ -534,11 +714,31 @@ export class GlobalPunishmentService {
         return { ...base, outcome: 'skipped', skipReason };
       }
     }
+    if (job.order) {
+      const confirmed = await destinationState.latestConfirmed(
+        job.playFabId,
+        server.id,
+        job.action === 'ban' || job.action === 'unban' ? 'ban' : 'mute',
+      );
+      const latest = this.latestEvents.get(job.order.key);
+      const newer =
+        latest &&
+        (latest.time > job.order.time ||
+          (latest.time === job.order.time && latest.sequence > job.order.sequence));
+      if (newer || (confirmed && (confirmed.eventAt ?? confirmed.date) > job.eventAt))
+        return { ...base, outcome: 'skipped', skipReason: 'stale_event' };
+    }
     // The caller already reported a timeout for this server: never send a late, unaudited command.
     if (attempt.expired) throw new TimeoutError(this.perServerTimeoutMs);
     let cancelEcho: (() => void) | undefined;
     const onDispatched = () => {
-      attempt.dispatchedAt = new Date(this.now());
+      const dispatchKey = `${job.playFabId}:${server.id}`;
+      const dispatchedAt = Math.max(
+        this.now(),
+        (this.dispatchTimes.get(dispatchKey) ?? -Infinity) + 1,
+      );
+      this.dispatchTimes.set(dispatchKey, dispatchedAt);
+      attempt.dispatchedAt = new Date(dispatchedAt);
       try {
         const cancel = this.recorder.registerExpectedEcho({
           serverId: server.id,
@@ -547,6 +747,10 @@ export class GlobalPunishmentService {
           // RCON commands carry no admin identity: Mordhau broadcasts them as `Admin RCON (RCON)`
           // (src/rcon/fixtures/mordhau-lines.ts), so the echo must match that, not the issuer.
           admin: RCON_ECHO_ADMIN,
+          onConfirmed: () => {
+            attempt.broadcastConfirmed = true;
+            job.onResult({ ...base, outcome: 'ok', dispatchedAt: attempt.dispatchedAt! });
+          },
         });
         if (typeof cancel === 'function') cancelEcho = cancel;
       } catch (error) {
@@ -563,6 +767,8 @@ export class GlobalPunishmentService {
         onDispatched,
       });
     } catch (error) {
+      if (attempt.broadcastConfirmed)
+        return { ...base, outcome: 'ok', dispatchedAt: attempt.dispatchedAt! };
       if (attempt.dispatchedAt) {
         return {
           ...base,
@@ -575,12 +781,13 @@ export class GlobalPunishmentService {
       throw error;
     }
     const text = typeof reply === 'string' ? reply : '';
-    if (isPunishmentFailureResponse(text)) {
+    if (!attempt.broadcastConfirmed && isPunishmentFailureResponse(text)) {
       cancelEcho?.();
       return {
         ...base,
         outcome: 'failed',
         detail: detailOf(text) || 'empty reply (not confirmed)',
+        ...(attempt.dispatchedAt ? { dispatchedAt: attempt.dispatchedAt } : {}),
       };
     }
     const detail = detailOf(text);
@@ -684,6 +891,7 @@ export function formatGlobalResult(
     longer_existing: 'skipped (a longer one is already active)',
     unknown_existing: 'skipped (one of unknown length is already active)',
     source_server: 'skipped (source server)',
+    stale_event: 'skipped (a newer punishment event was observed)',
   };
   const title =
     result.kind === 'sync' ? `Sync of ${SERVER_ACTION[result.type]}` : verb[result.type];

@@ -9,6 +9,8 @@ export interface DestinationReceipt {
   kind: 'ban' | 'mute';
   action: ServerAction;
   date: Date;
+  /** Source event time; dispatch time remains separate for actual expiry. */
+  eventAt?: Date;
   /** Missing for releases. Zero-duration punishments have no expiry. */
   endsAt?: Date;
   uncertain: boolean;
@@ -22,6 +24,7 @@ const schema = new Schema<DestinationReceipt>(
     kind: { type: String, required: true },
     action: { type: String, required: true },
     date: { type: Date, required: true },
+    eventAt: Date,
     endsAt: Date,
     uncertain: { type: Boolean, required: true },
   },
@@ -48,6 +51,19 @@ export const destinationState = {
       })),
       { ordered: false },
     );
+  },
+  /** Resolve only uncertain observations at or before this particular dispatch.
+   * A newer retry of the same operation must retain its own evidence. */
+  async settle(receipt: DestinationReceipt, confirmed: boolean): Promise<void> {
+    if (confirmed) await destinationState.save([{ ...receipt, uncertain: false }]);
+    await model
+      .deleteMany({
+        operationId: receipt.operationId,
+        serverId: receipt.serverId,
+        uncertain: true,
+        date: { $lte: receipt.date },
+      })
+      .exec();
   },
   async latestConfirmed(
     playFabId: string,

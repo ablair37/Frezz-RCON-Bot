@@ -37,13 +37,30 @@ beforeEach(() => {
     receipts.push(...batch);
     return Promise.resolve();
   });
+  vi.spyOn(PunishmentModel, 'updateOne').mockReturnValue({
+    exec: () => Promise.resolve({ matchedCount: 1 }),
+  } as never);
+  vi.spyOn(destinationState, 'settle').mockImplementation((receipt, confirmed) => {
+    for (let i = receipts.length - 1; i >= 0; i--) {
+      const r = receipts[i]!;
+      if (
+        r.operationId === receipt.operationId &&
+        r.serverId === receipt.serverId &&
+        r.uncertain &&
+        r.date <= receipt.date
+      )
+        receipts.splice(i, 1);
+    }
+    if (confirmed) receipts.push({ ...receipt, uncertain: false });
+    return Promise.resolve();
+  });
   vi.spyOn(destinationState, 'latestConfirmed').mockImplementation((id, server, kind) =>
     Promise.resolve(
       receipts
         .filter(
           (r) => r.serverId === server && r.playFabId === id && r.kind === kind && !r.uncertain,
         )
-        .at(-1) ?? null,
+        .sort((a, b) => b.date.getTime() - a.date.getTime())[0] ?? null,
     ),
   );
   vi.spyOn(destinationState, 'longestPossibleEnd').mockImplementation(
@@ -301,6 +318,7 @@ describe('GlobalPunishmentService.apply', () => {
     await expect(
       t.service.syncFromServer({
         sourceServerId: 'eu1',
+        occurredAt: new Date(NOW),
         action: 'ban',
         idempotencyKey: KEY,
         playFabId: PLAYER,
@@ -330,6 +348,7 @@ describe('GlobalPunishmentService.apply', () => {
       await expect(
         t.service.syncFromServer({
           sourceServerId: 'eu1',
+          occurredAt: new Date(NOW),
           action: 'ban',
           idempotencyKey: KEY,
           playFabId: PLAYER,
@@ -589,6 +608,7 @@ describe('GlobalPunishmentService.apply', () => {
       await expect(
         t.service.syncFromServer({
           sourceServerId: 'eu1',
+          occurredAt: new Date(NOW),
           action: 'ban',
           playFabId: PLAYER,
           durationMinutes: 5,
@@ -605,6 +625,7 @@ describe('GlobalPunishmentService.apply', () => {
     const t = setup();
     const result = await t.service.syncFromServer({
       sourceServerId: 'eu1',
+      occurredAt: new Date(NOW),
       action: 'unban',
       playFabId: ID,
       idempotencyKey: KEY,
@@ -799,6 +820,7 @@ describe('per-server applied outcomes and the default active-punishment lookup',
       const sync = {
         action,
         sourceServerId: 'eu1',
+        occurredAt: new Date(NOW),
         playFabId: ID,
         idempotencyKey: KEY,
         durationMinutes: 30,
@@ -820,6 +842,7 @@ describe('per-server applied outcomes and the default active-punishment lookup',
         ...sync,
         action: action === 'ban' ? 'unban' : 'unmute',
         idempotencyKey: 'release',
+        occurredAt: new Date(now),
       });
       now += 1000;
       const afterRelease = await t.service.apply({ ...short, idempotencyKey: 'new' });
@@ -1015,6 +1038,7 @@ describe('echo suppression against real RCON broadcasts', () => {
     });
     await service.syncFromServer({
       sourceServerId: 'eu1',
+      occurredAt: new Date(NOW),
       action: 'unban',
       idempotencyKey: KEY,
       playFabId: PLAYER,
@@ -1032,6 +1056,7 @@ describe('GlobalPunishmentService.syncFromServer', () => {
     const t = setup();
     const result = await t.service.syncFromServer({
       sourceServerId: 'eu1',
+      occurredAt: new Date(NOW),
       action: 'ban',
       idempotencyKey: KEY,
       playFabId: PLAYER,
@@ -1052,6 +1077,7 @@ describe('GlobalPunishmentService.syncFromServer', () => {
     expect(
       await t.service.syncFromServer({
         sourceServerId: 'eu1',
+        occurredAt: new Date(NOW),
         action: 'mute',
         idempotencyKey: KEY,
         playFabId: PLAYER,
@@ -1145,6 +1171,7 @@ describe('helpers', () => {
     const t = setup();
     const result = await t.service.syncFromServer({
       sourceServerId: 'eu1',
+      occurredAt: new Date(NOW),
       action: 'ban',
       idempotencyKey: KEY,
       playFabId: PLAYER,
@@ -1181,5 +1208,223 @@ describe('helpers', () => {
     expect(text).not.toContain('](https://');
     expect(text).not.toContain('**EU');
     expect(text).toMatch(/more server/);
+  });
+});
+
+describe('global punishment review races', () => {
+  const oneServer: GlobalPunishmentConfig = {
+    servers: [{ id: 'eu2', name: 'EU 2' }],
+    syncServerPunishments: true,
+    globalPunishments: { perServerTimeoutMs: 10, maxConcurrency: 1 },
+  };
+  const ban: GlobalPunishmentInput = {
+    type: 'globalban',
+    playFabId: ID,
+    durationMinutes: 60,
+    admin: ADMIN,
+    idempotencyKey: 'long',
+  };
+  const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+  it.each([OK, 'Could not ban player'])('reconciles a late reply: %s', async (reply) => {
+    fakePunishments([]);
+    let release!: (reply: string) => void;
+    const t = setup({
+      cfg: oneServer,
+      activeLookup: 'default',
+      reply: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    });
+    const initial = await t.service.apply(ban);
+    expect(initial.uncertain).toBe(1);
+    expect(
+      await new MongoActivePunishmentLookup(() => NOW).activeUntil(ID, 'eu2', 'ban'),
+    ).not.toBeNull();
+    release(reply);
+    await turn();
+    await t.service.flush();
+    expect(destinationState.settle).toHaveBeenCalledWith(
+      expect.objectContaining({ operationId: 'long', uncertain: false }),
+      reply === OK,
+    );
+    const active = await new MongoActivePunishmentLookup(() => NOW).activeUntil(ID, 'eu2', 'ban');
+    if (reply === OK) {
+      expect(active).toEqual(new Date(NOW + 60 * 60_000));
+      expect(PunishmentModel.updateOne).toHaveBeenCalledWith(
+        { idempotencyKey: 'long', serverId: 'GLOBAL' },
+        { $addToSet: { appliedServerIds: 'eu2' } },
+      );
+    } else {
+      expect(active).toBeNull();
+    }
+  });
+  it('reconciles a late successful release and never resurrects it from a later failure reply', async () => {
+    fakePunishments([
+      {
+        playFabId: ID,
+        serverId: 'eu2',
+        type: 'ban',
+        durationMinutes: 0,
+        date: new Date(NOW - 1000),
+      },
+    ]);
+    let release!: (reply: string) => void;
+    const t = setup({
+      cfg: oneServer,
+      activeLookup: 'default',
+      reply: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    });
+    await t.service.apply({ ...ban, type: 'globalunban', idempotencyKey: 'release' });
+    const echo = t.echoes[0] as { onConfirmed: () => void };
+    echo.onConfirmed();
+    await t.service.flush();
+    expect(
+      await new MongoActivePunishmentLookup(() => NOW).activeUntil(ID, 'eu2', 'ban'),
+    ).toBeNull();
+    release('Could not unban player');
+    await turn();
+    await t.service.flush();
+    expect(
+      await new MongoActivePunishmentLookup(() => NOW).activeUntil(ID, 'eu2', 'ban'),
+    ).toBeNull();
+  });
+  it('settles a late broadcast consumed by the real punishment recorder', async () => {
+    fakePunishments([]);
+    const recorder = new PunishmentService({
+      store: new MemoryModerationStore(),
+      clock: { now: () => NOW },
+    });
+    let reply!: (text: string) => void;
+    const service = new GlobalPunishmentService({
+      config: oneServer,
+      recorder,
+      now: () => NOW,
+      activeLookup: { activeUntil: () => Promise.resolve(null) },
+      manager: {
+        send: (_server, _command, options) => {
+          options?.onDispatched?.();
+          return new Promise((resolve) => {
+            reply = resolve;
+          });
+        },
+      },
+    });
+    const result = await service.apply({ ...ban, playFabId: PLAYFAB_ID_B });
+    expect(result.uncertain).toBe(1);
+    const broadcast = parsePunishmentBroadcast(
+      `Punishment: Admin RCON (RCON) banned player ${PLAYFAB_ID_B} (Duration: 60, Reason: test)`,
+    );
+    if (!broadcast || broadcast.type !== 'punishment')
+      throw new Error('Expected punishment fixture');
+    expect(await recorder.handlePunishmentBroadcast('eu2', broadcast)).toEqual({
+      suppressed: true,
+    });
+    await service.flush();
+    expect(destinationState.settle).toHaveBeenCalledWith(
+      expect.objectContaining({ playFabId: PLAYFAB_ID_B, serverId: 'eu2' }),
+      true,
+    );
+    reply(OK);
+    await turn();
+    await service.flush();
+  });
+  it('blocks subsequent operations if destination evidence could not be saved', async () => {
+    vi.mocked(destinationState.save).mockRejectedValue(new Error('state unavailable'));
+    const t = setup({ cfg: oneServer });
+    expect((await t.service.apply(ban)).statePersisted).toBe(false);
+    await expect(
+      t.service.apply({ ...ban, durationMinutes: 10, idempotencyKey: 'short' }),
+    ).rejects.toThrow('Reconcile this player');
+    expect(t.sent).toHaveLength(1);
+  });
+  it('serializes concurrent long then short bans through receipt persistence', async () => {
+    fakePunishments([]);
+    let release!: (reply: string) => void;
+    const t = setup({
+      cfg: { ...oneServer, globalPunishments: { perServerTimeoutMs: 1000 } },
+      activeLookup: 'default',
+      reply: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    });
+    const long = t.service.apply(ban);
+    await turn();
+    const short = t.service.apply({ ...ban, durationMinutes: 10, idempotencyKey: 'short' });
+    await turn();
+    expect(t.sent).toHaveLength(1);
+    release(OK);
+    await long;
+    const result = await short;
+    expect(result.results[0]?.skipReason).toBe('longer_existing');
+    expect(t.sent).toHaveLength(1);
+  });
+  it('drops an older sync queued behind a newer global release', async () => {
+    fakePunishments([]);
+    const t = setup({ cfg: oneServer, activeLookup: 'default' });
+    const release = t.service.apply({ ...ban, type: 'globalunban', idempotencyKey: 'release' });
+    const sync = t.service.syncFromServer({
+      sourceServerId: 'eu1',
+      occurredAt: new Date(NOW - 1000),
+      action: 'ban',
+      playFabId: ID,
+      durationMinutes: 30,
+      admin: ADMIN,
+      idempotencyKey: 'old-sync',
+    });
+    await release;
+    expect((await sync)?.results[0]?.skipReason).toBe('stale_event');
+    expect(t.sent.map((x) => x.command)).toEqual([`unban ${ID}`]);
+  });
+  it('does not send a sync whose preflight is overtaken by a newer release', async () => {
+    let releaseLookup!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    const t = setup({
+      cfg: { ...oneServer, globalPunishments: { perServerTimeoutMs: 1000 } },
+      activeLookup: {
+        activeUntil: async () => {
+          await waiting;
+          return null;
+        },
+      },
+    });
+    const sync = t.service.syncFromServer({
+      sourceServerId: 'eu1',
+      occurredAt: new Date(NOW - 1000),
+      action: 'ban',
+      playFabId: ID,
+      durationMinutes: 30,
+      admin: ADMIN,
+      idempotencyKey: 'old-sync',
+    });
+    await turn();
+    const release = t.service.apply({ ...ban, type: 'globalunban', idempotencyKey: 'release' });
+    releaseLookup();
+    expect((await sync)?.results[0]?.skipReason).toBe('stale_event');
+    await release;
+    expect(t.sent.map((x) => x.command)).toEqual([`unban ${ID}`]);
+  });
+  it('uses persisted event order to reject an old sync after service recreation', async () => {
+    fakePunishments([]);
+    const t = setup({ cfg: oneServer, activeLookup: 'default' });
+    await t.service.apply({ ...ban, type: 'globalunban', idempotencyKey: 'release' });
+    const next = setup({ cfg: oneServer, activeLookup: 'default' });
+    const result = await next.service.syncFromServer({
+      sourceServerId: 'eu1',
+      occurredAt: new Date(NOW - 1000),
+      action: 'ban',
+      playFabId: ID,
+      durationMinutes: 30,
+      admin: ADMIN,
+      idempotencyKey: 'old-sync',
+    });
+    expect(result?.results[0]?.skipReason).toBe('stale_event');
+    expect(next.sent).toEqual([]);
   });
 });

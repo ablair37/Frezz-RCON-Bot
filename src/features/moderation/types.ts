@@ -248,6 +248,8 @@ export interface WebhookOptions {
 }
 
 export interface ExpectedEchoInput {
+  /** Called once when a matching authoritative server broadcast is consumed. */
+  onConfirmed?: () => void;
   serverId: string;
   /** Punishment type issued by the bot; global* variants correlate to their server action. */
   type: PunishmentType | PunishmentAction;

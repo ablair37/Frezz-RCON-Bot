@@ -6,6 +6,33 @@ const model = mongoose.model<DestinationReceipt>('PunishmentDestination');
 afterEach(() => vi.restoreAllMocks());
 
 describe('destination delivery evidence', () => {
+  it('settles the observed attempt without removing a newer retry', async () => {
+    const save = vi.spyOn(destinationState, 'save').mockResolvedValue();
+    const remove = vi
+      .spyOn(model, 'deleteMany')
+      .mockReturnValue({ exec: () => Promise.resolve({ deletedCount: 1 }) } as never);
+    const receipt: DestinationReceipt = {
+      operationId: 'op',
+      serverId: 'eu1',
+      playFabId: 'AABBCCDDEEFF0011',
+      kind: 'ban',
+      action: 'ban',
+      date: new Date(1000),
+      uncertain: true,
+    };
+    await destinationState.settle(receipt, true);
+    expect(save).toHaveBeenCalledWith([{ ...receipt, uncertain: false }]);
+    expect(remove).toHaveBeenCalledWith({
+      operationId: 'op',
+      serverId: 'eu1',
+      uncertain: true,
+      date: { $lte: new Date(1000) },
+    });
+    save.mockClear();
+    await destinationState.settle(receipt, false);
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it('upserts repeat observations without letting an uncertain release advance a confirmed release', async () => {
     const write = vi.spyOn(model, 'bulkWrite').mockResolvedValue({} as never);
     const receipt: DestinationReceipt = {

@@ -132,3 +132,23 @@ at-least-once after a crash; the audit UUID identifies duplicate notifications.
 Validation uses fake RCON/webhook boundaries and transactional-store tests. A live
 replica-set smoke test of concurrent admission and webhook delivery remains a
 deployment check. No production moderation or external notification is used by tests.
+
+
+## Global delivery ordering and reconciliation
+
+Global and synchronized operations are serialized per player through destination-state and
+GLOBAL-row persistence. Other players still fan out independently. `syncFromServer` requires
+`occurredAt`, the original source event timestamp retained across retries; callers must not
+substitute the retry time. A sync older than a newer observed operation or persisted confirmed
+receipt is skipped. This service is the single runtime owner of global/sync operations.
+
+An outer timeout returns promptly, while a later definitive reply or matching punishment
+broadcast settles that attempt. Confirmed delivery updates its destination receipt and the
+GLOBAL row's `appliedServerIds` without incrementing punishment/admin counts. A definitive
+failure removes only that attempt's uncertain receipt; a newer retry is preserved. Call
+`flush()` to drain reconciliation already observed during shutdown. Persisted uncertainty after
+process exit still needs reconciliation; durable reconnect retries remain tracked in #47.
+
+If saving destination evidence fails, the result warns and this service refuses subsequent
+operations for that player. Reconcile affected servers before restarting the service. This
+prevents a transient storage failure from silently allowing a shorter follow-up restriction.
