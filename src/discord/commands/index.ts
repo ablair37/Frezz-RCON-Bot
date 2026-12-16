@@ -16,6 +16,7 @@ import {
   pingCommand,
   playersCommand,
   serverCommand,
+  statsCommand,
 } from './info/index.js';
 import { linkCommand } from './link.js';
 import { lookupPlayerCommand } from './lookupplayer.js';
@@ -119,6 +120,7 @@ export const commands: readonly SlashCommand[] = [
   chatlogCommand,
   infoCommand,
   pingCommand,
+  statsCommand,
   rconCommand,
   banCommand,
   kickCommand,

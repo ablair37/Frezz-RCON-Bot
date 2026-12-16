@@ -19,6 +19,7 @@ import {
   serverCommand,
   setDefaultChatLogStore,
   setDefaultInfoServerManager,
+  statsCommand,
   type ChatLogEntry,
   type ChatLogStoreLike,
   type InfoServerLike,
@@ -179,15 +180,18 @@ afterEach(() => {
 });
 
 describe('info command registration', () => {
-  it('registers the five info commands with the right access levels', () => {
+  it('registers the six info commands with the right access levels', () => {
     const names = allCommands.map((entry) => entry.data.name);
-    expect(names).toEqual(expect.arrayContaining(['players', 'server', 'chatlog', 'info', 'ping']));
+    expect(names).toEqual(
+      expect.arrayContaining(['players', 'server', 'chatlog', 'info', 'ping', 'stats']),
+    );
     expect(() => new CommandRegistry(allCommands)).not.toThrow();
     expect(playersCommand.access).toBe('restricted');
     expect(chatlogCommand.access).toBe('restricted');
     expect(serverCommand.access).toBe('public');
     expect(allCommands.find((entry) => entry.data.name === 'info')?.access).toBe('public');
     expect(allCommands.find((entry) => entry.data.name === 'ping')?.access).toBe('public');
+    expect(statsCommand.access).toBe('public');
   });
 
   it('exposes optional server options with autocomplete', () => {
