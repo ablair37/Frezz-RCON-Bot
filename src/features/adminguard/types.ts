@@ -29,9 +29,14 @@ export interface AdminGuardRollbackReport {
 }
 
 export type AdminGuardAlertKind =
-  'unauthorized_admin_add' | 'unauthorized_admin_remove' | 'unauthorized_punishment';
+  | 'unauthorized_admin_add'
+  | 'unauthorized_admin_remove'
+  | 'unauthorized_punishment'
+  | 'admin_list_stale'
+  | 'admin_list_recovered';
 
-export type AdminGuardAlertAction = 'admin_add' | 'admin_remove' | PunishmentAction;
+export type AdminGuardAlertAction =
+  'admin_add' | 'admin_remove' | 'admin_list_stale' | 'admin_list_recovered' | PunishmentAction;
 
 export interface AdminGuardAlert {
   kind: AdminGuardAlertKind;
@@ -79,6 +84,9 @@ export interface AdminGuardServerConfig {
   logChannels?: {
     audit?: string;
     punishments?: string;
+  };
+  serverDown?: {
+    channel?: string;
   };
   adminGuard?: AdminGuardServerSettings;
 }
