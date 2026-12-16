@@ -28,6 +28,7 @@ import {
   createWarnReporter,
   setDefaultWarnCommandOptions,
 } from './features/warns/index.js';
+import { ActivityFeed, createMongoBanHistoryProvider } from './features/activity/index.js';
 import { AdminGuard, formatAdminGuardAlert } from './features/adminguard/index.js';
 import { AdminService, isAdminCommandSuccessResponse } from './features/admins/index.js';
 import { createPolicyNotifications } from './policy-notifications.js';
@@ -299,6 +300,19 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       });
     },
   });
+  // Servers without logChannels.activity / .wanted get no posts for that feed.
+  const activity = new ActivityFeed({
+    config,
+    manager,
+    banHistory: createMongoBanHistoryProvider(),
+    logger,
+    sink: async (post) => {
+      await sendChannelMessage(discord.client, post.channelId, {
+        content: post.content,
+        allowedMentions: { parse: [] },
+      });
+    },
+  });
   registerDefaultInGameCommands(router, {
     manager,
     killstreaks,
@@ -363,6 +377,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     policyNotifications,
     warns,
     automod,
+    activity,
     stopCommandIntake() {
       acceptingCommands = false;
     },
@@ -488,6 +503,9 @@ export function createApplication(
       runtime.whitelist.start();
       cleanup.push({ name: 'event listeners', stop: runtime.attach() });
       cleanup.push({ name: 'RCON', stop: () => runtime.manager.stop() });
+      // Pushed after RCON so it detaches and flushes queued posts before RCON stops.
+      cleanup.push({ name: 'activity feed', stop: () => runtime.activity.stop() });
+      runtime.activity.start();
       await runtime.manager.start();
       checkRunning();
       // connect() resolves at authentication; listen subscriptions and the first state

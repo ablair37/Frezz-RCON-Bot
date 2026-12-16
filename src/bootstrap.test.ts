@@ -19,6 +19,7 @@ import { defaultAdminIdentityService } from './features/identity/index.js';
 import { MongoWordListStore, MongoInfractionStore } from './features/automod/index.js';
 import { MongoWarnStore } from './features/warns/index.js';
 import { PunishmentService } from './features/moderation/index.js';
+import { PunishmentModel } from './db/index.js';
 import type { CommandContext } from './discord/commands/types.js';
 import { InGameCommandRouter } from './ingame/router.js';
 import {
@@ -520,7 +521,7 @@ describe('production composition with external I/O stubbed', () => {
     }
     expect(runtime.manager.listenerCount('chat')).toBeGreaterThanOrEqual(3);
     expect(runtime.manager.listenerCount('killfeed')).toBe(1);
-    expect(runtime.manager.listenerCount('login')).toBe(3);
+    expect(runtime.manager.listenerCount('login')).toBe(4);
     expect(runtime.manager.listenerCount('adminListDiff')).toBe(2);
     const event = {
       type: 'punishment' as const,
@@ -563,6 +564,93 @@ describe('production composition with external I/O stubbed', () => {
     ]) {
       expect(runtime.manager.listenerCount(name)).toBe(0);
     }
+  });
+
+  it('starts the activity feed, posts a configured join, and detaches it before RCON stops', async () => {
+    vi.spyOn(PunishmentModel, 'countDocuments').mockReturnValue({
+      exec: () => Promise.resolve(0),
+    } as never);
+    vi.spyOn(PunishmentModel, 'find').mockReturnValue({
+      sort: () => ({ limit: () => ({ lean: () => ({ exec: () => Promise.resolve([]) }) }) }),
+    } as never);
+    const { app, config, order } = setup((runtime) => {
+      vi.spyOn(runtime.activity, 'start');
+      const stop = runtime.activity.stop.bind(runtime.activity);
+      vi.spyOn(runtime.activity, 'stop').mockImplementation(async () => {
+        order.push('activity:stop');
+        await stop();
+      });
+    });
+    config.servers[0]!.logChannels.activity = '100000000000000014';
+    await app.start();
+    const runtime = app.services!;
+    expect(runtime.activity.start).toHaveBeenCalledOnce();
+    const fetch = vi.spyOn(runtime.discord.client.channels, 'fetch');
+    const send = vi.fn().mockResolvedValue(undefined);
+    fetch.mockResolvedValue({ isSendable: () => true, send } as never);
+    const id = 'AABBCCDDEEFF0011';
+    const login = (action: 'in' | 'out', serverId = 'eu_1') => ({
+      serverId,
+      serverName: 'EU 1',
+      event: {
+        type: 'login' as const,
+        action,
+        playFabId: id,
+        name: 'Player',
+        timestamp: null,
+        raw: '',
+      },
+      player: { playFabId: id, name: 'Player', ping: null, team: null, joinedAt: new Date() },
+    });
+    runtime.manager.emit('login', login('in'));
+    await runtime.activity.flush();
+    expect(fetch).toHaveBeenCalledWith('100000000000000014');
+    expect(send).toHaveBeenCalledOnce();
+    const payload = send.mock.calls[0]![0] as { content: string; allowedMentions: object };
+    expect(payload.content).toContain('Player');
+    expect(payload.allowedMentions).toEqual({ parse: [] });
+
+    // No wanted channel is configured, so only the activity channel is used.
+    expect(fetch).toHaveBeenCalledOnce();
+
+    await app.stop();
+    expect(order.indexOf('activity:stop')).toBeLessThan(order.indexOf('rcon:stop'));
+    for (const name of ['login', 'logout', 'matchstate', 'stateChange']) {
+      expect(runtime.manager.listenerCount(name)).toBe(0);
+    }
+    send.mockClear();
+    runtime.manager.emit('login', login('in'));
+    await runtime.activity.flush();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('posts nothing for a server with no activity or wanted channel', async () => {
+    vi.spyOn(PunishmentModel, 'countDocuments').mockReturnValue({
+      exec: () => Promise.resolve(5),
+    } as never);
+    vi.spyOn(PunishmentModel, 'find').mockReturnValue({
+      sort: () => ({ limit: () => ({ lean: () => ({ exec: () => Promise.resolve([]) }) }) }),
+    } as never);
+    const { app } = setup();
+    await app.start();
+    const runtime = app.services!;
+    const fetch = vi.spyOn(runtime.discord.client.channels, 'fetch');
+    const id = 'AABBCCDDEEFF0011';
+    runtime.manager.emit('login', {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      event: {
+        type: 'login',
+        action: 'in',
+        playFabId: id,
+        name: 'Player',
+        timestamp: null,
+        raw: '',
+      },
+      player: { playFabId: id, name: 'Player', ping: null, team: null, joinedAt: new Date() },
+    });
+    await runtime.activity.flush();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('cleans up a failed Discord login without starting RCON or features', async () => {
