@@ -157,13 +157,11 @@ for the JSON. Unrecognized keys are rejected, so do not paste the legacy bot's c
 | `teleportSystem` | Enable teleport on this server; also allow `tp` and `tpwith` in `ingameCommands`. |
 | `automod` | Enable matching on this server; the shared word list starts empty. |
 | `whitelist.enabled`, `kickOnlineOnEnable` | Initial whitelist mode and whether enabling kicks online outsiders. Leave disabled until you have added a tester. Stored server state can override this default. |
-| `punishments.save` | Punishment persistence setting; leave `true` for these tests. See #110 below. |
 | `killstreaks.enabled`, `countBotKills` | Enable tracking; leave bot kills excluded unless testing them deliberately. |
 | `status.channel`, `updateIntervalSeconds`, `showPlayerList`, `hideIpPort` | Status destination and display settings. Example hides address and shows players every 60 seconds. |
 | `mapVote.enabled`, `voteDurationSeconds`, `cooldownSeconds`, `initialDelaySeconds` | Enable voting and set its three timing windows. Wait for the initial delay before testing. |
 | `mapVote.threshold`, `maps` | Fraction of online players needed to start voting; use map names supported by your test server. |
 | `serverDown.afterMinutes`, `channel`, `pingRoles` | Delay, destination and optional pings for server-down notifications. |
-| `stats.adminActionChannel` | Legacy-style stats input setting, awaiting remove-or-honor work in #110. Current `/adminactions` reads canonical audit data. |
 | `logChannels` | Channel IDs in the table above. Omit a key to disable that delivery destination. Escalation requires both punishments and escalation channels. |
 | `banLimits` | Overrides selected global human-moderation limits for this server. Unset values inherit. |
 | `ingameCommands` | Allowed canonical command names without `!`. An empty list permits none; command-specific admin checks still apply. |
@@ -262,9 +260,8 @@ Keep BLOCKED results visible rather than treating a config flag as proof the fea
   [#47](https://github.com/ablair37/Frezz-RCON-Bot/issues/47) and
   [#118](https://github.com/ablair37/Frezz-RCON-Bot/issues/118) track service/command integration.
   The example avoids global warning actions and disables cross-server synchronization.
-- **Unused settings:** [#110](https://github.com/ablair37/Frezz-RCON-Bot/issues/110) tracks
-  `punishments.save`, timezone behavior, Discord killstreak posting and `stats.adminActionChannel`.
-  In-game killstreak announcements work on the baseline; do not count Discord delivery as passed.
+- **Removed settings:** `punishments.save`, `timezone` and `stats.adminActionChannel` were removed in #157 (see `docs/CONFIG-MIGRATION.md`); delete them from older configs.
+  Discord killstreak posting is still pending; in-game killstreak announcements work, so don't count Discord delivery as passed.
 - **Admin startup recovery:** [#125](https://github.com/ablair37/Frezz-RCON-Bot/issues/125)
   tracks listener ordering. Check its status before evaluating admin sessions across restart.
 - **Stalled shutdown:** [#134](https://github.com/ablair37/Frezz-RCON-Bot/pull/134) bounds a

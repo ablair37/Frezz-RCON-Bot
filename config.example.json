@@ -128,7 +128,6 @@
       "teleportSystem": true,
       "automod": true,
       "whitelist": { "enabled": false, "kickOnlineOnEnable": true },
-      "punishments": { "save": true },
       "killstreaks": { "enabled": true, "countBotKills": false },
       "status": {
         "channel": "100000000000000010",
@@ -149,7 +148,6 @@
         "channel": "100000000000000011",
         "pingRoles": ["100000000000000002"]
       },
-      "stats": { "adminActionChannel": "100000000000000024" },
       "logChannels": {
         "chat": "100000000000000012",
         "punishments": "100000000000000013",
