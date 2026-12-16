@@ -629,6 +629,142 @@ describe('production composition with external I/O stubbed', () => {
     expect(await store.findOpenActivity()).toHaveLength(1);
   });
 
+  describe('admin activity events during startup recovery (#125)', () => {
+    const onlineId = '1122334455667788';
+    const offlineId = 'AABBCCDDEEFF0011';
+
+    function openRow(playFabId: string, startedAt: Date) {
+      return {
+        playFabId,
+        adminName: playFabId === onlineId ? 'Admin' : 'Gone',
+        serverId: 'eu_1',
+        startedAt,
+        date: startedAt.toISOString().slice(0, 10),
+        durationSeconds: 0,
+      };
+    }
+
+    /**
+     * Real tracker and an in-memory store. `onFirstWrite` runs inside the first store write
+     * recovery makes, i.e. while `recoverOpenSessions()` is still in progress.
+     */
+    function setupRecovery(
+      rows: ReturnType<typeof openRow>[],
+      onFirstWrite: (live: { disconnect(): void; logout(): void }) => void,
+    ) {
+      const store = createInMemoryAdminActivityStore(rows);
+      vi.spyOn(adminStores, 'createMongoAdminActivityStore').mockReturnValue(store);
+      const disconnectedAt = new Date();
+      let connected = true;
+      let online = true;
+      const player = {
+        playFabId: onlineId,
+        name: 'Admin',
+        ping: null,
+        team: null,
+        joinedAt: rows[0]!.startedAt,
+      };
+      const { app } = setup((runtime) => {
+        vi.mocked(runtime.admins.recoverOpenSessions).mockRestore();
+        vi.mocked(runtime.admins.activity.reconcileServer).mockRestore();
+        vi.mocked(runtime.admins.stop).mockRestore();
+        const { manager } = runtime;
+        const server = manager.getServer('eu_1')!;
+        vi.spyOn(server, 'isConnected', 'get').mockImplementation(() => connected);
+        vi.spyOn(server, 'getOnlinePlayer').mockImplementation((id) =>
+          connected && online && id.toUpperCase() === onlineId ? player : undefined,
+        );
+        vi.spyOn(server, 'getOnlinePlayers').mockImplementation(() =>
+          connected && online ? [player] : [],
+        );
+        vi.spyOn(manager, 'isLiveAdmin').mockImplementation((_, id) =>
+          connected ? id.toUpperCase() === onlineId : null,
+        );
+        vi.spyOn(manager, 'refreshServer').mockResolvedValue(undefined);
+        vi.spyOn(manager, 'getServerState').mockImplementation(() => ({
+          ...server.getState(),
+          lastDisconnectedAt: connected ? null : disconnectedAt,
+        }));
+        const live = {
+          disconnect() {
+            connected = false;
+            manager.emit('stateChange', {
+              serverId: 'eu_1',
+              serverName: 'EU 1',
+              connected: false,
+              reason: 'socket closed',
+              reconnected: false,
+              state: { ...server.getState(), lastDisconnectedAt: disconnectedAt },
+            });
+          },
+          logout() {
+            online = false;
+            manager.emit('logout', {
+              serverId: 'eu_1',
+              serverName: 'EU 1',
+              event: {
+                type: 'login',
+                action: 'out',
+                playFabId: onlineId,
+                name: 'Admin',
+                timestamp: null,
+                raw: `Logout: Admin (${onlineId}) logged out`,
+              },
+              player,
+            });
+          },
+        };
+        const save = store.saveActivitySegment.bind(store);
+        let fired = false;
+        vi.spyOn(store, 'saveActivitySegment').mockImplementation(async (record) => {
+          if (!fired) {
+            fired = true;
+            onFirstWrite(live);
+          }
+          await save(record);
+        });
+      });
+      return { app, store, disconnectedAt };
+    }
+
+    it('closes a recovered session when its server disconnects mid-recovery', async () => {
+      const startedAt = new Date(Date.now() - 60_000);
+      const { app, store, disconnectedAt } = setupRecovery(
+        // The online admin is recovered first; closing the stale row gives the disconnect a window.
+        [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
+        (live) => live.disconnect(),
+      );
+      await app.start();
+      const tracker = app.services!.admins.activity;
+      expect(tracker.getActiveSessions()).toEqual([]);
+      expect(await store.findOpenActivity()).toEqual([]);
+      const rows = await store.findActivityInRange('0000-00-00', '9999-99-99', 'eu_1');
+      expect(rows.find((row) => row.playFabId === onlineId)?.endedAt).toEqual(disconnectedAt);
+    });
+
+    it('closes a recovered session when the admin logs out mid-recovery', async () => {
+      const startedAt = new Date(Date.now() - 60_000);
+      const { app, store } = setupRecovery(
+        [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
+        (live) => live.logout(),
+      );
+      await app.start();
+      expect(app.services!.admins.activity.getActiveSessions()).toEqual([]);
+      expect(await store.findOpenActivity()).toEqual([]);
+    });
+
+    it('does not let a midnight rollover reopen a session closed by a mid-recovery disconnect', async () => {
+      // Started before the previous UTC midnight, so recovery splits the row before continuing it.
+      const startedAt = new Date(Date.now() - 26 * 60 * 60 * 1000);
+      const { app, store } = setupRecovery([openRow(onlineId, startedAt)], (live) =>
+        live.disconnect(),
+      );
+      await app.start();
+      expect(app.services!.admins.activity.getActiveSessions()).toEqual([]);
+      expect(await store.findOpenActivity()).toEqual([]);
+    });
+  });
+
   it('keeps startup working and disables teleport when teleport store initialization fails on bad legacy data', async () => {
     const { app, discordStart, deps } = setup((runtime) => {
       vi.mocked(runtime.teleportStore.initialize).mockRejectedValue(
