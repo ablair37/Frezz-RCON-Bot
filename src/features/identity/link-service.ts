@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import mongoose, { type ClientSession } from 'mongoose';
 import {
   DISCORD_ID_ERROR,
   LinkCodeModel,
@@ -30,6 +31,7 @@ const CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 const CODE_GROUP_LENGTH = 4;
 const CODE_GROUPS = 2;
 const MAX_CODE_COLLISION_RETRIES = 5;
+const MAX_LINK_TRANSACTION_ATTEMPTS = 5;
 
 export type LinkServiceErrorCode =
   | 'INVALID_PLAYFAB_ID'
@@ -115,6 +117,10 @@ export interface ListLinksOptions {
  * cleanly mockable/injectable for unit tests without a live MongoDB server.
  */
 export interface PlayerLinkStore {
+  /** Mongo forbids parallel operations within a transaction's session. */
+  inTransaction?: boolean;
+  /** Runs a multi-step link update in one transaction; the callback may be retried. */
+  runInTransaction?<T>(operation: (store: PlayerLinkStore) => Promise<T>): Promise<T>;
   deleteUnusedCodesForPlayFab(playFabId: string): Promise<number>;
   insertCode(doc: LinkCode): Promise<LinkCode>;
   /**
@@ -141,6 +147,8 @@ export interface PlayerLinkStore {
   }): Promise<{ link: PlayerLink; created: boolean }>;
   deleteLinkByPlayFab(playFabId: string): Promise<PlayerLink | null>;
   deleteLinkByDiscord(discordId: string): Promise<PlayerLink | null>;
+  /** Deletes only the exact mapping if both IDs still match; returns null if it changed. */
+  deleteExactLink(playFabId: string, discordId: string): Promise<PlayerLink | null>;
   updateDiscordUsername(
     discordId: string,
     discordUsername: string,
@@ -160,6 +168,13 @@ function isDuplicateKeyError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const record = error as { code?: unknown; name?: unknown };
   return record.code === 11000;
+}
+
+class StaleLinkReplacementError extends Error {
+  constructor() {
+    super('Identity link changed during replacement');
+    this.name = 'StaleLinkReplacementError';
+  }
 }
 
 /**
@@ -224,19 +239,37 @@ function toPlainLinkCode(doc: LinkCode): LinkCode {
   return plain;
 }
 
-export function createMongoosePlayerLinkStore(): PlayerLinkStore {
+export function createMongoosePlayerLinkStore(session?: ClientSession): PlayerLinkStore {
+  const sessionOptions = session ? { session } : {};
+  const runInTransaction = <T>(operation: (store: PlayerLinkStore) => Promise<T>): Promise<T> =>
+    mongoose.connection.transaction(
+      (activeSession) => operation(createMongoosePlayerLinkStore(activeSession)),
+      {
+        readConcern: { level: 'snapshot' },
+        writeConcern: { w: 'majority' },
+        readPreference: 'primary',
+      },
+    );
+
   return {
+    ...(session ? { inTransaction: true } : { runInTransaction }),
+
     async deleteUnusedCodesForPlayFab(playFabId: string): Promise<number> {
-      const result = await LinkCodeModel.deleteMany({
-        playFabId,
-        consumedAt: { $exists: false },
-      });
+      const result = await LinkCodeModel.deleteMany(
+        {
+          playFabId,
+          consumedAt: { $exists: false },
+        },
+        sessionOptions,
+      );
       return result.deletedCount ?? 0;
     },
 
     async insertCode(doc: LinkCode): Promise<LinkCode> {
-      const created = await LinkCodeModel.create(doc);
-      return toPlainLinkCode(created.toObject());
+      const created = await LinkCodeModel.create([doc], sessionOptions);
+      const first = created[0];
+      if (!first) throw new Error('Failed to create LinkCode');
+      return toPlainLinkCode(first.toObject());
     },
 
     async consumeCodeAtomically(code: string, now: Date): Promise<LinkCode | null> {
@@ -247,34 +280,46 @@ export function createMongoosePlayerLinkStore(): PlayerLinkStore {
           expiresAt: { $gt: now },
         },
         { $set: { consumedAt: now } },
-        { new: true },
+        { new: true, ...sessionOptions },
       ).lean<LinkCode | null>();
       return doc ? toPlainLinkCode(doc) : null;
     },
 
     async unconsumeCode(code: string, consumedAt: Date): Promise<void> {
-      await LinkCodeModel.updateOne({ code, consumedAt }, { $unset: { consumedAt: '' } });
+      await LinkCodeModel.updateOne(
+        { code, consumedAt },
+        { $unset: { consumedAt: '' } },
+        sessionOptions,
+      );
     },
 
     async findCode(code: string): Promise<LinkCode | null> {
-      const doc = await LinkCodeModel.findOne({ code }).lean<LinkCode | null>();
+      const query = LinkCodeModel.findOne({ code });
+      if (session) query.session(session);
+      const doc = await query.lean<LinkCode | null>();
       return doc ? toPlainLinkCode(doc) : null;
     },
 
     async findLinkByPlayFab(playFabId: string): Promise<PlayerLink | null> {
-      const doc = await PlayerLinkModel.findOne({ playFabId }).lean<PlayerLink | null>();
+      const query = PlayerLinkModel.findOne({ playFabId });
+      if (session) query.session(session);
+      const doc = await query.lean<PlayerLink | null>();
       return doc ? toPlainPlayerLink(doc) : null;
     },
 
     async findLinkByDiscord(discordId: string): Promise<PlayerLink | null> {
-      const doc = await PlayerLinkModel.findOne({ discordId }).lean<PlayerLink | null>();
+      const query = PlayerLinkModel.findOne({ discordId });
+      if (session) query.session(session);
+      const doc = await query.lean<PlayerLink | null>();
       return doc ? toPlainPlayerLink(doc) : null;
     },
 
     async findLinksByDiscordUsernameKey(usernameKey: string): Promise<PlayerLink[]> {
-      const docs = await PlayerLinkModel.find({ discordUsernameKey: usernameKey })
-        .sort({ updatedAt: -1 })
-        .lean<PlayerLink[]>();
+      const query = PlayerLinkModel.find({ discordUsernameKey: usernameKey }).sort({
+        updatedAt: -1,
+      });
+      if (session) query.session(session);
+      const docs = await query.lean<PlayerLink[]>();
       return docs.map(toPlainPlayerLink);
     },
 
@@ -283,16 +328,12 @@ export function createMongoosePlayerLinkStore(): PlayerLinkStore {
       if (limit !== undefined && limit > 0) {
         query.limit(limit);
       }
+      if (session) query.session(session);
       const docs = await query.lean<PlayerLink[]>();
       return docs.map(toPlainPlayerLink);
     },
 
     async upsertLink(input): Promise<{ link: PlayerLink; created: boolean }> {
-      const existing = await PlayerLinkModel.findOne({
-        playFabId: input.playFabId,
-        discordId: input.discordId,
-      }).lean<PlayerLink | null>();
-
       const setFields: Record<string, unknown> = {
         linkedBy: input.linkedBy,
         updatedAt: input.now,
@@ -309,50 +350,55 @@ export function createMongoosePlayerLinkStore(): PlayerLinkStore {
         unsetFields.linkedByDiscordId = '';
       }
 
-      if (existing) {
-        const update: Record<string, unknown> = { $set: setFields };
-        if (Object.keys(unsetFields).length > 0) {
-          update.$unset = unsetFields;
-        }
-        const updated = await PlayerLinkModel.findOneAndUpdate(
-          { playFabId: input.playFabId, discordId: input.discordId },
-          update,
-          { new: true },
-        ).lean<PlayerLink | null>();
-        if (!updated) {
-          throw new Error('Failed to update existing PlayerLink');
-        }
-        return { link: toPlainPlayerLink(updated), created: false };
+      const update: Record<string, unknown> = {
+        $set: setFields,
+        $setOnInsert: { linkedAt: input.now },
+      };
+      if (Object.keys(unsetFields).length > 0) {
+        update.$unset = unsetFields;
       }
 
-      const created = await PlayerLinkModel.create({
-        playFabId: input.playFabId,
-        discordId: input.discordId,
-        ...(input.discordUsername !== undefined ? { discordUsername: input.discordUsername } : {}),
-        ...(input.discordUsernameKey !== undefined
-          ? { discordUsernameKey: input.discordUsernameKey }
-          : {}),
-        linkedBy: input.linkedBy,
-        ...(input.linkedByDiscordId !== undefined
-          ? { linkedByDiscordId: input.linkedByDiscordId }
-          : {}),
-        linkedAt: input.now,
-        updatedAt: input.now,
-      });
-      return { link: toPlainPlayerLink(created.toObject()), created: true };
+      const result = await PlayerLinkModel.findOneAndUpdate(
+        { playFabId: input.playFabId, discordId: input.discordId },
+        update,
+        {
+          new: true,
+          upsert: true,
+          includeResultMetadata: true,
+          setDefaultsOnInsert: false,
+          ...sessionOptions,
+        },
+      );
+      if (!result.value) {
+        throw new Error('Failed to upsert PlayerLink');
+      }
+      return {
+        link: toPlainPlayerLink(result.value),
+        created: result.lastErrorObject?.updatedExisting === false,
+      };
     },
 
     async deleteLinkByPlayFab(playFabId: string): Promise<PlayerLink | null> {
-      const deleted = await PlayerLinkModel.findOneAndDelete({
-        playFabId,
-      }).lean<PlayerLink | null>();
+      const deleted = await PlayerLinkModel.findOneAndDelete(
+        { playFabId },
+        sessionOptions,
+      ).lean<PlayerLink | null>();
       return deleted ? toPlainPlayerLink(deleted) : null;
     },
 
     async deleteLinkByDiscord(discordId: string): Promise<PlayerLink | null> {
-      const deleted = await PlayerLinkModel.findOneAndDelete({
-        discordId,
-      }).lean<PlayerLink | null>();
+      const deleted = await PlayerLinkModel.findOneAndDelete(
+        { discordId },
+        sessionOptions,
+      ).lean<PlayerLink | null>();
+      return deleted ? toPlainPlayerLink(deleted) : null;
+    },
+
+    async deleteExactLink(playFabId: string, discordId: string): Promise<PlayerLink | null> {
+      const deleted = await PlayerLinkModel.findOneAndDelete(
+        { playFabId, discordId },
+        sessionOptions,
+      ).lean<PlayerLink | null>();
       return deleted ? toPlainPlayerLink(deleted) : null;
     },
 
@@ -371,7 +417,7 @@ export function createMongoosePlayerLinkStore(): PlayerLinkStore {
             updatedAt: now,
           },
         },
-        { new: true },
+        { new: true, ...sessionOptions },
       ).lean<PlayerLink | null>();
       return updated ? toPlainPlayerLink(updated) : null;
     },
@@ -498,11 +544,9 @@ export function createPlayerLinkService(options: PlayerLinkServiceOptions = {}):
 
       const playFabId = validateAndNormalizePlayFabId(consumed.playFabId);
 
-      try {
-        const [byPlayFab, byDiscord] = await Promise.all([
-          store.findLinkByPlayFab(playFabId),
-          store.findLinkByDiscord(discordId),
-        ]);
+      const bind = async (activeStore: PlayerLinkStore) => {
+        const byPlayFab = await activeStore.findLinkByPlayFab(playFabId);
+        const byDiscord = await activeStore.findLinkByDiscord(discordId);
 
         if (byPlayFab && byPlayFab.discordId !== discordId) {
           throw new LinkServiceError(
@@ -517,7 +561,7 @@ export function createPlayerLinkService(options: PlayerLinkServiceOptions = {}):
           );
         }
 
-        const { link, created } = await store.upsertLink({
+        return activeStore.upsertLink({
           playFabId,
           discordId,
           ...(discordUsername !== undefined ? { discordUsername } : {}),
@@ -525,6 +569,12 @@ export function createPlayerLinkService(options: PlayerLinkServiceOptions = {}):
           linkedBy: 'self-verify',
           now,
         });
+      };
+
+      try {
+        const { link, created } = store.runInTransaction
+          ? await store.runInTransaction(bind)
+          : await bind(store);
 
         return {
           link,
@@ -562,51 +612,76 @@ export function createPlayerLinkService(options: PlayerLinkServiceOptions = {}):
       const discordUsernameKey = discordUsername
         ? normalizeDiscordUsernameKey(discordUsername)
         : undefined;
-      const now = nowFn();
 
-      const [byPlayFab, byDiscord] = await Promise.all([
-        store.findLinkByPlayFab(playFabId),
-        store.findLinkByDiscord(discordId),
-      ]);
-
-      const replacedLinks: PlayerLink[] = [];
-
-      if (byPlayFab && byPlayFab.discordId !== discordId) {
-        if (!input.force) {
-          throw new LinkServiceError(
-            'PLAYFAB_CONFLICT',
-            `PlayFab ID ${playFabId} is already linked to Discord user ${byPlayFab.discordId}. Pass force or unlink first.`,
-          );
-        }
-        const removed = await store.deleteLinkByPlayFab(playFabId);
-        if (removed) replacedLinks.push(removed);
+      if (!store.runInTransaction) {
+        throw new Error(
+          'PlayerLinkStore must implement runInTransaction for atomic identity binding',
+        );
       }
 
-      if (byDiscord && byDiscord.playFabId !== playFabId) {
-        if (!input.force) {
-          throw new LinkServiceError(
-            'DISCORD_CONFLICT',
-            `Discord user ${discordId} is already linked to PlayFab ID ${byDiscord.playFabId}. Pass force or unlink first.`,
-          );
+      const execute = async (activeStore: PlayerLinkStore): Promise<BindAdminResult> => {
+        const now = nowFn();
+        const byPlayFab = await activeStore.findLinkByPlayFab(playFabId);
+        const byDiscord = await activeStore.findLinkByDiscord(discordId);
+
+        const replacedLinks: PlayerLink[] = [];
+
+        if (byPlayFab && byPlayFab.discordId !== discordId) {
+          if (!input.force) {
+            throw new LinkServiceError(
+              'PLAYFAB_CONFLICT',
+              `PlayFab ID ${playFabId} is already linked to Discord user ${byPlayFab.discordId}. Pass force or unlink first.`,
+            );
+          }
+          const removed = await activeStore.deleteExactLink(playFabId, byPlayFab.discordId);
+          if (!removed) {
+            throw new StaleLinkReplacementError();
+          }
+          replacedLinks.push(removed);
         }
-        const removed = await store.deleteLinkByDiscord(discordId);
-        if (removed) replacedLinks.push(removed);
+
+        if (byDiscord && byDiscord.playFabId !== playFabId) {
+          if (!input.force) {
+            throw new LinkServiceError(
+              'DISCORD_CONFLICT',
+              `Discord user ${discordId} is already linked to PlayFab ID ${byDiscord.playFabId}. Pass force or unlink first.`,
+            );
+          }
+          const removed = await activeStore.deleteExactLink(byDiscord.playFabId, discordId);
+          if (!removed) {
+            throw new StaleLinkReplacementError();
+          }
+          replacedLinks.push(removed);
+        }
+
+        const { link, created } = await activeStore.upsertLink({
+          playFabId,
+          discordId,
+          ...(discordUsername !== undefined ? { discordUsername } : {}),
+          ...(discordUsernameKey !== undefined ? { discordUsernameKey } : {}),
+          linkedBy,
+          ...(linkedByDiscordId !== undefined ? { linkedByDiscordId } : {}),
+          now,
+        });
+
+        // Unused self-verify codes are now obsolete; cleanup stays in the same transaction so
+        // its failure cannot leave a committed replacement that the caller never sees.
+        await activeStore.deleteUnusedCodesForPlayFab(playFabId);
+
+        return { link, created, replacedLinks };
+      };
+
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          return await store.runInTransaction(execute);
+        } catch (error) {
+          const contended =
+            error instanceof StaleLinkReplacementError || isDuplicateKeyError(error);
+          if (!contended || attempt >= MAX_LINK_TRANSACTION_ATTEMPTS) {
+            throw error;
+          }
+        }
       }
-
-      const { link, created } = await store.upsertLink({
-        playFabId,
-        discordId,
-        ...(discordUsername !== undefined ? { discordUsername } : {}),
-        ...(discordUsernameKey !== undefined ? { discordUsernameKey } : {}),
-        linkedBy,
-        ...(linkedByDiscordId !== undefined ? { linkedByDiscordId } : {}),
-        now,
-      });
-
-      // Any unused self-verify codes for this PlayFab ID are now obsolete.
-      await store.deleteUnusedCodesForPlayFab(playFabId);
-
-      return { link, created, replacedLinks };
     },
 
     async unlinkByPlayFab(playFabId: string): Promise<UnlinkResult> {
