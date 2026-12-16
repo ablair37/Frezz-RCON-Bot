@@ -230,6 +230,7 @@ describe('admin management slash command registration', () => {
       'chatlog',
       'deletehistory',
       'deletepunishment',
+      'escalationdelivery',
       'escalationresolve',
       'globaladdadmin',
       'globalremoveadmin',
