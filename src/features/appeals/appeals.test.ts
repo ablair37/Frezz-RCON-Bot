@@ -1,8 +1,9 @@
 import type { ChatInputCommandInteraction, InteractionEditReplyOptions } from 'discord.js';
+import { readFileSync } from 'node:fs';
 import { pino } from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configSchema, type AppConfig } from '../../config/index.js';
-import type { PunishmentType } from '../../db/models/index.js';
+import { PunishmentModel, type PunishmentType } from '../../db/models/index.js';
 import { createHistoryCommands } from '../../discord/commands/history/commands.js';
 import type { CommandContext } from '../../discord/commands/types.js';
 import type { ServerLiveState } from '../../servers/index.js';
@@ -12,6 +13,7 @@ import type { ModerationPolicyStore, PolicyAuditEvent } from '../moderation/poli
 import { PunishmentService } from '../moderation/service.js';
 import type { ModerationStore, PersistedPunishment } from '../moderation/types.js';
 import { createAppealUnbanExecutor, type AppealUnbanExecutorOptions } from './executor.js';
+import { DuplicateLockError } from './locks.js';
 import {
   AppealService,
   GLOBAL_SCOPE,
@@ -40,6 +42,9 @@ const STAFF = { id: '100000000000000011', name: 'Staff' };
 const STAFF2 = { id: '100000000000000012', name: 'Staff Two' };
 const DENIER = { id: '100000000000000013', name: 'Deny Only' };
 const NA_MOD = { id: '100000000000000014', name: 'NA Mod' };
+const STRANGER = { id: '100000000000000015', name: 'Stranger' };
+/** Longer than the stale opening/processing threshold (10 minutes). */
+const LONG_AFTER = 10 * 60_000 + 1;
 const APPEALS_ROLE = '100000000000000020';
 const DENY_ROLE = '100000000000000021';
 const NA_ROLE = '100000000000000022';
@@ -93,9 +98,11 @@ class MemoryAppealStore implements AppealStore {
   get(id: string) {
     return Promise.resolve(structuredClone(this.rows.get(id) ?? null));
   }
+  /** Like the unique `locks` index: the insert fails on the first lock another row holds. */
   create(appeal: Appeal) {
-    if ([...this.rows.values()].some((row) => row.banId === appeal.banId && row.active))
-      return Promise.reject(new Error('E11000 duplicate key'));
+    for (const lock of appeal.locks ?? [])
+      if ([...this.rows.values()].some((row) => row.locks?.includes(lock)))
+        return Promise.reject(new DuplicateLockError(lock));
     this.rows.set(appeal.id, structuredClone(appeal));
     return Promise.resolve();
   }
@@ -104,28 +111,25 @@ class MemoryAppealStore implements AppealStore {
     from: AppealStatus,
     patch: Partial<Omit<Appeal, 'id' | 'history'>>,
     entry: AppealHistoryEntry,
-  ) {
+  ): Promise<Appeal | null> {
     const row = this.rows.get(id);
     if (!row || row.status !== from) return Promise.resolve(null);
     Object.assign(row, structuredClone(patch));
+    if (row.locks?.length === 0) delete row.locks;
     row.history.push(structuredClone(entry));
     return Promise.resolve(structuredClone(row));
   }
-  activeForBan(banId: string) {
+  holderOf(lock: string) {
     return Promise.resolve(
-      structuredClone([...this.rows.values()].find((r) => r.banId === banId && r.active) ?? null),
+      structuredClone([...this.rows.values()].find((row) => row.locks?.includes(lock)) ?? null),
     );
   }
-  lastDenial(banId: string) {
-    const denied = [...this.rows.values()]
-      .filter((r) => r.banId === banId && r.status === 'denied')
-      .sort((a, b) => b.decidedAt!.getTime() - a.decidedAt!.getTime());
-    return Promise.resolve(structuredClone(denied[0] ?? null));
-  }
-  countActiveByOpener(openerId: string) {
-    return Promise.resolve(
-      [...this.rows.values()].filter((r) => r.openerId === openerId && r.active).length,
-    );
+  markTicketClosed(id: string, at: Date, entry: AppealHistoryEntry) {
+    const row = this.rows.get(id);
+    if (!row || row.active || row.ticketClosedAt) return Promise.resolve(null);
+    row.ticketClosedAt = at;
+    row.history.push(structuredClone(entry));
+    return Promise.resolve(structuredClone(row));
   }
   listForPlayer(playFabId: string, limit: number) {
     return Promise.resolve(
@@ -171,6 +175,12 @@ function harness(options: Partial<AppealServiceOptions> = {}) {
   });
   const createTicket = vi.fn<AppealServiceOptions['createTicket']>().mockResolvedValue(TICKET);
   const update = vi.fn<AppealServiceOptions['update']>().mockResolvedValue(undefined);
+  const deleteTicket = vi
+    .fn<NonNullable<AppealServiceOptions['deleteTicket']>>()
+    .mockResolvedValue(undefined);
+  const listTickets = vi
+    .fn<NonNullable<AppealServiceOptions['listTickets']>>()
+    .mockResolvedValue([]);
   const identities = {
     resolveIdentity: vi
       .fn<AppealServiceOptions['identities']['resolveIdentity']>()
@@ -184,6 +194,8 @@ function harness(options: Partial<AppealServiceOptions> = {}) {
     apply,
     createTicket,
     update,
+    deleteTicket,
+    listTickets,
     now: () => now,
     ...options,
   });
@@ -197,6 +209,8 @@ function harness(options: Partial<AppealServiceOptions> = {}) {
     apply,
     createTicket,
     update,
+    deleteTicket,
+    listTickets,
     identities,
     service,
     open,
@@ -555,6 +569,207 @@ describe('deciding an appeal', () => {
   });
 });
 
+describe('review findings on #161 (service)', () => {
+  const form = { player: PLAYER, ban: '', reason: 'Let me back in' };
+  function linkPlayerTo(h: ReturnType<typeof harness>, discordId: string) {
+    h.identities.resolveIdentity.mockImplementation((query) =>
+      Promise.resolve(
+        query.playFabId?.toUpperCase() === PLAYER || query.discordId === discordId
+          ? { canonicalKey: `playfab:${PLAYER}`, playFabId: PLAYER, discordId, displayName: 'P' }
+          : null,
+      ),
+    );
+  }
+
+  it('[B1] accepts an appeal for a linked player only from the linked Discord account', async () => {
+    const h = harness();
+    linkPlayerTo(h, OPENER.id);
+    await expect(h.service.open(STRANGER, form)).rejects.toThrow(
+      'linked to another Discord account',
+    );
+    expect(h.store.rows.size).toBe(0);
+    expect(h.createTicket).not.toHaveBeenCalled();
+    expect((await h.open()).openerLinked).toBe(true);
+  });
+
+  it('[B1] does not let a denied unlinked opener start the cooldown for anyone else', async () => {
+    const h = harness();
+    const bogus = await h.service.open(STRANGER, form);
+    await h.service.review(bogus.id, DENIER, TICKET, false, 'Not your ban');
+    await expect(h.service.open(STRANGER, form)).rejects.toThrow('denied recently');
+    expect((await h.open()).status).toBe('open');
+  });
+
+  it('[C3] keeps the denial cooldown when a reopen races the denial', async () => {
+    const h = harness();
+    const first = await h.open();
+    const create = h.store.create.bind(h.store);
+    let reached!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => (reached = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(h.store, 'create').mockImplementationOnce(async (appeal) => {
+      reached();
+      await gate;
+      return create(appeal);
+    });
+    const result = h.open().then(
+      () => 'opened',
+      (error: Error) => error.message,
+    );
+    await entered;
+    await h.service.review(first.id, DENIER, TICKET, false, 'No');
+    release();
+    expect(await result).toContain('denied recently');
+    expect(h.createTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it('[S2][C4] enforces the per-account cap across simultaneous appeals for different bans', async () => {
+    const h = harness();
+    const players = Array.from({ length: 5 }, (_, i) => `AABBCCDDEEFF00A${i}`);
+    h.store.punishments = players.map((playFabId, i) =>
+      punishment({ id: `00000000000000000000000${i}`, playFabId }),
+    );
+    const results = await Promise.allSettled(players.map((player) => h.open({ player })));
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(
+      MAX_ACTIVE_APPEALS_PER_OPENER,
+    );
+    expect(h.createTicket).toHaveBeenCalledTimes(MAX_ACTIVE_APPEALS_PER_OPENER);
+    for (const result of results)
+      if (result.status === 'rejected')
+        expect((result.reason as Error).message).toContain('maximum number of open appeals');
+  });
+
+  it('[S1] recovers an approval interrupted by a crash as unknown, freeing the opener’s cap', async () => {
+    const h = harness();
+    const others = ['AABBCCDDEEFF00B0', 'AABBCCDDEEFF00B1', 'AABBCCDDEEFF00B2'];
+    others.forEach((playFabId, i) =>
+      h.store.punishments.push(punishment({ id: `00000000000000000000001${i}`, playFabId })),
+    );
+    const stuck = await h.open();
+    let finish!: (outcome: { status: 'failed'; detail: string }) => void;
+    h.apply.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+    const crashed = h.service.review(stuck.id, STAFF, TICKET, true);
+    await vi.waitFor(() => expect(h.apply).toHaveBeenCalled());
+    h.advance(LONG_AFTER);
+    expect(await h.service.review(stuck.id, STAFF2, TICKET, true)).toContain('interrupted');
+    expect(h.store.rows.get(stuck.id)).toMatchObject({ status: 'unknown', active: true });
+    expect(h.apply).toHaveBeenCalledTimes(1);
+    // Still blocks the ban (the unban may have happened) but not the opener's other appeals.
+    await expect(h.open()).rejects.toThrow('already open');
+    for (const player of others) expect((await h.open({ player })).status).toBe('open');
+    finish({ status: 'failed', detail: 'late' });
+    await crashed;
+    expect(h.store.rows.get(stuck.id)!.status).toBe('unknown');
+  });
+
+  it('[N1] reports a database failure on create as retryable, not as an open appeal', async () => {
+    const h = harness();
+    vi.spyOn(h.store, 'create').mockRejectedValueOnce(new Error('connection reset'));
+    await expect(h.open()).rejects.toThrow('Could not open your appeal right now');
+    expect(h.createTicket).not.toHaveBeenCalled();
+    expect((await h.open()).status).toBe('open');
+  });
+
+  it('[N2] deletes the ticket channel when the appeal cannot be marked open', async () => {
+    const h = harness();
+    const transition = h.store.transition.bind(h.store);
+    vi.spyOn(h.store, 'transition').mockImplementation(
+      (id, from, patch, entry): Promise<Appeal | null> =>
+        from === 'opening' && patch.status === 'open'
+          ? Promise.reject(new Error('db down'))
+          : transition(id, from, patch, entry),
+    );
+    await expect(h.open()).rejects.toThrow('Could not create your appeal ticket');
+    expect(h.deleteTicket).toHaveBeenCalledWith(TICKET.channelId);
+    expect([...h.store.rows.values()][0]).toMatchObject({ status: 'failed', active: false });
+  });
+
+  it('[N2][C5] deletes a ticket whose creation finishes after the service gave up', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const h = harness();
+      let finish!: (ticket: MessageLocation) => void;
+      h.createTicket.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+      const result = h.open().catch((error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(10_001);
+      expect(await result).toContain('Could not create your appeal ticket');
+      expect(h.deleteTicket).not.toHaveBeenCalled();
+      finish(TICKET);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.deleteTicket).toHaveBeenCalledWith(TICKET.channelId);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('[N4] refuses a reviewer whose own linked player is the appealed player', async () => {
+    const h = harness();
+    const appeal = await h.open();
+    h.identities.resolveIdentity.mockImplementation((query) =>
+      Promise.resolve(
+        query.discordId === STAFF.id
+          ? {
+              canonicalKey: `playfab:${PLAYER}`,
+              playFabId: PLAYER,
+              discordId: STAFF.id,
+              displayName: 'S',
+            }
+          : null,
+      ),
+    );
+    await expect(h.service.review(appeal.id, STAFF, TICKET, true)).rejects.toThrow(
+      'your own player',
+    );
+    await expect(h.service.prepareReview(appeal.id, STAFF, TICKET, false)).rejects.toThrow(
+      'your own player',
+    );
+    expect(h.apply).not.toHaveBeenCalled();
+    expect(await h.service.review(appeal.id, STAFF2, TICKET, false)).toContain('Denied');
+  });
+
+  it('[S3] lets appeals staff close a decided ticket once, never an undecided one', async () => {
+    const h = harness();
+    const appeal = await h.open();
+    expect(await h.service.closeTicket(appeal.id, STAFF, TICKET.channelId)).toContain(
+      'Decide the appeal',
+    );
+    await h.service.review(appeal.id, DENIER, TICKET, false);
+    await expect(h.service.closeTicket(appeal.id, NA_MOD, TICKET.channelId)).rejects.toThrow(
+      'appeals permission',
+    );
+    await expect(h.service.closeTicket(appeal.id, STAFF, '100000000000000099')).rejects.toThrow(
+      'Wrong appeal',
+    );
+    expect(h.deleteTicket).not.toHaveBeenCalled();
+    expect(await h.service.closeTicket(appeal.id, DENIER, TICKET.channelId)).toContain('Closing');
+    expect(h.deleteTicket).toHaveBeenCalledWith(TICKET.channelId);
+    expect(h.store.rows.get(appeal.id)!.ticketClosedAt).toEqual(new Date(NOW));
+    expect(await h.service.closeTicket(appeal.id, STAFF, TICKET.channelId)).toContain(
+      'already closed',
+    );
+    expect(h.deleteTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it('[C5] deletes orphaned ticket channels on startup and keeps live ones', async () => {
+    const h = harness();
+    h.store.punishments.push(punishment({ id: NA_BAN, serverId: 'na' }));
+    h.createTicket.mockRejectedValueOnce(new Error('timeout'));
+    await expect(h.open({ ban: 'na' })).rejects.toThrow('Could not create');
+    const failed = [...h.store.rows.values()][0]!;
+    const live = await h.open({ ban: 'eu' });
+    const orphanNoRow = '100000000000000050';
+    const orphanFailed = '100000000000000051';
+    h.listTickets.mockResolvedValue([
+      { channelId: TICKET.channelId, appealId: live.id },
+      { channelId: orphanNoRow, appealId: '00000000-0000-4000-8000-0000000000ad' },
+      { channelId: orphanFailed, appealId: failed.id },
+    ]);
+    expect(await h.service.reconcileTickets()).toBe(2);
+    expect(h.deleteTicket.mock.calls).toEqual([[orphanNoRow], [orphanFailed]]);
+  });
+});
+
 describe('approval unban executor (shared policy + PunishmentService)', () => {
   async function executorHarness(overrides: Partial<AppealUnbanExecutorOptions> = {}) {
     const h = harness();
@@ -691,6 +906,42 @@ describe('approval unban executor (shared policy + PunishmentService)', () => {
     );
   });
 
+  it('[C1] treats Mordhau’s "Command not processed successfully" as a rejection', async () => {
+    const h = await executorHarness();
+    h.send
+      .mockReset()
+      .mockResolvedValueOnce(`${PLAYER}, 0`)
+      .mockResolvedValueOnce('Command not processed successfully')
+      .mockResolvedValue(`${PLAYER}, 0`);
+    expect(await h.apply(h.appeal, STAFF)).toMatchObject({ status: 'failed' });
+    expect(h.send.mock.calls.map((call) => call[1])).toEqual(['banlist', `unban ${PLAYER}`]);
+    expect(h.persisted).toEqual([]);
+    expect((await h.punishments.handlePunishmentBroadcast('eu', unbanBroadcast)).suppressed).toBe(
+      false,
+    );
+  });
+
+  it('[B2][C2] keeps the appeal open when echo registration throws before any unban is sent', async () => {
+    const h = await executorHarness();
+    vi.spyOn(h.punishments, 'registerCancellableExpectedEcho').mockImplementation(() => {
+      throw new Error('Configure the verified RCON punishment actor before enabling moderation');
+    });
+    const service = new AppealService({
+      config: h.cfg,
+      store: h.store,
+      identities: h.identities,
+      getRoleIds: h.getRoleIds,
+      apply: h.apply,
+      createTicket: h.createTicket,
+      update: h.update,
+      now: () => NOW,
+    });
+    expect(await service.review(h.appeal.id, STAFF, TICKET, true)).toContain('no unban was sent');
+    expect(h.send.mock.calls.map((call) => call[1])).toEqual(['banlist']);
+    expect(h.store.rows.get(h.appeal.id)).toMatchObject({ status: 'open', active: true });
+    expect(h.update).not.toHaveBeenCalled();
+  });
+
   it('reports unknown when the ban is still listed or dispatch is uncertain', async () => {
     const h = await executorHarness();
     h.send.mockReset().mockResolvedValue(`${PLAYER}, 0`);
@@ -773,22 +1024,59 @@ describe('appeals config', () => {
       }).appeals,
     ).toEqual({ enabled: true, channel: PANEL, category: CATEGORY, cooldownHours: 72 });
   });
+  it('[N5] documents appeals in config.example.json, disabled by default', () => {
+    const example = JSON.parse(
+      readFileSync(new URL('../../../config.example.json', import.meta.url), 'utf8'),
+    ) as { appeals?: unknown };
+    expect(example.appeals).toMatchObject({ enabled: false, cooldownHours: 72 });
+  });
 });
 
 describe('Mongo appeal store', () => {
-  it('uses conditional transitions that append history, and a unique active-ban index', async () => {
+  it('uses conditional transitions that append history, and a unique lock index', async () => {
     const lean = vi.fn().mockResolvedValue(null);
     const update = vi.spyOn(AppealModel, 'findOneAndUpdate').mockReturnValue({ lean } as never);
     const entry = { at: new Date(NOW), status: 'denied' as const };
-    await new MongoAppealStore().transition('appeal', 'open', { status: 'denied' }, entry);
+    const store = new MongoAppealStore();
+    await store.transition('appeal', 'open', { status: 'denied' }, entry);
     expect(update).toHaveBeenCalledWith(
       { id: 'appeal', status: 'open' },
       { $set: { status: 'denied' }, $push: { history: entry } },
       { new: true, projection: { _id: 0 } },
     );
+    // Released locks are unset, never stored as an empty (indexed, colliding) array.
+    await store.transition('appeal', 'denied', { locks: [] }, entry);
+    expect(update).toHaveBeenLastCalledWith(
+      { id: 'appeal', status: 'denied' },
+      { $push: { history: entry }, $unset: { locks: 1 } },
+      { new: true, projection: { _id: 0 } },
+    );
     expect(AppealModel.schema.indexes()).toContainEqual([
-      { banId: 1 },
-      { unique: true, partialFilterExpression: { active: true } },
+      { locks: 1 },
+      { unique: true, partialFilterExpression: { locks: { $exists: true } } },
+    ]);
+  });
+
+  it('reports which lock a duplicate-key insert hit', async () => {
+    vi.spyOn(AppealModel, 'create').mockRejectedValue(
+      Object.assign(new Error('E11000'), { code: 11000, keyValue: { locks: 'ban:x' } }),
+    );
+    const error = await new MongoAppealStore()
+      .create({ id: 'a', locks: ['ban:x'] } as Appeal)
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(DuplicateLockError);
+    expect((error as DuplicateLockError).lock).toBe('ban:x');
+  });
+
+  it('[N3] looks players up by name with an indexed case-insensitive equality match', async () => {
+    const aggregate = vi.spyOn(PunishmentModel, 'aggregate').mockResolvedValue([] as never);
+    await new MongoAppealStore().findPlayersByName('Some.Name', 5);
+    const [pipeline, options] = aggregate.mock.calls[0]! as unknown as [object[], object];
+    expect(pipeline[0]).toEqual({ $match: { playerName: 'Some.Name' } });
+    expect(options).toEqual({ collation: { locale: 'en', strength: 2 } });
+    expect(PunishmentModel.schema.indexes()).toContainEqual([
+      { playerName: 1, date: -1 },
+      { collation: { locale: 'en', strength: 2 } },
     ]);
   });
 });

@@ -70,23 +70,49 @@ Off by default. To turn it on, add a top-level `appeals` block:
   View Channel there.
 - `category`: where each appeal gets its own private channel. Only the player, the bot and
   roles with the `appeals` permission can see it.
-- `cooldownHours` (default 72): how long a ban must wait after a denied appeal before it can
-  be appealed again.
+- `cooldownHours` (default 72): how long to wait after a denied appeal before appealing that
+  ban again. The denied Discord account always waits. The whole ban waits only when the denied
+  account is linked to the banned player, so an unlinked account cannot lock the real player
+  out by getting its appeal denied.
 - Permissions: add `appeals` to a role's `commands` to see and decide tickets. Approving also
   needs `unban` (or `globalunban` for a global ban). A role with `servers` covers only those
   servers' bans, and global bans need an unscoped role. Roles are fetched fresh on every click.
+  Nobody can decide their own appeal, or an appeal for the player linked to their account.
 - Bot permissions: View Channel, Send Messages, Embed Links and Pin Messages in `channel`, and
-  Manage Channels plus Manage Roles in `category`, so it can create channels with permission
-  overwrites.
+  Manage Channels plus Manage Roles in `category`, so it can create and delete channels with
+  permission overwrites.
+- Approving needs `rcon.punishmentActor` on the banned server (see Punishment attribution).
+  Without it, approval sends nothing and the appeal stays open.
 - Guards: one open appeal per ban, at most 3 open appeals per Discord account, and no ticket
-  unless the player has an active ban in the punishment history. A Discord account linked to a
-  different player cannot appeal.
+  unless the player has an active ban in the punishment history. If the banned player has
+  linked a Discord account, only that account can appeal; a Discord account linked to a
+  different player cannot appeal at all. Each guard is a unique key in the appeal's `locks`, so
+  MongoDB enforces it even for simultaneous requests or several bot instances.
 - Approving unbans through the moderation policy check and the punishment service, so the unban
   is attributed to the reviewer, audited, and its broadcast is echo-matched. Only `unban <PlayFab
   ID>` and `banlist` are sent; appeal text never reaches RCON. Global bans stay open until the
   global unban path (#118) is wired in.
-- The bot does not close or delete tickets. Staff remove them when they are done.
+- Tickets: a Discord category holds at most 50 channels, and appeals fail with "Could not create
+  your appeal ticket" once it is full. After a decision, the outcome message has a **Close
+  ticket** button that deletes the channel (appeals permission needed). On startup the bot
+  deletes ticket channels that no appeal owns, for example after a crash mid-creation.
 - `/history` for a player lists their latest appeals.
+
+### Reconciling an unknown approval
+
+An approval whose result could not be confirmed ends as `unknown`: the unban may or may not have
+happened. An approval interrupted by a crash or restart is marked `unknown` the next time
+anyone touches it after 10 minutes. An `unknown` appeal keeps its ban locked so nobody
+re-appeals a ban that may already be lifted. It does not count against the player's 3 open
+appeals. Its ticket buttons no longer work. To resolve one:
+
+1. Run `banlist` on that server and check `/history` for the player.
+2. In the `ban_appeals` collection, find the row by `id` (in the ticket channel's topic) and set
+   `status` to `approved` (the ban is gone) or `failed` (it is still there), set `active` to
+   `false`, and unset `locks`:
+   `db.ban_appeals.updateOne({ id: "<id>", status: "unknown" }, { $set: { status: "approved", active: false }, $unset: { locks: 1 } })`.
+3. If the ban was lifted but `/history` shows no unban, note it in the audit channel so the
+   record can be corrected. Then tell the player in the ticket and delete the channel.
 
 ## Punishment attribution
 

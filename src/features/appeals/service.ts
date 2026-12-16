@@ -4,6 +4,7 @@ import { isValidPlayFabId } from '../../db/index.js';
 import { canUseCommand } from '../../discord/permissions.js';
 import type { AdminIdentityService } from '../identity/index.js';
 import type { PersistedPunishment } from '../moderation/types.js';
+import { banLock, capLock, cooldownLock, DuplicateLockError, isCapLock } from './locks.js';
 import type {
   Appeal,
   AppealActor,
@@ -25,9 +26,16 @@ const GLOBAL_TYPES = ['globalban', 'globalunban'] as const;
 export const MAX_ACTIVE_APPEALS_PER_OPENER = 3;
 /** An `opening` row older than this is a crashed ticket creation and may be retired. */
 export const STALE_OPENING_MS = 10 * 60_000;
+/** A `processing` claim older than this is a crashed approval (approval is bounded at 60 s). */
+export const STALE_PROCESSING_MS = 10 * 60_000;
 export const MAX_APPEAL_REASON = 1000;
 export const NO_MATCHING_BAN =
   'No active ban matches that player and ban. No appeal was opened. Check your PlayFab ID and try again.';
+const OPEN_FAILED =
+  'Could not open your appeal right now. No appeal was opened. Please try again later.';
+const TICKET_FAILED = 'Could not create your appeal ticket. Please try again later.';
+export const INTERRUPTED =
+  'This approval was interrupted before its result was saved, so the unban may or may not have happened. Check the server ban list, then reconcile the appeal (see docs/STARTUP.md).';
 
 export async function appealBound<T>(work: Promise<T>, ms = 5000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -46,6 +54,12 @@ export async function appealBound<T>(work: Promise<T>, ms = 5000): Promise<T> {
   }
 }
 
+/** A ticket channel found in the appeals category, by the appeal id in its topic. */
+export interface TicketChannel {
+  channelId: string;
+  appealId: string;
+}
+
 export interface AppealServiceOptions {
   config: Pick<AppConfig, 'discord' | 'servers' | 'appeals'>;
   store: AppealStore;
@@ -60,6 +74,10 @@ export interface AppealServiceOptions {
   createTicket(appeal: Appeal, staffRoleIds: string[]): Promise<MessageLocation>;
   /** Clear the decision buttons and tell the player the outcome in the ticket. */
   update(appeal: Appeal): Promise<void>;
+  /** Delete a ticket channel. Without it, tickets cannot be closed and orphans stay. */
+  deleteTicket?(channelId: string): Promise<void>;
+  /** Ticket channels in the appeals category, for `reconcileTickets`. */
+  listTickets?(): Promise<TicketChannel[]>;
   now?: () => number;
 }
 
@@ -87,6 +105,16 @@ export class AppealService {
   private serverName(serverId: string): string {
     if (serverId === GLOBAL_SCOPE) return 'Global';
     return this.options.config.servers.find((s) => s.id === serverId)?.name ?? serverId;
+  }
+
+  private may(held: readonly string[], command: string, banServerId: string): boolean {
+    return canUseCommand({
+      roles: this.options.config.discord.roles,
+      memberRoleIds: held,
+      access: 'restricted',
+      command,
+      serverId: banServerId === GLOBAL_SCOPE ? undefined : banServerId,
+    });
   }
 
   /** Local bans on each configured server, then a global ban; each must be the latest action. */
@@ -173,29 +201,144 @@ export class AppealService {
     return matches[0]!;
   }
 
-  /** Retire an `opening` row left by a crash mid-creation so it does not block the ban forever. */
-  private async retireStaleOpening(banId: string): Promise<boolean> {
-    const existing = await appealBound(this.options.store.activeForBan(banId));
-    if (
-      existing?.status !== 'opening' ||
-      new Date(existing.date).getTime() + STALE_OPENING_MS > this.now()
-    )
-      return false;
-    return Boolean(
-      await appealBound(
-        this.options.store.transition(
-          existing.id,
-          'opening',
-          { status: 'failed', active: false, outcome: 'Ticket creation did not finish.' },
-          this.entry('failed', undefined, 'Stale ticket creation retired'),
-        ),
+  private stale(date: Date | undefined, ms: number): boolean {
+    return date !== undefined && new Date(date).getTime() + ms <= this.now();
+  }
+
+  /**
+   * A `processing` claim whose approval crashed: record the result as unknown (the unban may
+   * have been sent) and free the opener's cap slot. The ban lock stays until staff reconcile.
+   */
+  private async markInterrupted(appeal: Appeal): Promise<Appeal | null> {
+    const interrupted = await appealBound(
+      this.options.store.transition(
+        appeal.id,
+        'processing',
+        {
+          status: 'unknown',
+          active: true,
+          locks: (appeal.locks ?? []).filter((lock) => !isCapLock(lock)),
+          outcome: INTERRUPTED,
+        },
+        this.entry('unknown', undefined, 'Interrupted approval detected'),
       ),
     );
+    if (interrupted) await this.publishOutcome(interrupted);
+    return interrupted;
+  }
+
+  /**
+   * Release what a lock holder no longer needs: a crashed ticket creation, a crashed approval,
+   * or a denial whose cooldown ended. True when something changed, so the caller may retry.
+   */
+  private async recover(holder: Appeal): Promise<boolean> {
+    const { store } = this.options;
+    if (holder.status === 'opening' && this.stale(holder.date, STALE_OPENING_MS))
+      return Boolean(
+        await appealBound(
+          store.transition(
+            holder.id,
+            'opening',
+            {
+              status: 'failed',
+              active: false,
+              locks: [],
+              outcome: 'Ticket creation did not finish.',
+            },
+            this.entry('failed', undefined, 'Stale ticket creation retired'),
+          ),
+        ),
+      );
+    if (holder.status === 'processing' && this.stale(holder.claimedAt, STALE_PROCESSING_MS))
+      return Boolean(await this.markInterrupted(holder));
+    if (holder.status === 'denied' && this.stale(holder.holdUntil, 0))
+      return Boolean(
+        await appealBound(
+          store.transition(
+            holder.id,
+            'denied',
+            { locks: [] },
+            this.entry('denied', undefined, 'Cooldown ended'),
+          ),
+        ),
+      );
+    return false;
+  }
+
+  private conflict(holder: Appeal): AppealError {
+    if (holder.status === 'denied' && holder.holdUntil) {
+      const until = Math.ceil(new Date(holder.holdUntil).getTime() / 1000);
+      return new AppealError(
+        `An appeal for this ban was denied recently. You can appeal again <t:${until}:R>.`,
+      );
+    }
+    return new AppealError(
+      'An appeal for this ban is already open. Use the existing ticket instead. If you did not open it, link your Discord account to your player and ask staff to deny it.',
+    );
+  }
+
+  /**
+   * Insert the appeal holding its ban, cooldown and cap locks. The insert is the check: a
+   * concurrent open or decision on another instance cannot slip between a read and a write.
+   */
+  private async claim(draft: Appeal): Promise<Appeal> {
+    const fixed = [banLock(draft.banId), cooldownLock(draft.banId, draft.openerId)];
+    let slot = 0;
+    for (let attempt = 0; attempt < MAX_ACTIVE_APPEALS_PER_OPENER + 4; attempt += 1) {
+      if (slot >= MAX_ACTIVE_APPEALS_PER_OPENER)
+        throw new AppealError(
+          'You already have the maximum number of open appeals. Wait for a decision first.',
+        );
+      const appeal = { ...draft, locks: [...fixed, capLock(draft.openerId, slot)] };
+      try {
+        await appealBound(this.options.store.create(appeal));
+        return appeal;
+      } catch (error) {
+        if (!(error instanceof DuplicateLockError) || !error.lock)
+          throw new AppealError(OPEN_FAILED);
+        let holder: Appeal | null;
+        try {
+          holder = await appealBound(this.options.store.holderOf(error.lock));
+          // Released meanwhile, or released now: try the same locks again.
+          if (!holder || (await this.recover(holder))) continue;
+        } catch {
+          throw new AppealError(OPEN_FAILED);
+        }
+        if (isCapLock(error.lock)) {
+          slot += 1;
+          continue;
+        }
+        throw this.conflict(holder);
+      }
+    }
+    throw new AppealError(OPEN_FAILED);
+  }
+
+  private async retire(id: string, outcome: string): Promise<void> {
+    await appealBound(
+      this.options.store.transition(
+        id,
+        'opening',
+        { status: 'failed', active: false, locks: [], outcome },
+        this.entry('failed', undefined, outcome),
+      ),
+    ).catch(() => undefined);
+  }
+
+  /** Best-effort channel delete; false when it failed or is not available. */
+  private async removeTicket(channelId: string): Promise<boolean> {
+    if (!this.options.deleteTicket) return false;
+    try {
+      await appealBound(this.options.deleteTicket(channelId));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Open an appeal from the panel modal. Creates no ticket unless a matching active ban exists. */
   async open(actor: AppealActor, form: AppealForm): Promise<Appeal> {
-    const { config, store } = this.options;
+    const { config, store, identities } = this.options;
     if (!config.appeals.enabled) throw new AppealError('Ban appeals are not enabled.');
     const player = form.player.trim();
     const reason = form.reason.trim();
@@ -207,30 +350,27 @@ export class AppealService {
 
     const playFabId = await this.resolvePlayer(player);
     const ban = this.chooseBan(await this.activeBans(playFabId), form.ban);
-    const identity = await appealBound(
-      this.options.identities.resolveIdentity({ discordId: actor.id }),
-    );
-    const linked = identity?.playFabId?.toUpperCase();
-    if (linked && linked !== playFabId)
+    const [opener, owner] = await Promise.all([
+      appealBound(identities.resolveIdentity({ discordId: actor.id })),
+      appealBound(identities.resolveIdentity({ playFabId })),
+    ]);
+    const openerPlayer = opener?.playFabId?.toUpperCase();
+    if (openerPlayer && openerPlayer !== playFabId)
       throw new AppealError(
         'Your Discord account is linked to a different player, so you cannot appeal this ban. No appeal was opened.',
       );
-
-    const denied = await appealBound(store.lastDenial(ban.id!));
-    const cooldownMs = config.appeals.cooldownHours * 3_600_000;
-    if (denied?.decidedAt && new Date(denied.decidedAt).getTime() + cooldownMs > this.now()) {
-      const until = Math.ceil((new Date(denied.decidedAt).getTime() + cooldownMs) / 1000);
+    // A linked player appeals only from their own account: nobody else can take the ban's
+    // appeal slot, read its ticket or get it denied on their behalf.
+    if (
+      owner?.playFabId?.toUpperCase() === playFabId &&
+      owner.discordId &&
+      owner.discordId !== actor.id
+    )
       throw new AppealError(
-        `An appeal for this ban was denied recently. You can appeal again <t:${until}:R>.`,
-      );
-    }
-    if ((await appealBound(store.countActiveByOpener(actor.id))) >= MAX_ACTIVE_APPEALS_PER_OPENER)
-      throw new AppealError(
-        'You already have the maximum number of open appeals. Wait for a decision first.',
+        'This player is linked to another Discord account. Appeal from that account. No appeal was opened.',
       );
 
-    const now = new Date(this.now());
-    const appeal: Appeal = {
+    const appeal = await this.claim({
       id: randomUUID(),
       banId: ban.id!,
       banServerId: ban.serverId,
@@ -242,53 +382,36 @@ export class AppealService {
       playerName: (ban.playerName ?? playFabId).slice(0, 100),
       openerId: actor.id,
       openerName: actor.name.slice(0, 100),
-      openerLinked: linked === playFabId,
+      openerLinked: openerPlayer === playFabId || owner?.discordId === actor.id,
       reason,
       status: 'opening',
       active: true,
-      date: now,
+      date: new Date(this.now()),
       history: [this.entry('opening', actor)],
-    };
-    const create = () => appealBound(store.create(appeal));
-    try {
-      await create();
-    } catch {
-      let retried = false;
-      try {
-        if (await this.retireStaleOpening(appeal.banId)) {
-          await create();
-          retried = true;
-        }
-      } catch {
-        /* reported below */
-      }
-      if (!retried)
-        throw new AppealError(
-          'An appeal for this ban is already open. Use the existing ticket instead.',
-        );
-    }
+    });
 
+    const creating = this.options.createTicket(appeal, this.staffRoleIds(appeal.banServerId));
     let ticket: MessageLocation;
     try {
-      ticket = await appealBound(
-        this.options.createTicket(appeal, this.staffRoleIds(appeal.banServerId)),
-        10_000,
-      );
+      ticket = await appealBound(creating, 10_000);
     } catch {
-      await appealBound(
-        store.transition(
-          appeal.id,
-          'opening',
-          { status: 'failed', active: false, outcome: 'Ticket creation failed.' },
-          this.entry('failed', undefined, 'Ticket creation failed'),
-        ),
-      ).catch(() => undefined);
-      throw new AppealError('Could not create your appeal ticket. Please try again later.');
+      // A creation that lands after we gave up would leave an unusable channel: delete it then.
+      creating.then(
+        (late) => void this.removeTicket(late.channelId),
+        () => undefined,
+      );
+      await this.retire(appeal.id, 'Ticket creation failed.');
+      throw new AppealError(TICKET_FAILED);
     }
     const opened = await appealBound(
       store.transition(appeal.id, 'opening', { status: 'open', ticket }, this.entry('open')),
-    );
-    if (!opened) throw new AppealError('Your appeal changed while it was being opened.');
+    ).catch(() => null);
+    if (!opened) {
+      // The row never stored this ticket, so its buttons could not work: remove it.
+      await this.removeTicket(ticket.channelId);
+      await this.retire(appeal.id, 'Ticket could not be saved.');
+      throw new AppealError(TICKET_FAILED);
+    }
     return opened;
   }
 
@@ -319,23 +442,27 @@ export class AppealService {
       appeal.ticket.messageId !== location.messageId
     )
       throw new AppealError('Wrong appeal message.');
-    if (appeal.status !== 'open')
-      return `This appeal is already ${appeal.status === 'processing' ? 'being processed' : appeal.status}.`;
+    if (appeal.status !== 'open' && appeal.status !== 'processing')
+      return `This appeal is already ${appeal.status}.`;
     if (appeal.openerId === actor.id) throw new AppealError('You cannot decide your own appeal.');
-    const held = await appealBound(this.options.getRoleIds(actor.id));
+    const [held, reviewer] = await Promise.all([
+      appealBound(this.options.getRoleIds(actor.id)),
+      appealBound(this.options.identities.resolveIdentity({ discordId: actor.id })),
+    ]);
+    if (reviewer?.playFabId?.toUpperCase() === appeal.playFabId)
+      throw new AppealError('You cannot decide an appeal for your own player.');
     const global = appeal.banServerId === GLOBAL_SCOPE;
-    const may = (command: string) =>
-      canUseCommand({
-        roles: this.options.config.discord.roles,
-        memberRoleIds: held,
-        access: 'restricted',
-        command,
-        serverId: global ? undefined : appeal.banServerId,
-      });
-    if (!may('appeals'))
+    if (!this.may(held, 'appeals', appeal.banServerId))
       throw new AppealError('You do not have the appeals permission for this ban.');
-    if (approve && !may(global ? 'globalunban' : 'unban'))
+    if (approve && !this.may(held, global ? 'globalunban' : 'unban', appeal.banServerId))
       throw new AppealError('Approving needs unban permission for the banned server.');
+    if (appeal.status === 'processing') {
+      if (!this.stale(appeal.claimedAt, STALE_PROCESSING_MS))
+        return 'This appeal is already being processed.';
+      return (await this.markInterrupted(appeal).catch(() => null))
+        ? INTERRUPTED
+        : 'This appeal is already being processed.';
+    }
     return appeal;
   }
 
@@ -353,6 +480,19 @@ export class AppealService {
       denialReason = denialReason.trim();
       if (denialReason.length > MAX_APPEAL_REASON)
         throw new AppealError('The denial reason must be at most 1000 characters.');
+      const decidedAt = new Date(this.now());
+      const cooldownMs = this.options.config.appeals.cooldownHours * 3_600_000;
+      // The denied account always waits out the cooldown. The whole ban waits only when the
+      // denied account is the player's own linked one: an unlinked account cannot lock the
+      // real player out by getting denied.
+      const keep =
+        cooldownMs > 0
+          ? (appeal.locks ?? []).filter(
+              (lock) =>
+                lock === cooldownLock(appeal.banId, appeal.openerId) ||
+                (appeal.openerLinked && lock === banLock(appeal.banId)),
+            )
+          : [];
       const denied = await appealBound(
         this.options.store.transition(
           id,
@@ -360,10 +500,12 @@ export class AppealService {
           {
             status: 'denied',
             active: false,
+            locks: keep,
+            ...(keep.length ? { holdUntil: new Date(decidedAt.getTime() + cooldownMs) } : {}),
             ...reviewer,
             ...(denialReason ? { denialReason } : {}),
             outcome: 'Denied; the ban is unchanged.',
-            decidedAt: new Date(this.now()),
+            decidedAt,
           },
           this.entry('denied', actor),
         ),
@@ -378,31 +520,33 @@ export class AppealService {
       this.options.store.transition(
         id,
         'open',
-        { status: 'processing' },
+        { status: 'processing', claimedAt: new Date(this.now()) },
         this.entry('processing', actor),
       ),
     );
     if (!claimed) return 'Another reviewer already handled this appeal.';
-    let outcome: AppealOutcome;
-    let dispatchStarted = false;
+    let ban: PersistedPunishment | null | undefined;
     try {
-      if (!(await this.currentBan(claimed)))
-        outcome = {
-          status: 'failed',
-          detail: 'The ban was already lifted, expired or replaced; no unban was sent.',
-        };
-      else {
-        dispatchStarted = true;
-        outcome = await appealBound(this.options.apply(claimed, actor), 60_000);
-      }
+      ban = await this.currentBan(claimed);
     } catch {
-      outcome = dispatchStarted
-        ? {
-            status: 'unknown',
-            detail: 'Could not confirm the unban. Do not retry; check the server ban list.',
-          }
-        : { status: 'failed', detail: 'Could not verify the ban; no unban was sent.', retry: true };
+      ban = undefined;
     }
+    const outcome: AppealOutcome =
+      ban === undefined
+        ? { status: 'failed', detail: 'Could not verify the ban; no unban was sent.', retry: true }
+        : ban === null
+          ? {
+              status: 'failed',
+              detail: 'The ban was already lifted, expired or replaced; no unban was sent.',
+            }
+          : await appealBound(this.options.apply(claimed, actor), 60_000).catch(
+              // The executor reports every failure before its send as `failed`, so a throw or
+              // a timeout here may have followed the send.
+              (): AppealOutcome => ({
+                status: 'unknown',
+                detail: 'Could not confirm the unban. Do not retry; check the server ban list.',
+              }),
+            );
     if (outcome.status === 'failed' && outcome.retry) {
       // Nothing was sent: hand the appeal back so staff can approve again later.
       const reopened = await appealBound(
@@ -425,6 +569,11 @@ export class AppealService {
           {
             status: outcome.status,
             active: outcome.status === 'unknown',
+            // Unknown keeps the ban locked (the unban may have happened) but frees the cap.
+            locks:
+              outcome.status === 'unknown'
+                ? (claimed.locks ?? []).filter((lock) => !isCapLock(lock))
+                : [],
             ...reviewer,
             outcome: outcome.detail,
             decidedAt: new Date(this.now()),
@@ -439,5 +588,47 @@ export class AppealService {
         outcome: `${outcome.detail} Saving the result failed; reconcile the appeal manually.`,
       } satisfies Appeal);
     return this.publishOutcome(result);
+  }
+
+  /** Staff close a decided appeal's ticket channel (Discord allows 50 channels per category). */
+  async closeTicket(id: string, actor: AppealActor, channelId: string): Promise<string> {
+    const { store } = this.options;
+    if (!this.options.deleteTicket) return 'Closing tickets is not available.';
+    const appeal = await appealBound(store.get(id));
+    if (!appeal) return 'Appeal not found.';
+    if (appeal.ticket?.channelId !== channelId) throw new AppealError('Wrong appeal ticket.');
+    const held = await appealBound(this.options.getRoleIds(actor.id));
+    if (!this.may(held, 'appeals', appeal.banServerId))
+      throw new AppealError('You do not have the appeals permission for this ban.');
+    if (appeal.ticketClosedAt) return 'This ticket is already closed.';
+    if (appeal.active) return 'Decide the appeal before closing its ticket.';
+    const closed = await appealBound(
+      store.markTicketClosed(
+        id,
+        new Date(this.now()),
+        this.entry(appeal.status, actor, 'Ticket closed'),
+      ),
+    );
+    if (!closed) return 'This ticket is already closed.';
+    return (await this.removeTicket(channelId))
+      ? 'Closing this ticket.'
+      : 'The ticket is marked closed, but the channel could not be deleted. Delete it manually.';
+  }
+
+  /**
+   * Delete ticket channels no appeal row owns: a creation that finished after the bot gave up
+   * or restarted. Run once after login; returns how many were deleted.
+   */
+  async reconcileTickets(): Promise<number> {
+    if (!this.options.listTickets || !this.options.deleteTicket) return 0;
+    let removed = 0;
+    for (const { channelId, appealId } of await appealBound(this.options.listTickets(), 15_000)) {
+      const appeal = await appealBound(this.options.store.get(appealId));
+      if (appeal?.ticket?.channelId === channelId) continue;
+      // Possibly still being created by a request in flight right now.
+      if (appeal?.status === 'opening' && !this.stale(appeal.date, STALE_OPENING_MS)) continue;
+      if (await this.removeTicket(channelId)) removed += 1;
+    }
+    return removed;
   }
 }

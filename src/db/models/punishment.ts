@@ -77,6 +77,8 @@ punishmentSchema.index({ playFabId: 1, type: 1, date: -1 });
 // Admin history queries (both in-game PlayFab and Discord snowflake attribution).
 punishmentSchema.index({ 'admin.playFabId': 1, date: -1 });
 punishmentSchema.index({ 'admin.discordId': 1, date: -1 });
+// Ban appeal lookup by in-game name; case-insensitive, so queries must use this collation.
+punishmentSchema.index({ playerName: 1, date: -1 }, { collation: { locale: 'en', strength: 2 } });
 // Per-server audit & global timeline.
 punishmentSchema.index({ serverId: 1, date: -1 });
 punishmentSchema.index({ date: -1 });

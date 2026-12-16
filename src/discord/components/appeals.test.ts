@@ -59,6 +59,7 @@ function service() {
     }),
     prepareReview: vi.fn().mockResolvedValue({}),
     review: vi.fn().mockResolvedValue('Denied; the ban is unchanged.'),
+    closeTicket: vi.fn().mockResolvedValue('Closing this ticket.'),
   };
 }
 type ModalJson = {
@@ -200,6 +201,21 @@ describe('Discord appeal controls', () => {
     },
   );
 
+  it('[S3] routes the Close button to the service, bound to its ticket channel', async () => {
+    const stub = service();
+    const handle = createAppealHandler(config, stub);
+    const f = fake(`xapl:close:${ID}`, false, TICKET_CHANNEL);
+    await handle(f.value);
+    expect(f.interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(stub.closeTicket).toHaveBeenCalledWith(ID, actor, TICKET_CHANNEL);
+    // The channel is gone once closed: a failed reply must not throw.
+    const gone = fake(`xapl:close:${ID}`, false, TICKET_CHANNEL);
+    gone.interaction.editReply.mockRejectedValue(new Error('Unknown Channel'));
+    expect(await handle(gone.value)).toBe(true);
+    await handle(fake('xapl:close:bad', false, TICKET_CHANNEL).value);
+    expect(stub.closeTicket).toHaveBeenCalledTimes(2);
+  });
+
   it('hides internal errors and ignores other components', async () => {
     const stub = service();
     stub.review.mockRejectedValue(new Error('secret mongo detail'));
@@ -291,6 +307,51 @@ describe('appeal ticket transport', () => {
       .mockRejectedValue(new Error('x'));
     await expect(t.createTicket(appeal, [ROLE])).rejects.toThrow();
     expect(t.rest.delete).toHaveBeenCalledWith(`/channels/${TICKET_CHANNEL}`);
+  });
+
+  it('[C5] deletes a channel whose creation completes after the creation timeout', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const t = transport();
+      let complete!: (value: { id: string }) => void;
+      t.rest.post
+        .mockReset()
+        .mockImplementationOnce(() => new Promise((resolve) => (complete = resolve)));
+      const result = t.createTicket(appeal, [ROLE]).catch((error: Error) => error);
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await result).toBeInstanceOf(Error);
+      complete({ id: TICKET_CHANNEL });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(t.rest.delete).toHaveBeenCalledWith(`/channels/${TICKET_CHANNEL}`);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('[C5] lists only appeal ticket channels in the category, and deletes by id', async () => {
+    const t = transport();
+    t.rest.get.mockResolvedValueOnce([
+      { id: TICKET_CHANNEL, parent_id: CATEGORY, topic: `Ban appeal ${ID}` },
+      { id: '100000000000000060', parent_id: CATEGORY, topic: 'Staff chat' },
+      { id: '100000000000000061', parent_id: '100000000000000062', topic: `Ban appeal ${ID}` },
+      { id: '100000000000000063', parent_id: CATEGORY, topic: null },
+    ]);
+    expect(await t.listTickets()).toEqual([{ channelId: TICKET_CHANNEL, appealId: ID }]);
+    expect(t.rest.get).toHaveBeenCalledWith(`/guilds/${GUILD}/channels`);
+    await t.deleteTicket(TICKET_CHANNEL);
+    expect(t.rest.delete).toHaveBeenCalledWith(`/channels/${TICKET_CHANNEL}`);
+  });
+
+  it('[S3] offers staff a Close button once the appeal is decided, not while unknown', async () => {
+    const t = transport();
+    t.rest.post.mockReset().mockResolvedValue({ id: MESSAGE });
+    await t.update({ ...appeal, status: 'denied', active: false, outcome: 'Denied.' });
+    await t.update({ ...appeal, status: 'unknown', active: true, outcome: 'Unknown.' });
+    const [decided, unknown] = t.rest.post.mock.calls.map(
+      (call) => (call[1] as { body: { components?: unknown[] } }).body.components,
+    );
+    expect(JSON.stringify(decided)).toContain(`xapl:close:${ID}`);
+    expect(unknown ?? []).toEqual([]);
   });
 
   it('clears buttons and tells the player the outcome with escaped reasons', async () => {

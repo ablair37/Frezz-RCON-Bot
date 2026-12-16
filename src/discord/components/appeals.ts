@@ -21,6 +21,7 @@ import {
   type Appeal,
   type AppealService,
   type MessageLocation,
+  type TicketChannel,
 } from '../../features/appeals/index.js';
 import { escapeDiscordText } from '../../features/moderation/report.js';
 
@@ -30,6 +31,8 @@ const safe = (value: string, max = 200) =>
 const SNOWFLAKE = /^\d{17,20}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const APPEAL_OPEN_ID = 'xapl:open';
+const TICKET_TOPIC =
+  /^Ban appeal ([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i;
 
 type AppealConfig = Pick<AppConfig, 'discord' | 'servers' | 'appeals'>;
 const MEMBER_ALLOW = String(
@@ -56,6 +59,22 @@ function decisionButtons(id: string) {
       components: [
         { type: 2 as const, style: 3 as const, label: 'Approve', custom_id: `xapl:yes:${id}` },
         { type: 2 as const, style: 4 as const, label: 'Deny', custom_id: `xapl:no:${id}` },
+      ],
+    },
+  ];
+}
+
+function closeButton(id: string) {
+  return [
+    {
+      type: 1 as const,
+      components: [
+        {
+          type: 2 as const,
+          style: 2 as const,
+          label: 'Close ticket',
+          custom_id: `xapl:close:${id}`,
+        },
       ],
     },
   ];
@@ -104,34 +123,60 @@ export function createAppealTransport(
     return { channelId, messageId: message.id };
   }
 
+  async function deleteTicket(channelId: string): Promise<void> {
+    await appealBound(rest.delete(Routes.channel(channelId)));
+  }
+
+  /** Appeal ticket channels in the category, recognised by the appeal id in their topic. */
+  async function listTickets(): Promise<TicketChannel[]> {
+    const category = config.appeals.category;
+    if (!category) return [];
+    const channels = (await appealBound(
+      rest.get(Routes.guildChannels(config.discord.guildId)),
+    )) as { id: string; parent_id?: string | null; topic?: string | null }[];
+    return channels.flatMap((channel) => {
+      const match = channel.parent_id === category ? TICKET_TOPIC.exec(channel.topic ?? '') : null;
+      return match ? [{ channelId: channel.id, appealId: match[1]! }] : [];
+    });
+  }
+
   /** A private channel in the appeals category: the player, appeals staff and the bot only. */
   async function createTicket(appeal: Appeal, staffRoleIds: string[]): Promise<MessageLocation> {
     const category = config.appeals.category;
     const bot = botUserId();
     if (!config.appeals.enabled || !category || !bot) throw new Error('Appeals are not ready');
     const guildId = config.discord.guildId;
-    const channel = (await appealBound(
-      rest.post(Routes.guildChannels(guildId), {
-        body: {
-          // Never the player's chosen name: channel names are visible in audit logs and lists.
-          name: `appeal-${appeal.id.slice(0, 8)}`,
-          type: ChannelType.GuildText,
-          parent_id: category,
-          topic: `Ban appeal ${appeal.id}`,
-          permission_overwrites: [
-            {
-              id: guildId,
-              type: OverwriteType.Role,
-              deny: String(PermissionFlagsBits.ViewChannel),
-            },
-            { id: bot, type: OverwriteType.Member, allow: BOT_ALLOW },
-            { id: appeal.openerId, type: OverwriteType.Member, allow: MEMBER_ALLOW },
-            ...staffRoleIds.map((id) => ({ id, type: OverwriteType.Role, allow: MEMBER_ALLOW })),
-          ],
-        },
-        reason: `Ban appeal ${appeal.id}`,
-      }),
-    )) as { id: string };
+    const creating = rest.post(Routes.guildChannels(guildId), {
+      body: {
+        // Never the player's chosen name: channel names are visible in audit logs and lists.
+        name: `appeal-${appeal.id.slice(0, 8)}`,
+        type: ChannelType.GuildText,
+        parent_id: category,
+        topic: `Ban appeal ${appeal.id}`,
+        permission_overwrites: [
+          {
+            id: guildId,
+            type: OverwriteType.Role,
+            deny: String(PermissionFlagsBits.ViewChannel),
+          },
+          { id: bot, type: OverwriteType.Member, allow: BOT_ALLOW },
+          { id: appeal.openerId, type: OverwriteType.Member, allow: MEMBER_ALLOW },
+          ...staffRoleIds.map((id) => ({ id, type: OverwriteType.Role, allow: MEMBER_ALLOW })),
+        ],
+      },
+      reason: `Ban appeal ${appeal.id}`,
+    }) as Promise<{ id: string }>;
+    let channel: { id: string };
+    try {
+      channel = await appealBound(creating);
+    } catch (error) {
+      // The timeout does not cancel Discord's request: delete the channel if it lands later.
+      creating.then(
+        (late) => void deleteTicket(late.id).catch(() => undefined),
+        () => undefined,
+      );
+      throw error;
+    }
     try {
       const ban = appeal.banDurationMinutes;
       const message = (await appealBound(
@@ -171,7 +216,7 @@ export function createAppealTransport(
       return { channelId: channel.id, messageId: message.id };
     } catch (error) {
       // Leave no half-made ticket behind; the appeal row is marked failed by the service.
-      await appealBound(rest.delete(Routes.channel(channel.id))).catch(() => undefined);
+      await deleteTicket(channel.id).catch(() => undefined);
       throw error;
     }
   }
@@ -214,6 +259,8 @@ export function createAppealTransport(
               ...(appeal.denialReason ? [`Reason: ${safe(appeal.denialReason, 1000)}`] : []),
             ].join('\n'),
             allowed_mentions: { parse: [], users: [appeal.openerId] },
+            // Decided: staff can close the ticket (a category holds at most 50 channels).
+            components: appeal.active ? [] : closeButton(appeal.id),
           },
         }),
       ),
@@ -222,13 +269,13 @@ export function createAppealTransport(
       throw new Error('Could not update the appeal ticket');
   }
 
-  return { ensurePanel, createTicket, update };
+  return { ensurePanel, createTicket, update, deleteTicket, listTickets };
 }
 
 /** Return true only for our interactions; other components keep their handlers. */
 export function createAppealHandler(
   config: AppealConfig,
-  service: Pick<AppealService, 'open' | 'prepareReview' | 'review'>,
+  service: Pick<AppealService, 'open' | 'prepareReview' | 'review' | 'closeTicket'>,
 ) {
   return async (interaction: Interaction): Promise<boolean> => {
     if (
@@ -340,6 +387,16 @@ export function createAppealHandler(
                 ),
             );
         }
+      } else if (
+        interaction.isButton() &&
+        parts[1] === 'close' &&
+        parts.length === 3 &&
+        UUID.test(parts[2] ?? '')
+      ) {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const message = await service.closeTicket(parts[2]!, actor, interaction.channelId);
+        // Once the channel is deleted the reply has nowhere to go; that is expected.
+        await reply(message).catch(() => undefined);
       } else if (
         interaction.isModalSubmit() &&
         parts[1] === 'deny' &&

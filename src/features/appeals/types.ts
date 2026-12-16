@@ -3,8 +3,8 @@ import type { PersistedPunishment } from '../moderation/types.js';
 
 /**
  * opening -> open -> (processing -> approved | failed | unknown) | denied.
- * `opening` claims the one-active-appeal-per-ban index before a ticket exists; a failed ticket
- * creation moves it to `failed`. `unknown` stays active: the unban may have happened.
+ * `opening` claims its locks before a ticket exists; a failed ticket creation moves it to
+ * `failed`. `unknown` stays active: the unban may have happened.
  */
 export type AppealStatus =
   'opening' | 'open' | 'processing' | 'approved' | 'denied' | 'failed' | 'unknown';
@@ -47,10 +47,21 @@ export interface Appeal {
   openerLinked: boolean;
   reason: string;
   status: AppealStatus;
-  /** Unique per ban while true: one open appeal per ban. */
+  /** Undecided, or the unban result is unknown. Display only: `locks` enforce the guards. */
   active: boolean;
+  /**
+   * Database-unique keys this row holds (see `locks.ts`). Every guard that must hold across
+   * concurrent requests and bot instances is one of these: one appeal per ban, the denial
+   * cooldown and the per-account cap. Absent when the row holds nothing.
+   */
+  locks?: string[];
+  /** When a denial's cooldown locks may be released. */
+  holdUntil?: Date;
+  /** When approval claimed the appeal (`processing`); used to detect a crashed approval. */
+  claimedAt?: Date;
   date: Date;
   ticket?: MessageLocation;
+  ticketClosedAt?: Date;
   reviewerId?: string;
   reviewerName?: string;
   denialReason?: string;
@@ -61,20 +72,22 @@ export interface Appeal {
 
 export interface AppealStore {
   get(id: string): Promise<Appeal | null>;
-  /** Rejects when an active appeal already exists for the ban. */
+  /** Rejects with `DuplicateLockError` when another row holds one of `appeal.locks`. */
   create(appeal: Appeal): Promise<void>;
-  /** Conditional on `from`; appends `entry` to history in the same write. */
+  /**
+   * Conditional on `from`; appends `entry` to history in the same write. A `locks` patch
+   * replaces the held locks (an empty list releases them all).
+   */
   transition(
     id: string,
     from: AppealStatus,
     patch: Partial<Omit<Appeal, 'id' | 'history'>>,
     entry: AppealHistoryEntry,
   ): Promise<Appeal | null>;
-  /** The active appeal for this ban, if any. */
-  activeForBan(banId: string): Promise<Appeal | null>;
-  /** The most recently decided denial for this ban, if any. */
-  lastDenial(banId: string): Promise<Appeal | null>;
-  countActiveByOpener(openerId: string): Promise<number>;
+  /** The row holding this lock, if any. */
+  holderOf(lock: string): Promise<Appeal | null>;
+  /** Set `ticketClosedAt` once, only on an inactive appeal; null when that did not happen. */
+  markTicketClosed(id: string, at: Date, entry: AppealHistoryEntry): Promise<Appeal | null>;
   listForPlayer(playFabId: string, limit: number): Promise<Appeal[]>;
   /** Distinct players whose punishment rows carry exactly this name (case-insensitive). */
   findPlayersByName(name: string, limit: number): Promise<{ playFabId: string; name: string }[]>;
