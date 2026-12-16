@@ -319,6 +319,7 @@ describe('/addadmin and /removeadmin commands', () => {
       playFabId: PLAYFAB,
       discordId: TARGET_USER,
       discordUsername: 'new_admin',
+      actor: { source: 'discord', name: 'owner', discordId: OWNER_USER },
     });
     expect(replyText(replies[0])).toContain(`Added admin \`${PLAYFAB}\` on EU #1.`);
   });
@@ -427,6 +428,7 @@ describe('/globaladdadmin and /globalremoveadmin commands', () => {
       playFabId: PLAYFAB,
       discordId: TARGET_USER,
       discordUsername: 'new_admin',
+      actor: { source: 'discord', name: 'owner', discordId: OWNER_USER },
     });
     const prompt = confirm.mock.calls[0]?.[1].prompt ?? '';
     expect(prompt).toContain('on every server');
@@ -584,6 +586,10 @@ describe('admin onboarding identity integration', () => {
         discordUsername: 'new_admin',
       }),
     ]);
+    expect(await harness.linkService.findByPlayFab(PLAYFAB)).toMatchObject({
+      linkedBy: 'onboarding',
+      linkedByDiscordId: OWNER_USER,
+    });
 
     const byPlayFab = await harness.identities.resolveIdentity({ playFabId: PLAYFAB });
     const byDiscord = await harness.identities.resolveIdentity({ discordId: TARGET_USER });
@@ -724,5 +730,23 @@ describe('admin onboarding identity integration', () => {
     expect(roster).toHaveLength(1);
     expect(roster[0]?.discordId).toBeUndefined();
     expect(roster[0]?.discordUsername).toBeUndefined();
+  });
+
+  it('does not double the period when a link failure message already ends with one', async () => {
+    const harness = createIntegrationHarness();
+    harness.linkStore.findLinkByPlayFab = () => Promise.reject(new Error('link store offline.'));
+    const confirm = vi.fn<AdminConfirmFn>(() => Promise.resolve('confirmed'));
+    const command = createAddAdminCommand({ service: harness.service, confirm });
+    const { ctx, replies } = makeContext({
+      serverId: 'eu_1',
+      playfab: PLAYFAB,
+      discordUser: { id: TARGET_USER, username: 'new_admin' },
+    });
+
+    await command.execute(ctx);
+
+    const reply = replyText(replies[0]);
+    expect(reply).toContain('Identity link failed: link store offline.');
+    expect(reply).not.toContain('link store offline..');
   });
 });

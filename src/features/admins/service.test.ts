@@ -503,11 +503,13 @@ describe('AdminService onboarding identity linking', () => {
       findLinkByPlayFab: () => Promise.reject(new Error('link store offline')),
     };
     const failingLinkService = createPlayerLinkService({ store: failingStore });
+    const warn = vi.fn<(payload: unknown, message: string) => void>();
     const service = new AdminService({
       manager,
       rosterStore,
       activityStore,
       linkService: failingLinkService,
+      logger: { warn } as unknown as Logger,
     });
 
     const result = await service.addAdmin('eu_1', {
@@ -527,6 +529,15 @@ describe('AdminService onboarding identity linking', () => {
       throw new Error('expected LINK_FAILED outcome');
     }
     expect(result.identityLink.error).toContain('link store offline');
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ playFabId: PLAYFAB, discordId: DISCORD_ID }),
+      'Onboarding identity link failed',
+    );
+    const payload = warn.mock.calls[0]?.[0];
+    if (typeof payload !== 'object' || payload === null || !('err' in payload)) {
+      throw new Error('expected logger payload with err');
+    }
+    expect(payload.err).toBeInstanceOf(Error);
     const roster = await rosterStore.findByServer('eu_1');
     expect(roster).toHaveLength(1);
     expect(roster[0]?.discordId).toBeUndefined();
@@ -660,6 +671,22 @@ describe('AdminService onboarding identity linking', () => {
     });
     expect(await linkService.findByPlayFab(PLAYFAB)).toBeNull();
     bindSpy.mockRestore();
+  });
+
+  it('never binds an identity on remove mutations even when a discordId is supplied', async () => {
+    const { linkService, service } = setup();
+    const bindSpy = vi.spyOn(linkService, 'bindAdmin');
+    await service.removeAdmin('eu_1', {
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+    await service.removeGlobalAdmin({
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+    expect(bindSpy).not.toHaveBeenCalled();
   });
 
   it('does not bind a global identity when every server rejects the admin', async () => {

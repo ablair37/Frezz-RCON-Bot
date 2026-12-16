@@ -169,6 +169,8 @@ async function mapWithConcurrency<T, R>(
  *   cache or affects another server's result.
  * - Persists the durable roster only when RCON succeeded (attempting an inverse RCON command
  *   if the roster write fails), and keeps Discord/PlayFab identity fields separate.
+ * - Binds optional onboarding Discord identities through the canonical link service and reports
+ *   conflicts without force-replacing existing links.
  */
 export class AdminService {
   readonly manager: AdminManagerPort;
@@ -329,6 +331,9 @@ export class AdminService {
           discordId,
           ...(discordUsername !== undefined ? { discordUsername } : {}),
           linkedBy: 'onboarding',
+          ...(normalized.actor?.discordId !== undefined
+            ? { linkedByDiscordId: normalized.actor.discordId }
+            : {}),
         });
         result = {
           ok: true,
@@ -357,6 +362,10 @@ export class AdminService {
             error: `Discord user ${discordId} is already linked to another PlayFab ID; existing link preserved`,
           };
         } else {
+          this.logger?.warn(
+            { err: error, playFabId, discordId },
+            'Onboarding identity link failed',
+          );
           result = {
             ok: false,
             playFabId,
