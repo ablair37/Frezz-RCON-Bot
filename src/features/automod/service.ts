@@ -119,12 +119,9 @@ export interface AutoModServiceOptions {
 const FAILURE_RE =
   /\b(unknown\s+command|invalid|failed|failure|error|not\s+connected|denied|not\s+found|no\s+such|no\s+player)\b/i;
 
-function isFailureReply(reply: string): boolean {
-  const trimmed = reply.replace(/\0+$/g, '').trim();
-  return (
-    trimmed.length > 0 && !/processed\s+successfully/i.test(trimmed) && FAILURE_RE.test(trimmed)
-  );
-}
+// Mordhau may leave say unacknowledged or echo the message. Punishments require a status line.
+const PUNISHMENT_ACK =
+  /^(?:ok|(?:(?:command|kick|mute|ban)(?: request)? )?(?:processed successfully|succeeded))[.!]?$/i;
 
 /** Alert outcome for a global fan-out: all, some or none of the attempted servers succeeded. */
 function globalOutcome(result: ApplyGlobalResult): { outcome: AutoModOutcome; detail: string } {
@@ -526,9 +523,14 @@ export class AutoModService {
       if (!(error instanceof RconTimeoutError)) cancelEcho?.();
       return { outcome: 'failed', detail: error instanceof Error ? error.message : String(error) };
     }
-    if (isFailureReply(reply)) {
+    const response = reply.replace(/\0+$/g, '').trim();
+    const status = response.split(/\r?\n/, 1)[0]?.trim() ?? '';
+    const accepted = type
+      ? PUNISHMENT_ACK.test(status)
+      : !FAILURE_RE.test(response) || /processed\s+successfully/i.test(response);
+    if (!accepted) {
       cancelEcho?.();
-      return { outcome: 'failed', detail: reply.replace(/\0+$/g, '').trim().slice(0, 300) };
+      return { outcome: 'failed', detail: response.slice(0, 300) || 'Empty RCON acknowledgment.' };
     }
 
     if (type) {

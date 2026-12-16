@@ -208,7 +208,8 @@ function setup(
     send: (serverId: string, command: string) => {
       sent.push({ serverId, command });
       if (opts.sendError) return Promise.reject(opts.sendError);
-      return Promise.resolve(opts.reply ?? '');
+      const ack = command.startsWith('say ') ? '' : 'Command processed successfully.';
+      return Promise.resolve(opts.reply ?? ack);
     },
   }) as unknown as AutoModManager;
   const service = new AutoModService({
@@ -468,6 +469,39 @@ describe('AutoModService', () => {
     });
   });
 
+  it.each([
+    '',
+    'Not authenticated',
+    'Command not processed successfully.',
+    'Unknown response',
+    'Permission denied\nCommand processed successfully.',
+  ])('does not record a punishment for an unconfirmed reply %j', async (reply) => {
+    const t = setup({ reply });
+    await t.service.start();
+    for (let i = 0; i < 4; i += 1) t.chat('badword');
+    await t.service.flush();
+
+    expect(t.sent.map(({ command }) => command.split(' ')[0])).toEqual([
+      'say',
+      'mute',
+      'kick',
+      'ban',
+    ]);
+    expect(t.alerts.slice(1).map(({ outcome }) => outcome)).toEqual(['failed', 'failed', 'failed']);
+    expect(t.records).toEqual([]);
+    await t.service.stop();
+  });
+
+  it('accepts a kick success status terminated by a protocol NUL', async () => {
+    const t = setup({ reply: 'Kick succeeded.\0' });
+    await t.service.start();
+    t.login('xX_badword_Xx');
+    await t.service.flush();
+    expect(t.alerts[0]).toMatchObject({ action: 'kick', outcome: 'applied' });
+    expect(t.records.map(({ type }) => type)).toEqual(['kick']);
+    await t.service.stop();
+  });
+
   it('alerts without acting when the infraction count cannot be read', async () => {
     const t = setup();
     t.infractions.failCount = true;
@@ -529,6 +563,8 @@ describe('AutoModService', () => {
   it('cancels the expected echo when the RCON command definitively fails', async () => {
     for (const failure of [
       { reply: 'Player not found' },
+      { reply: 'Not authenticated' },
+      { reply: '' },
       { sendError: new RconDisconnectedError() },
     ]) {
       const { store, punishments } = realPunishments();
