@@ -2022,6 +2022,54 @@ describe('ServerManager', () => {
     await manager.stop();
   });
 
+  it('still raises the stale-admin alert when the connection flaps faster than the failure threshold', async () => {
+    const staleEvents: ServerAdminListStaleEvent[] = [];
+    const clients = new Map<string, FakeRconClient>();
+    let adminlistReply = `${PLAYFAB_ADMIN_1}\n`;
+    const manager = new ServerManager({
+      servers: [makeServerConfig({ id: 'eu_1', name: 'EU #1' })],
+      refreshIntervalMs: 30_000,
+      adminRefreshRetryMs: 5_000,
+      adminStaleAlertFailures: 3,
+      adminStaleAlertAfterMs: 60_000,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts, (cmd) => {
+          if (cmd.startsWith('listen ')) return 'Listening';
+          if (cmd === 'alive') return 'Alive';
+          if (cmd === 'info') return 'Map: Contraband';
+          if (cmd === 'playerlist') return '';
+          if (cmd === 'adminlist') return adminlistReply;
+          return 'OK';
+        });
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+    manager.on('adminListStale', (evt) => staleEvents.push(evt));
+    await manager.start();
+    await flushMicrotasks();
+    const fake = clients.get('eu_1')!;
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(true);
+
+    // Every adminlist fails; the socket drops 6 s into each connection (before the 3rd
+    // failure) and re-authenticates 1 s later. Connected time alone passes 60 s.
+    adminlistReply = 'Error: not authenticated';
+    await manager.refreshServer('eu_1');
+    for (let cycle = 0; cycle < 40; cycle += 1) {
+      await vi.advanceTimersByTimeAsync(6_000);
+      fake.simulateDisconnect('socket closed');
+      await flushMicrotasks();
+      await vi.advanceTimersByTimeAsync(1_000);
+      fake.simulateAuthenticated();
+      await flushMicrotasks();
+    }
+
+    expect(manager.getServerState('eu_1')?.adminsKnown).toBe(false);
+    expect(staleEvents).toHaveLength(1);
+
+    await manager.stop();
+  });
+
   it('reconciles AdminActivityTracker sessions when adminlist recovers unchanged after an admin logs in during unknown state', async () => {
     const clients = new Map<string, FakeRconClient>();
     let adminlistReply = 'Error: not authenticated';

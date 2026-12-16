@@ -95,6 +95,9 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
   private adminListFailureCount = 0;
   private adminListStaleSince: Date | null = null;
   private adminListStaleAlertSent = false;
+  /** Disconnected time inside the current stale episode; it does not count toward the alert. */
+  private adminListStaleDowntimeMs = 0;
+  private adminListStaleDownSinceMs: number | null = null;
   private lastAdminErrorMessage: string | null = null;
   private lastAdminErrorLogAtMs: number | null = null;
   private suppressedAdminErrorLogs = 0;
@@ -419,6 +422,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
 
     const now = new Date(this.timers.now());
     this.lastConnectedAt = now;
+    this.resumeAdminStaleClock(now.getTime());
 
     // Cancel pending down alert and emit serverUp if a down alert was previously dispatched.
     const previousDownSince = this.downSince;
@@ -476,6 +480,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     const wasConnected = this.connected;
     this.connected = false;
     this.lastDisconnectedAt = new Date(this.timers.now());
+    this.pauseAdminStaleClock(this.lastDisconnectedAt.getTime());
     // Do not report stale pre-disconnect players as online; emit nothing here and let
     // consumers treat disconnected state / stateChange as everyone having left.
     this.players.clear();
@@ -917,13 +922,14 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     this.resetAdminConnectionTracking();
     this.adminListStaleSince = null;
     this.adminListStaleAlertSent = false;
+    this.adminListStaleDowntimeMs = 0;
+    this.adminListStaleDownSinceMs = null;
   }
 
   /**
-   * Per-connection reset for disconnect/re-auth. An alerted stale episode (`adminListStaleSince`,
+   * Per-connection reset for disconnect/re-auth. The stale episode (`adminListStaleSince`,
    * `adminListStaleAlertSent`) survives, so the first good refresh on the new connection sends
-   * the recovered notice and a flapping server does not ping again for the same episode. An
-   * un-alerted episode restarts, so downtime does not count toward the stale alert.
+   * the recovered notice and a flapping server does not ping again for the same episode.
    */
   private resetAdminConnectionTracking(): void {
     this.pendingEmptyAdminConfirmation = false;
@@ -931,7 +937,19 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     this.lastAdminErrorMessage = null;
     this.lastAdminErrorLogAtMs = null;
     this.suppressedAdminErrorLogs = 0;
-    if (!this.adminListStaleAlertSent) this.adminListStaleSince = null;
+  }
+
+  /** Stops the stale episode's alert clock while disconnected (`serverDown` covers outages). */
+  private pauseAdminStaleClock(nowMs: number): void {
+    if (this.adminListStaleSince !== null && this.adminListStaleDownSinceMs === null) {
+      this.adminListStaleDownSinceMs = nowMs;
+    }
+  }
+
+  private resumeAdminStaleClock(nowMs: number): void {
+    if (this.adminListStaleDownSinceMs === null) return;
+    this.adminListStaleDowntimeMs += Math.max(0, nowMs - this.adminListStaleDownSinceMs);
+    this.adminListStaleDownSinceMs = null;
   }
 
   private reportAdminListError(error: Error, nowMs: number): void {
@@ -975,7 +993,8 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
       this.adminListFailureCount >= this.adminStaleAlertFailures;
     const hitElapsed =
       this.adminStaleAlertAfterMs > 0 &&
-      nowMs - this.adminListStaleSince.getTime() >= this.adminStaleAlertAfterMs;
+      nowMs - this.adminListStaleSince.getTime() - this.adminListStaleDowntimeMs >=
+        this.adminStaleAlertAfterMs;
     if (!hitCount && !hitElapsed) {
       return;
     }
