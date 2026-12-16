@@ -920,9 +920,10 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
   }
 
   /**
-   * Per-connection reset for disconnect/re-auth. The stale episode (`adminListStaleSince`,
+   * Per-connection reset for disconnect/re-auth. An alerted stale episode (`adminListStaleSince`,
    * `adminListStaleAlertSent`) survives, so the first good refresh on the new connection sends
-   * the recovered notice and a flapping server does not ping again for the same episode.
+   * the recovered notice and a flapping server does not ping again for the same episode. An
+   * un-alerted episode restarts, so downtime does not count toward the stale alert.
    */
   private resetAdminConnectionTracking(): void {
     this.pendingEmptyAdminConfirmation = false;
@@ -930,6 +931,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     this.lastAdminErrorMessage = null;
     this.lastAdminErrorLogAtMs = null;
     this.suppressedAdminErrorLogs = 0;
+    if (!this.adminListStaleAlertSent) this.adminListStaleSince = null;
   }
 
   private reportAdminListError(error: Error, nowMs: number): void {
