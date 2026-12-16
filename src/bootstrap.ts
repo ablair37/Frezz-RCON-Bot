@@ -86,6 +86,7 @@ import {
 export function createRuntimeServices(config: AppConfig, logger: Logger) {
   const pending = new Set<Promise<unknown>>();
   let acceptingCommands = false;
+  let teleportReady = false;
   const manager = new ServerManager({
     servers: config.servers,
     discordRoles: config.discord.roles,
@@ -468,6 +469,21 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     teleport,
     warns,
     automod,
+    async initializeTeleport() {
+      try {
+        await teleportStore.initialize();
+        teleportReady = true;
+        setDefaultTeleportService(teleport);
+      } catch (error) {
+        teleportReady = false;
+        teleport.disable();
+        setDefaultTeleportService(undefined);
+        logger.error(
+          { err: error },
+          'Teleport store initialization failed; disabling teleport features so startup can continue',
+        );
+      }
+    },
     async initializeEscalations() {
       if (handleEscalation) await EscalationModel.createIndexes();
     },
@@ -477,7 +493,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     installHooks() {
       acceptingCommands = true;
-      setDefaultTeleportService(teleport);
+      if (teleportReady) setDefaultTeleportService(teleport);
       setDefaultInfoServerManager(manager);
       setDefaultRconServerManager(manager);
       setDefaultAdminService(admins);
@@ -507,7 +523,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       };
     },
     attach() {
-      const detachTeleport = teleport.attach(manager);
+      const detachTeleport = teleportReady ? teleport.attach(manager) : () => undefined;
       const detachRouter = router.attach(manager);
       const detachKillstreaks = killstreaks.attach(manager);
       manager.on('punishment', onPunishment);
@@ -579,7 +595,7 @@ export function createApplication(
       cleanup.push({ name: 'discord', stop: () => runtime.discord.stop() });
       cleanup.push({ name: 'command hooks', stop: runtime.installHooks() });
       await runtime.policyStore.initialize();
-      await runtime.teleportStore.initialize();
+      await runtime.initializeTeleport();
       checkRunning();
       await runtime.initializeEscalations();
       checkRunning();

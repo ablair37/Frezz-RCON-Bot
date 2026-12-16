@@ -587,4 +587,30 @@ describe('teleport review regressions', () => {
       TeleportModel.updateOne({ nameKey: 'tower' }, { $set: { aliases: ['Arena'] } }),
     ).rejects.toThrow('both name and aliases');
   });
+
+  it('shares one in-flight map refresh across concurrent getCurrentMap callers', async () => {
+    const manager = new FakeTeleportManager();
+    manager.states.set('eu_1', { connected: true, map: null, players: new Map() });
+    let infoCalls = 0;
+    let release!: (value: string) => void;
+    manager.sendHandler = () => {
+      infoCalls += 1;
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    };
+    const service = new TeleportService({ store: new MemoryTeleportStore(), manager });
+    const first = service.getCurrentMap('eu_1');
+    const second = service.getCurrentMap('eu_1');
+    expect(infoCalls).toBe(1);
+    release('Map: Grad');
+    expect(await Promise.all([first, second])).toEqual(['Grad', 'Grad']);
+  });
+
+  it('rejects 17-digit Discord snowflakes and out-of-range SteamID64s in normalizePlayFabId', () => {
+    expect(normalizePlayFabId('76561198012345678')).toBe('76561198012345678');
+    for (const invalid of ['10000000000000001', '76560000000000000', '76569999999999999']) {
+      expect(() => normalizePlayFabId(invalid)).toThrow(TeleportValidationError);
+    }
+  });
 });

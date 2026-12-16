@@ -74,12 +74,18 @@ export class TeleportService {
   private readonly trackedMaps = new Map<string, string>();
   private readonly staleServers = new Set<string>();
   private readonly mapRevisions = new Map<string, number>();
+  private readonly refreshInFlight = new Map<
+    string,
+    { revision: number; promise: Promise<string | null> }
+  >();
+  private disabled = false;
 
   private invalidateMap(serverId: string): number {
     const revision = (this.mapRevisions.get(serverId) ?? 0) + 1;
     this.mapRevisions.set(serverId, revision);
     this.trackedMaps.delete(serverId);
     this.staleServers.add(serverId);
+    this.refreshInFlight.delete(serverId);
     return revision;
   }
 
@@ -102,9 +108,38 @@ export class TeleportService {
     return this.serversConfigured;
   }
 
-  /** Returns true when `serverId` is configured with `teleportSystem: true`. */
+  /** Disables teleport execution when startup initialization fails so the rest of the bot can run. */
+  disable(): void {
+    this.disabled = true;
+    for (const serverId of this.mapRevisions.keys()) {
+      this.invalidateMap(serverId);
+    }
+  }
+
+  /** Whether this service has been disabled (e.g. due to failed DB initialization). */
+  isDisabled(): boolean {
+    return this.disabled;
+  }
+
+  /** Returns true when `serverId` is configured with `teleportSystem: true` and the service is active. */
   isEnabledOnServer(serverId: string): boolean {
+    if (this.disabled) {
+      return false;
+    }
     return this.serverFlags.get(serverId) === true;
+  }
+
+  /** Current map-cache revision for `serverId`; increments on every invalidation/refresh. */
+  getMapRevision(serverId: string): number {
+    return this.mapRevisions.get(serverId) ?? 0;
+  }
+
+  /** Currently cached fresh map for `serverId`, or `null` if unknown/stale. */
+  getCachedMap(serverId: string): string | null {
+    if (this.staleServers.has(serverId)) {
+      return null;
+    }
+    return this.trackedMaps.get(serverId) ?? null;
   }
 
   /** Server IDs with `teleportSystem: true`. */
@@ -170,35 +205,49 @@ export class TeleportService {
    * Refreshes the current map directly from a successful RCON `info` response.
    * Never caches failures: on error or missing map, clears the cached map and returns `null`.
    */
-  async refreshCurrentMap(
+  refreshCurrentMap(
     serverId: string,
     manager: TeleportServerManager | undefined = this.manager,
   ): Promise<string | null> {
     const revision = this.invalidateMap(serverId);
-    if (!manager || manager.getServerState(serverId)?.connected === false) return null;
-    try {
-      // refreshServer absorbs query failures and can retain an old map. Only a
-      // successful info response from this connection establishes freshness.
-      const infoRaw = await manager.send(serverId, 'info');
-      if (
-        this.mapRevisions.get(serverId) !== revision ||
-        manager.getServerState(serverId)?.connected === false
-      )
-        return null;
-      const map = parseServerInfo(infoRaw).map?.trim();
-      if (map) {
-        this.trackedMaps.set(serverId, map);
-        this.staleServers.delete(serverId);
-        return map;
-      }
-    } catch (error) {
-      this.logger?.warn({ err: error, serverId }, 'Failed to query current map via RCON');
+    if (!manager || manager.getServerState(serverId)?.connected === false) {
+      return Promise.resolve(null);
     }
-    return null;
+
+    const promise = (async (): Promise<string | null> => {
+      try {
+        // refreshServer absorbs query failures and can retain an old map. Only a
+        // successful info response from this connection establishes freshness.
+        const infoRaw = await manager.send(serverId, 'info');
+        if (
+          this.mapRevisions.get(serverId) !== revision ||
+          manager.getServerState(serverId)?.connected === false
+        ) {
+          return null;
+        }
+        const map = parseServerInfo(infoRaw).map?.trim();
+        if (map) {
+          this.trackedMaps.set(serverId, map);
+          this.staleServers.delete(serverId);
+          return map;
+        }
+      } catch (error) {
+        this.logger?.warn({ err: error, serverId }, 'Failed to query current map via RCON');
+      } finally {
+        if (this.refreshInFlight.get(serverId)?.revision === revision) {
+          this.refreshInFlight.delete(serverId);
+        }
+      }
+      return null;
+    })();
+
+    this.refreshInFlight.set(serverId, { revision, promise });
+    return promise;
   }
 
   /**
    * Returns the server's current map, refreshing on demand if stale or unknown.
+   * Concurrent lookups share one in-flight refresh per server.
    * Returns `null` when disconnected or when the map cannot be determined.
    */
   async getCurrentMap(serverId: string): Promise<string | null> {
@@ -208,8 +257,7 @@ export class TeleportService {
 
     const state = this.manager.getServerState(serverId);
     if (state && !state.connected) {
-      this.trackedMaps.delete(serverId);
-      this.staleServers.add(serverId);
+      this.invalidateMap(serverId);
       return null;
     }
 
@@ -218,6 +266,11 @@ export class TeleportService {
       if (cached) {
         return cached;
       }
+    }
+
+    const inFlight = this.refreshInFlight.get(serverId);
+    if (inFlight && inFlight.revision === this.mapRevisions.get(serverId)) {
+      return inFlight.promise;
     }
 
     return this.refreshCurrentMap(serverId);
@@ -294,6 +347,9 @@ export class TeleportService {
     playFabId: string,
     coords: Coordinates,
   ): Promise<TeleportExecutionResult> {
+    if (this.disabled) {
+      throw new TeleportDisabledError('Teleport system is currently unavailable.');
+    }
     if (!this.isEnabledOnServer(serverId)) {
       throw new TeleportDisabledError(`Teleport system is disabled on server "${serverId}".`);
     }

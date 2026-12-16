@@ -150,13 +150,26 @@ export function formatCoordinates(coords: Coordinates): string {
   return `X=${formatCoordinate(coords.x)}, Y=${formatCoordinate(coords.y)}, Z=${formatCoordinate(coords.z)}`;
 }
 
-/** Validates a PlayFab ID or legacy 17-digit Steam64 ID, rejecting other snowflakes. */
+/** Valid SteamID64 range for public individual desktop accounts (`0x0110000100000000`..`0x01100001FFFFFFFF`). */
+const STEAM_ID64_MIN = 76561197960265728n;
+const STEAM_ID64_MAX = 76561202255233023n;
+const STEAM_ID64_RE = /^7656\d{13}$/;
+
+function isValidSteamId64(value: string): boolean {
+  if (!STEAM_ID64_RE.test(value)) {
+    return false;
+  }
+  const numeric = BigInt(value);
+  return numeric >= STEAM_ID64_MIN && numeric <= STEAM_ID64_MAX;
+}
+
+/** Validates a PlayFab ID or individual SteamID64, rejecting Discord snowflakes and out-of-range IDs. */
 export function normalizePlayFabId(raw: string): string {
   if (typeof raw !== 'string') {
     throw new TeleportValidationError('PlayFab ID must be a string.');
   }
   const trimmed = raw.trim();
-  if (/^\d{17}$/.test(trimmed)) return trimmed;
+  if (isValidSteamId64(trimmed)) return trimmed;
   if (isValidDiscordId(trimmed)) {
     throw new TeleportValidationError('Discord IDs cannot be used as PlayFab IDs.');
   }

@@ -333,4 +333,86 @@ describe('teleport review regressions', () => {
     expect(teleportsFrom(manager)).toHaveLength(4);
     expect(teleportsFrom(manager).filter((cmd) => cmd.includes(steam))).toHaveLength(3);
   });
+
+  it('rejects invalid 17-digit IDs for self, target, and tpwith', async () => {
+    const { manager, router } = setupHarness();
+    const invalidIds = ['10000000000000001', '76560000000000000', '76569999999999999'];
+    for (const badId of invalidIds) {
+      manager.players.set('eu_1', [
+        makeOnlinePlayer(PF_ADMIN, 'AdminBob'),
+        makeOnlinePlayer(badId, 'BadTarget'),
+      ]);
+      await router.handleChat('eu_1', chatLine(badId, 'BadSelf', '!tp 1 2 3'));
+      await router.handleChat('eu_1', chatLine(PF_ADMIN, 'AdminBob', `!tp BadTarget 1 2 3`));
+      await router.handleChat('eu_1', chatLine(PF_ADMIN, 'AdminBob', `!tpwith BadTarget 1 2 3`));
+    }
+    expect(teleportsFrom(manager)).toHaveLength(0);
+  });
+
+  it('aborts teleport without sending stale coordinates if the map changes mid-command', async () => {
+    const { store, manager, service, router } = setupHarness();
+    await store.create(
+      { map: 'Contraband', name: 'Spawn', coordinates: { x: 1, y: 2, z: 3 } },
+      FIXED_NOW,
+    );
+    await store.create(
+      { map: 'Grad', name: 'Spawn', coordinates: { x: 99, y: 88, z: 77 } },
+      FIXED_NOW,
+    );
+
+    const origList = store.listByMap.bind(store);
+    let releaseLookup!: () => void;
+    const lookupStarted = new Promise<void>((resolve) => {
+      store.listByMap = async (map) => {
+        resolve();
+        await new Promise<void>((done) => {
+          releaseLookup = done;
+        });
+        return origList(map);
+      };
+    });
+
+    const pendingTp = router.handleChat('eu_1', chatLine(PF_PLAYER, 'Sir Knight', '!tp Spawn'));
+    await lookupStarted;
+    manager.states.set('eu_1', { connected: true, map: 'Grad', players: new Map() });
+    manager.emit('matchstate', {
+      serverId: 'eu_1',
+      serverName: 'EU #1',
+      event: {
+        type: 'match_state',
+        raw: 'MatchState: Leaving map',
+        rawState: 'Leaving map',
+        state: 'leaving_map',
+      },
+      previousState: 'in_progress',
+    });
+    releaseLookup();
+    await pendingTp;
+
+    expect(teleportsFrom(manager)).toHaveLength(0);
+    expect(saysFrom(manager).at(-1)).toContain('Map changed');
+    expect(service.getCachedMap('eu_1')).toBeNull();
+  });
+
+  it('treats ambiguous player-prefix splits as competing candidates rather than silently picking another split', async () => {
+    const { store, manager, router } = setupHarness();
+    manager.players.set('eu_1', [
+      makeOnlinePlayer(PF_ADMIN, 'AdminBob'),
+      makeOnlinePlayer(PF_PLAYER, 'Bob'),
+      makeOnlinePlayer(PF_PLAYER_2, 'Bob North1'),
+      makeOnlinePlayer(PF_PLAYER_3, 'Bob North2'),
+    ]);
+    await store.create(
+      { map: 'Contraband', name: 'North Gate', coordinates: { x: 1, y: 2, z: 3 } },
+      FIXED_NOW,
+    );
+    await store.create(
+      { map: 'Contraband', name: 'Gate', coordinates: { x: 4, y: 5, z: 6 } },
+      FIXED_NOW,
+    );
+
+    await router.handleChat('eu_1', chatLine(PF_ADMIN, 'AdminBob', '!tp Bob North Gate'));
+    expect(teleportsFrom(manager)).toHaveLength(0);
+    expect(saysFrom(manager).at(-1)).toContain('Ambiguous player and location');
+  });
 });

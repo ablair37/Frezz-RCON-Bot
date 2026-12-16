@@ -93,17 +93,27 @@ function findBestPlayerLocationSplit(
     return null;
   }
 
-  const distinct = new Set(
-    matches.flatMap((match) =>
-      match.resolution.kind === 'found'
-        ? [JSON.stringify([match.resolution.player.playFabId, match.location.nameKey])]
-        : [],
-    ),
+  const plausible = matches.filter(
+    (match) => match.resolution.kind === 'found' || match.resolution.kind === 'ambiguous',
   );
-  if (distinct.size > 1) {
-    throw new TeleportValidationError(
-      'Ambiguous player and location. Quote the player or location, or use an exact player ID.',
-    );
+  if (plausible.length > 1) {
+    const distinctOutcomes = new Set<string>();
+    for (const match of plausible) {
+      if (match.resolution.kind === 'found') {
+        distinctOutcomes.add(
+          JSON.stringify([match.resolution.player.playFabId, match.location.nameKey]),
+        );
+      } else if (match.resolution.kind === 'ambiguous') {
+        for (const candidate of match.resolution.candidates) {
+          distinctOutcomes.add(JSON.stringify([candidate.playFabId, match.location.nameKey]));
+        }
+      }
+    }
+    if (distinctOutcomes.size > 1) {
+      throw new TeleportValidationError(
+        'Ambiguous player and location. Quote the player or location, or use an exact player ID.',
+      );
+    }
   }
 
   matches.sort(
@@ -194,6 +204,10 @@ export function createTpCommand(service?: TeleportService): InGameCommandDefinit
         await ctx.reply('Teleport service is not available.');
         return;
       }
+      if (service.isDisabled()) {
+        await ctx.reply('Teleport system is currently unavailable.');
+        return;
+      }
       if (!service.isEnabledOnServer(ctx.serverId)) {
         await ctx.reply('Teleport system is not enabled on this server.');
         return;
@@ -251,8 +265,16 @@ export function createTpCommand(service?: TeleportService): InGameCommandDefinit
           await ctx.reply('Current map is unknown; try again in a moment.');
           return;
         }
+        const mapRevision = service.getMapRevision(ctx.serverId);
 
         const locations = await service.listLocations(currentMap);
+        if (
+          service.getMapRevision(ctx.serverId) !== mapRevision ||
+          service.getCachedMap(ctx.serverId) !== currentMap
+        ) {
+          await ctx.reply('Map changed while looking up that location; please try again.');
+          return;
+        }
         const directMatch = matchLocationInList(locations, ctx.args.join(' '));
         if (directMatch) {
           const result = await service.teleportPlayer(
@@ -334,6 +356,10 @@ export function createTpWithCommand(service?: TeleportService): InGameCommandDef
         await ctx.reply(NON_ADMIN_REPLY);
         return;
       }
+      if (service.isDisabled()) {
+        await ctx.reply('Teleport system is currently unavailable.');
+        return;
+      }
       if (!service.isEnabledOnServer(ctx.serverId)) {
         await ctx.reply('Teleport system is not enabled on this server.');
         return;
@@ -386,8 +412,16 @@ export function createTpWithCommand(service?: TeleportService): InGameCommandDef
           await ctx.reply('Current map is unknown; try again in a moment.');
           return;
         }
+        const mapRevision = service.getMapRevision(ctx.serverId);
 
         const locations = await service.listLocations(currentMap);
+        if (
+          service.getMapRevision(ctx.serverId) !== mapRevision ||
+          service.getCachedMap(ctx.serverId) !== currentMap
+        ) {
+          await ctx.reply('Map changed while looking up that location; please try again.');
+          return;
+        }
         const split = findBestPlayerLocationSplit(service, ctx.serverId, ctx.args, locations);
         if (!split) {
           await ctx.reply(

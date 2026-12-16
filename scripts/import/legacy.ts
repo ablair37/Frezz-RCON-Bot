@@ -682,6 +682,8 @@ export function mapTeleportLocationsJson(
     mapsSource = raw;
   }
 
+  const claimedByMap = new Map<string, { names: Set<string>; keys: Set<string> }>();
+
   for (const [mapNameRaw, mapValue] of Object.entries(mapsSource)) {
     const mapName = mapNameRaw.trim();
     if (!mapName) {
@@ -708,6 +710,12 @@ export function mapTeleportLocationsJson(
     }
 
     const mapKey = mapName.toLowerCase();
+    let claimed = claimedByMap.get(mapKey);
+    if (!claimed) {
+      claimed = { names: new Set<string>(), keys: new Set<string>() };
+      claimedByMap.set(mapKey, claimed);
+    }
+
     for (const [locationNameRaw, locationValue] of Object.entries(locations)) {
       result.scanned += 1;
       const locationName = locationNameRaw.trim();
@@ -725,14 +733,28 @@ export function mapTeleportLocationsJson(
         continue;
       }
       const { aliases, aliasKeys } = normalizeAliases(locationValue.aliases);
+      const nameKey = locationName.toLowerCase();
+      const lookupKeys = [...new Set([nameKey, ...aliasKeys])];
+      if (claimed.names.has(nameKey)) {
+        markInvalid(result, 'duplicate_location_name');
+        continue;
+      }
+      if (lookupKeys.some((key) => claimed.keys.has(key))) {
+        markInvalid(result, 'duplicate_location_alias');
+        continue;
+      }
+      claimed.names.add(nameKey);
+      for (const key of lookupKeys) {
+        claimed.keys.add(key);
+      }
       result.records.push({
         map: mapName,
         mapKey,
         name: locationName,
-        nameKey: locationName.toLowerCase(),
+        nameKey,
         aliases,
         aliasKeys,
-        lookupKeys: [...new Set([locationName.toLowerCase(), ...aliasKeys])],
+        lookupKeys,
         coordinates,
         updatedAt,
       });
