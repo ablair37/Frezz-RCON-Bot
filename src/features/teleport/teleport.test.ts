@@ -550,9 +550,8 @@ describe('teleport review regressions', () => {
       ),
     );
     expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
-    expect(results.find((result) => result.status === 'rejected')).toMatchObject({
-      reason: expect.any(TeleportConflictError),
-    });
+    const rejected = results.find((result) => result.status === 'rejected');
+    expect(rejected?.reason).toBeInstanceOf(TeleportConflictError);
     expect(TeleportModel.schema.indexes()).toContainEqual([
       { mapKey: 1, lookupKeys: 1 },
       expect.objectContaining({ unique: true }),
