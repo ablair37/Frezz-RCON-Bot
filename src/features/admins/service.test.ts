@@ -1,10 +1,16 @@
-import { describe, expect, it, vi } from 'vitest';
+import type { Logger } from 'pino';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AdminService, isAdminCommandSuccessResponse } from './index.js';
 import {
   createInMemoryAdminActivityStore,
   createInMemoryAdminRosterStore,
 } from './fixtures/in-memory-stores.js';
-import type { AdminManagerPort, AdminRosterStore, AdminServerConnectionLike } from './types.js';
+import type {
+  AdminManagerPort,
+  AdminRosterStore,
+  AdminServerConnectionLike,
+  ServerAdminResult,
+} from './types.js';
 
 const PLAYFAB = '8DB047B901A3A6D0';
 const PLAYFAB_LOWER = '8db047b901a3a6d0';
@@ -78,7 +84,7 @@ class FakeManager implements AdminManagerPort {
   }
 }
 
-function setup(options?: { now?: () => Date }) {
+function setup(options?: { now?: () => Date; persistenceTimeoutMs?: number; logger?: Logger }) {
   const manager = new FakeManager();
   manager.addServer(new FakeServer('eu_1', 'EU #1'));
   manager.addServer(new FakeServer('na_1', 'NA #1'));
@@ -89,6 +95,10 @@ function setup(options?: { now?: () => Date }) {
     rosterStore,
     activityStore,
     ...(options?.now ? { now: options.now } : {}),
+    ...(options?.persistenceTimeoutMs !== undefined
+      ? { persistenceTimeoutMs: options.persistenceTimeoutMs }
+      : {}),
+    ...(options?.logger ? { logger: options.logger } : {}),
   });
   return { manager, rosterStore, activityStore, service };
 }
@@ -510,7 +520,10 @@ describe('AdminService concurrent mutations', () => {
     expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
     expect(await h.rosterStore.findAll()).toHaveLength(1);
     expect(await h.activityStore.findOpenActivity()).toHaveLength(1);
-    expect(beforeRelease).toEqual([`send:eu_1:removeadmin ${PLAYFAB}`]);
+    expect(beforeRelease).toEqual([
+      `send:eu_1:removeadmin ${PLAYFAB}`,
+      `cache:eu_1:${PLAYFAB}:false`,
+    ]);
   });
 
   it.each(['persistence', 'compensation'] as const)(
@@ -659,5 +672,135 @@ describe('AdminService concurrent mutations', () => {
     expect(h.actual.get('eu_1')?.has(PLAYFAB)).toBe(true);
     expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
     expect(await h.rosterStore.findAll()).toHaveLength(1);
+  });
+});
+
+describe('AdminService persistence failures', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each(['add', 'remove'] as const)(
+    'bounds a stalled roster %s and returns a clear failure',
+    async (action) => {
+      vi.useFakeTimers();
+      const h = setup({ persistenceTimeoutMs: 25 });
+      if (action === 'remove') await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+      if (action === 'add')
+        vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(() => new Promise(() => {}));
+      else vi.spyOn(h.rosterStore, 'remove').mockImplementationOnce(() => new Promise(() => {}));
+      let result: ServerAdminResult | undefined;
+      const task = (
+        action === 'add'
+          ? h.service.addAdmin('eu_1', { playFabId: PLAYFAB })
+          : h.service.removeAdmin('eu_1', { playFabId: PLAYFAB })
+      ).then((value) => {
+        result = value;
+      });
+      await vi.advanceTimersByTimeAsync(26);
+      expect(result).toMatchObject({ ok: false, rolledBack: true });
+      expect(result?.error).toMatch(/timed out.*outcome.*unknown/i);
+      await task;
+      expect((await h.service.removeAdmin('eu_1', { playFabId: PLAYFAB })).ok).toBe(true);
+      expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+    },
+  );
+
+  it.each(['rejected', 'timeout', 'not-processed'] as const)(
+    'revokes access and alerts staff when removal persistence and rollback fail (%s)',
+    async (failure) => {
+      const error = vi.fn();
+      const h = setup({ logger: { error } as unknown as Logger });
+      await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+      let actualAdmin = true;
+      h.manager.getServer('eu_1')!.handler = (command) => {
+        if (command.startsWith('removeadmin')) {
+          actualAdmin = false;
+          return 'Removed admin';
+        }
+        if (failure === 'timeout') throw new Error('RCON timeout');
+        if (failure === 'not-processed') return 'Command not processed successfully';
+        return 'Command rejected';
+      };
+      vi.spyOn(h.rosterStore, 'remove').mockRejectedValueOnce(new Error('DB unavailable'));
+      const result = await h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+      expect(result).toMatchObject({ ok: false, rolledBack: false });
+      expect(actualAdmin).toBe(false);
+      expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+      expect(await h.rosterStore.findByServer('eu_1')).toHaveLength(1);
+      expect(result.error).toMatch(/database.*game.*disagree/i);
+      expect(error).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'admin_roster_persistence_failed',
+          serverId: 'eu_1',
+          playFabId: PLAYFAB,
+          rolledBack: false,
+        }),
+        expect.stringMatching(/database.*game.*disagree/i),
+      );
+    },
+  );
+
+  it('revokes access before a held roster write and restores it only after confirmed rollback', async () => {
+    const h = setup();
+    await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    let rejectWrite!: (error: Error) => void;
+    let enterWrite!: () => void;
+    const enteredWrite = new Promise<void>((resolve) => {
+      enterWrite = resolve;
+    });
+    vi.spyOn(h.rosterStore, 'remove').mockImplementationOnce(() => {
+      enterWrite();
+      return new Promise((_resolve, reject) => {
+        rejectWrite = reject;
+      });
+    });
+    let finishRollback!: (reply: string) => void;
+    h.manager.getServer('eu_1')!.handler = (command) =>
+      command.startsWith('removeadmin')
+        ? 'Removed admin'
+        : new Promise<string>((resolve) => {
+            finishRollback = resolve;
+          });
+    const removing = h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+    await enteredWrite;
+    const duringWrite = h.manager.isLiveAdmin('eu_1', PLAYFAB);
+    rejectWrite(new Error('DB unavailable'));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const duringRollback = h.manager.isLiveAdmin('eu_1', PLAYFAB);
+    finishRollback('Added admin');
+    expect(await removing).toMatchObject({ ok: false, rolledBack: true });
+    expect(duringWrite).toBe(false);
+    expect(duringRollback).toBe(false);
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
+  });
+
+  it('never grants cache permissions from a roster write that completes after timeout', async () => {
+    vi.useFakeTimers();
+    const h = setup({ persistenceTimeoutMs: 25 });
+    let finishWrite!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finishWrite = resolve;
+    });
+    const original = h.rosterStore.upsert.bind(h.rosterStore);
+    vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(async (record) => {
+      await gate;
+      return original(record);
+    });
+    let result: ServerAdminResult | undefined;
+    const adding = h.service.addAdmin('eu_1', { playFabId: PLAYFAB }).then((value) => {
+      result = value;
+    });
+    await vi.advanceTimersByTimeAsync(26);
+    const timedOut = result;
+    finishWrite();
+    await vi.advanceTimersByTimeAsync(0);
+    await adding;
+    expect(timedOut).toMatchObject({ ok: false, rolledBack: true });
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+    // The underlying store is not cancellable: the staff failure must explicitly warn about this.
+    expect(await h.rosterStore.findByServer('eu_1')).toHaveLength(1);
+    expect(timedOut?.error).toMatch(/outcome.*unknown/i);
   });
 });
