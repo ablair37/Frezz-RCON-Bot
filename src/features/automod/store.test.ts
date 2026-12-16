@@ -83,6 +83,12 @@ afterEach(() => {
 });
 
 describe('MongoWordListStore', () => {
+  it('treats a concurrent duplicate-key upsert as an existing word', async () => {
+    vi.spyOn(AutomodWordModel, 'updateOne').mockReturnValue({
+      exec: () => Promise.reject(Object.assign(new Error('duplicate'), { code: 11000 })),
+    } as never);
+    expect(await new MongoWordListStore().add('bad word')).toBe(false);
+  });
   function fakeWords() {
     const rows: Doc[] = [];
     vi.spyOn(AutomodWordModel, 'updateOne').mockImplementation(((

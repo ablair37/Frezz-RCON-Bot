@@ -1,3 +1,4 @@
+import { sanitizeRconFreeText } from '../rcon/text.js';
 import {
   LinkServiceError,
   defaultPlayerLinkService,
@@ -30,10 +31,7 @@ export interface InGameLinkCommandResult {
  * NUL-byte wire validation or inject control sequences / command separators.
  */
 function sanitizeRconText(value: string): string {
-  return value
-    .replace(/\p{Cc}+/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  return sanitizeRconFreeText(value, Number.MAX_SAFE_INTEGER);
 }
 
 function formatExpiryMinutes(ttlMs: number): string {

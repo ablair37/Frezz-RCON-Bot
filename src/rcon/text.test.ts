@@ -4,6 +4,10 @@ import { safeText, sanitizeRconText } from '../discord/commands/moderation/share
 import { safeWarnRconText } from '../features/warns/executor.js';
 
 describe('free-text boundaries', () => {
+  it('removes Unicode formatting controls and preserves complete code points at the limit', () => {
+    expect(sanitizeRconFreeText('name\u202E\u200B;quit', 100)).toBe('name quit');
+    expect(sanitizeRconFreeText('a'.repeat(9) + '😀z', 10)).toBe('a'.repeat(9) + '😀');
+  });
   it('removes command delimiters and controls consistently across callers', () => {
     const input = '  reason;quit|say "hello"\\next\n\0\u0085 end  ';
     for (const clean of [
