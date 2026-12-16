@@ -12,7 +12,9 @@ const keepAlive = setInterval(() => {}, 1000);
 const handlers = installProcessHandlers({
   logger: logging.logger,
   closeLogger: logging.close,
-  timeoutMs: mode === 'hang' ? 100 : 2000,
+  // Match production's 10s shutdown budget for non-hang modes so worker flush under CPU load
+  // cannot trip a synthetic fixture deadline; keep 100ms for the explicit hang test.
+  timeoutMs: mode === 'hang' ? 100 : 10_000,
   shutdownHandlers: [
     {
       name: 'fixture-service',
@@ -36,6 +38,14 @@ switch (mode) {
     break;
   case 'rejection':
   case 'string-rejection':
+    // Await the real unhandledRejection event instead of a fixed timer so CPU load cannot
+    // reorder the post-rejection proof ahead of the rejection handler's log entry.
+    process.once('unhandledRejection', () => {
+      setImmediate(() => {
+        logging.logger.info('Still running after rejection');
+        process.emit('SIGTERM');
+      });
+    });
     if (mode === 'rejection') {
       void Promise.reject(new Error('asynchronous fixture failure'));
     } else {
@@ -43,11 +53,6 @@ switch (mode) {
       // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
       void Promise.reject('non-Error fixture failure');
     }
-    // The process must survive the rejection; prove it, then stop normally.
-    setTimeout(() => {
-      logging.logger.info('Still running after rejection');
-      process.emit('SIGTERM');
-    }, 100);
     break;
   case 'hang':
     void handlers.shutdown('test');
