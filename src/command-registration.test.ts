@@ -34,6 +34,7 @@ const discordFactories: Record<string, string[]> = {
   createGlobalAddAdminCommand: ['globaladdadmin'],
   createGlobalRemoveAdminCommand: ['globalremoveadmin'],
   createLinkCommand: ['link'],
+  createProfileCommand: ['profile'],
   createKillstreaksCommand: ['killstreaks'],
   createWhitelistCommand: ['whitelist'],
   createWhitelistCommands: ['whitelist'],
