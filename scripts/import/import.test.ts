@@ -474,6 +474,7 @@ describe('legacy JSON importers', () => {
         nameKey: 'tower.top',
         aliases: ['Top.1', 'TOP.1'],
         aliasKeys: ['top.1'],
+        lookupKeys: ['tower.top', 'top.1'],
         coordinates: { x: 1.5, y: 2.5, z: -3 },
         updatedAt: FIXED_DATE,
       },
