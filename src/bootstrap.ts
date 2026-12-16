@@ -4,7 +4,9 @@ import {
   setDefaultTeleportService,
 } from './features/teleport/index.js';
 import { escapeDiscordText } from './features/moderation/report.js';
-import { escapeMarkdown } from 'discord.js';
+import { escapeMarkdown, MessageFlags } from 'discord.js';
+import { createEscalationHandler, createEscalationTransport } from './discord/components/index.js';
+import { EscalationModel } from './features/moderation/escalation-store.js';
 import type { Logger } from 'pino';
 import type { AppConfig } from './config/index.js';
 import { connectDatabase, disconnectDatabase, PlayerCacheModel } from './db/index.js';
@@ -33,6 +35,7 @@ import {
   createWarnReporter,
   setDefaultWarnCommandOptions,
 } from './features/warns/index.js';
+import { ActivityFeed, createMongoBanHistoryProvider } from './features/activity/index.js';
 import { AdminGuard, formatAdminGuardAlert } from './features/adminguard/index.js';
 import { AdminService, isAdminCommandSuccessResponse } from './features/admins/index.js';
 import { createPolicyNotifications } from './policy-notifications.js';
@@ -40,6 +43,9 @@ import { ChatRelay } from './features/chatlog/index.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
 import { KillstreakTracker } from './features/killstreaks/index.js';
 import {
+  createEscalationExecutor,
+  EscalationService,
+  MongoEscalationStore,
   MongoModerationStore,
   PunishmentService,
   ModerationPolicy,
@@ -85,7 +91,40 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     discordRoles: config.discord.roles,
     logger,
   });
+  const escalationConfig = {
+    ...config,
+    servers: config.servers.filter(
+      (server) =>
+        server.logChannels.escalation &&
+        server.logChannels.punishments &&
+        server.rcon.punishmentActor,
+    ),
+  };
+  const pendingEscalations = new Set<Promise<boolean>>();
+  let handleEscalation: ReturnType<typeof createEscalationHandler> | undefined;
   const discord = createDiscordBot({
+    async componentHandler(interaction) {
+      if (
+        (!interaction.isButton() && !interaction.isModalSubmit()) ||
+        !interaction.customId.startsWith('xesc:')
+      )
+        return false;
+      if (!acceptingCommands || !handleEscalation) {
+        await interaction.reply({
+          content: 'Ban escalation is currently unavailable.',
+          flags: MessageFlags.Ephemeral,
+          allowedMentions: { parse: [] },
+        });
+        return true;
+      }
+      const task = handleEscalation(interaction);
+      pendingEscalations.add(task);
+      try {
+        return await task;
+      } finally {
+        pendingEscalations.delete(task);
+      }
+    },
     config,
     logger,
     commands: commands.map((command) => ({
@@ -106,6 +145,8 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     cacheModel: PlayerCacheModel,
     logger,
   });
+  const transport = createEscalationTransport(escalationConfig, discord.client.rest);
+  const plainReport = createPunishmentReportSink(config, discord.client);
   const punishments = new PunishmentService({
     store: new MongoModerationStore(),
     playerLookup: playfab,
@@ -125,7 +166,17 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
           : null;
       },
     },
-    reportSink: createPunishmentReportSink(config, discord.client),
+    async reportSink(punishment, payload) {
+      try {
+        if (await transport.report(punishment, payload)) return true;
+      } catch (error) {
+        logger.warn(
+          { err: error, serverId: punishment.serverId },
+          'Escalation report failed; sending plain report',
+        );
+      }
+      return plainReport(punishment, payload);
+    },
     logger,
   });
   const guard = new AdminGuard({
@@ -194,6 +245,22 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     manager,
     logger,
   });
+  const feedServers = config.servers.filter(
+    (server) => server.logChannels.activity || server.logChannels.wanted,
+  );
+  const activityFeed = feedServers.length
+    ? new ActivityFeed({
+        config: { servers: feedServers },
+        manager,
+        logger,
+        banHistory: createMongoBanHistoryProvider(),
+        sink: async (post) => {
+          await sendChannelMessage(discord.client, post.channelId, {
+            content: post.content.slice(0, 2000),
+          });
+        },
+      })
+    : undefined;
   const relay = new ChatRelay({
     config,
     manager,
@@ -216,6 +283,11 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
   });
   const router = new InGameCommandRouter({ config, manager, logger });
   const policyStore = new MongoModerationPolicyStore();
+  async function getRoleIds(discordId: string) {
+    const guild = await discord.client.guilds.fetch(config.discord.guildId);
+    const member = await guild.members.fetch({ user: discordId, force: true });
+    return [...member.roles.cache.keys()];
+  }
   const policy = new ModerationPolicy({
     limits: config.banLimits,
     servers: config.servers,
@@ -223,11 +295,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     identities: defaultAdminIdentityService,
     store: policyStore,
     logger,
-    getRoleIds: async (discordId) => {
-      const guild = await discord.client.guilds.fetch(config.discord.guildId);
-      const member = await guild.members.fetch({ user: discordId, force: true });
-      return [...member.roles.cache.keys()];
-    },
+    getRoleIds,
     postAudit: createPolicyWebhookPoster((channelId) => resolveWebhook(channelId)),
   });
   const policyNotifications = createPolicyNotifications(policy, logger);
@@ -251,6 +319,27 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       return cancel;
     },
   };
+  if (escalationConfig.servers.length) {
+    const store = new MongoEscalationStore();
+    const service = new EscalationService({
+      config: escalationConfig,
+      store,
+      identities: defaultAdminIdentityService,
+      getRoleIds,
+      apply: createEscalationExecutor({
+        manager,
+        policy,
+        store,
+        punishments: {
+          recordPunishment: commandPunishments.recordPunishment,
+          registerCancellableExpectedEcho: commandPunishments.registerExpectedEcho,
+        },
+      }),
+      post: transport.post,
+      update: transport.update,
+    });
+    handleEscalation = createEscalationHandler(escalationConfig, service);
+  }
   const checkLimits = createPunishmentPolicyCheck(policy);
   const moderation: DefaultInGameCommandOptions['moderation'] = {
     config,
@@ -365,6 +454,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     guard,
     admins,
     whitelist,
+    activityFeed,
     killstreaks,
     relay,
     status,
@@ -378,8 +468,12 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     teleport,
     warns,
     automod,
-    stopCommandIntake() {
+    async initializeEscalations() {
+      if (handleEscalation) await EscalationModel.createIndexes();
+    },
+    async stopCommandIntake() {
       acceptingCommands = false;
+      await Promise.allSettled([...pendingEscalations]);
     },
     installHooks() {
       acceptingCommands = true;
@@ -463,7 +557,7 @@ export function createApplication(
     if (stopRequested) throw new Error('Application stopped during startup');
   }
   async function clean() {
-    services?.stopCommandIntake();
+    await services?.stopCommandIntake();
     const failures: unknown[] = [];
     while (cleanup.length) {
       const entry = cleanup.pop()!;
@@ -487,6 +581,8 @@ export function createApplication(
       await runtime.policyStore.initialize();
       await runtime.teleportStore.initialize();
       checkRunning();
+      await runtime.initializeEscalations();
+      checkRunning();
       await runtime.discord.start();
       checkRunning();
       cleanup.push({
@@ -506,6 +602,11 @@ export function createApplication(
       checkRunning();
       cleanup.push({ name: 'whitelist', stop: () => runtime.whitelist.stop() });
       runtime.whitelist.start();
+      if (runtime.activityFeed) {
+        const feed = runtime.activityFeed;
+        cleanup.push({ name: 'activity feed', stop: () => feed.stop() });
+        feed.start();
+      }
       cleanup.push({ name: 'event listeners', stop: runtime.attach() });
       cleanup.push({ name: 'RCON', stop: () => runtime.manager.stop() });
       await runtime.manager.start();

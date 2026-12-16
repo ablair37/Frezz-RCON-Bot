@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/unbound-method -- Methods are inspected as spies, never invoked unbound. */
-import { Client } from 'discord.js';
+import { Client, type Interaction, type ModalBuilder } from 'discord.js';
 import mongoose from 'mongoose';
 import { pino } from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,12 +13,18 @@ import { createDiscordBot } from './discord/client.js';
 import * as commandHooks from './discord/commands/index.js';
 import * as whitelistHooks from './features/whitelist/index.js';
 import { createAutoModCommand } from './features/automod/commands.js';
+import * as activity from './features/activity/index.js';
 import * as adminStores from './features/admins/stores.js';
 import { createInMemoryAdminActivityStore } from './features/admins/fixtures/in-memory-stores.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
 import { MongoWordListStore, MongoInfractionStore } from './features/automod/index.js';
 import { MongoWarnStore } from './features/warns/index.js';
-import { PunishmentService } from './features/moderation/index.js';
+import {
+  EscalationModel,
+  MongoEscalationStore,
+  type EscalationRequest,
+} from './features/moderation/escalation-store.js';
+import { MongoModerationStore, PunishmentService } from './features/moderation/index.js';
 import type { CommandContext } from './discord/commands/types.js';
 import { InGameCommandRouter } from './ingame/router.js';
 import {
@@ -332,6 +338,59 @@ describe('production composition with external I/O stubbed', () => {
     expect(send).not.toHaveBeenCalled();
     expect(reply).toHaveBeenLastCalledWith({ content: 'Limit reached', components: [] });
   });
+  it('routes joins and leaves to the configured activity and wanted channels', async () => {
+    const history = vi
+      .fn<activity.BanHistoryProvider>()
+      .mockResolvedValue({ totalBans: 3, recent: [] });
+    vi.spyOn(activity, 'createMongoBanHistoryProvider').mockReturnValue(history);
+    const { app, config } = setup();
+    const activityId = '100000000000000010';
+    const wantedId = '100000000000000011';
+    config.servers[0]!.logChannels = { activity: activityId, wanted: wantedId };
+    config.servers.push({ ...config.servers[0]!, id: 'silent', logChannels: {} });
+    await app.start();
+    const { manager, discord, activityFeed } = app.services!;
+    const send = vi.fn<(message: unknown) => Promise<void>>().mockResolvedValue(undefined);
+    const fetch = vi
+      .spyOn(discord.client.channels, 'fetch')
+      .mockResolvedValue({ isSendable: () => true, send } as never);
+    const id = 'AABBCCDDEEFF0011';
+    const player = { playFabId: id, name: 'Player', ping: null, team: null, joinedAt: new Date() };
+    const payload = {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      player,
+      event: {
+        type: 'login' as const,
+        action: 'in' as const,
+        playFabId: id,
+        name: player.name,
+        timestamp: null,
+        raw: '',
+      },
+    };
+    manager.emit('login', { ...payload, serverId: 'silent' });
+    manager.emit('login', payload);
+    manager.emit('logout', { ...payload, event: { ...payload.event, action: 'out' } });
+    await activityFeed!.flush();
+    expect(history.mock.calls).toEqual([[id]]);
+    expect(fetch.mock.calls.map(([channel]) => channel)).toEqual([
+      activityId,
+      wantedId,
+      activityId,
+      wantedId,
+    ]);
+    for (const [message] of send.mock.calls)
+      expect(message).toMatchObject({
+        content: expect.stringContaining('Player') as unknown,
+        allowedMentions: { parse: [] },
+      });
+    await app.stop();
+    manager.emit('login', payload);
+    await activityFeed!.flush();
+    expect(history).toHaveBeenCalledTimes(1);
+  });
+
   it('waits for initial RCON state before recovering a persisted online admin session', async () => {
     const id = '1122334455667788';
     const startedAt = new Date();
@@ -630,5 +689,219 @@ describe('production composition with external I/O stubbed', () => {
       '1122334455667788',
       'AABBCCDDEEFF0011',
     ]);
+  });
+});
+
+describe('ban escalation startup', () => {
+  const reports = '100000000000000010';
+  const reviews = '100000000000000011';
+  const role = '100000000000000012';
+  const moderator = '100000000000000013';
+  const reviewer = '100000000000000014';
+  const message = '100000000000000015';
+  const notification = '100000000000000016';
+  const banId = '123456789012345678901234';
+  const playerId = 'AABBCCDDEEFF0011';
+
+  function configure() {
+    const appSetup = setup();
+    const { config } = appSetup;
+    config.servers[0]!.logChannels = { punishments: reports, escalation: reviews };
+    config.servers[0]!.rcon.punishmentActor = { name: 'Verified RCON' };
+    config.discord.roles = [
+      { name: 'Heads', ids: [role], commands: ['ban'], receiveMentions: false },
+    ];
+    config.banLimits.overrides = [
+      {
+        role: 'Heads',
+        durationCap: true,
+        permanent: false,
+        bypassBanLimits: false,
+        perTargetWindow: false,
+        perAdminWindow: false,
+      },
+    ];
+    const indexes = vi.spyOn(EscalationModel, 'createIndexes').mockResolvedValue(undefined);
+    return { ...appSetup, indexes };
+  }
+
+  it('fails before Discord login if the escalation uniqueness index is unavailable', async () => {
+    const { app, indexes, discordStart } = configure();
+    indexes.mockRejectedValue(new Error('index failed'));
+    await expect(app.start()).rejects.toThrow('index failed');
+    expect(discordStart).not.toHaveBeenCalled();
+  });
+
+  it('disables escalation when the verified RCON actor is missing', async () => {
+    const { app, config, indexes } = configure();
+    delete config.servers[0]!.rcon.punishmentActor;
+    await app.start();
+    expect(indexes).not.toHaveBeenCalled();
+    const handler = vi.mocked(createDiscordBot).mock.calls.at(-1)![0].componentHandler!;
+    const reply = vi.fn().mockResolvedValue(undefined);
+    await handler({
+      isButton: () => true,
+      customId: 'xesc:req:' + banId,
+      reply,
+    } as unknown as Interaction);
+    expect(reply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: 'Ban escalation is currently unavailable.' }),
+    );
+  });
+
+  it('delivers an interactive report, checks fresh grants, and drains an approval before stopping RCON', async () => {
+    const { app, indexes, discordStart, config } = configure();
+    await app.start();
+    expect(indexes).toHaveBeenCalledBefore(discordStart);
+    const { discord, manager, policy, playfab, punishments } = app.services!;
+    const handler = vi.mocked(createDiscordBot).mock.calls.at(-1)![0].componentHandler!;
+    const post = vi.spyOn(discord.client.rest, 'post').mockResolvedValue({ id: notification });
+    vi.spyOn(discord.client.rest, 'get').mockResolvedValue({ embeds: [{}] });
+    const patch = vi.spyOn(discord.client.rest, 'patch').mockResolvedValue({});
+    const fetchMember = vi.fn().mockResolvedValue({ roles: { cache: new Map([[role, {}]]) } });
+    vi.spyOn(discord.client.guilds, 'fetch').mockResolvedValue({
+      members: { fetch: fetchMember },
+    } as never);
+    vi.spyOn(defaultAdminIdentityService, 'resolveIdentity').mockResolvedValue(null);
+    vi.spyOn(playfab, 'lookupPlayer').mockResolvedValue(null);
+    const moderationStore = MongoModerationStore.prototype;
+    vi.spyOn(moderationStore, 'persistPunishment').mockImplementation((input) =>
+      Promise.resolve({
+        inserted: true,
+        punishment: { ...input, id: banId },
+      }),
+    );
+    vi.spyOn(moderationStore, 'recordAdminAction').mockResolvedValue();
+    vi.spyOn(moderationStore, 'claimReport').mockResolvedValue(true);
+    vi.spyOn(moderationStore, 'queryPunishments').mockResolvedValue({ items: [], total: 0 });
+    const input = {
+      type: 'ban' as const,
+      serverId: 'eu_1',
+      durationMinutes: 30,
+      playerId,
+      playerName: 'Player',
+      admin: { source: 'discord' as const, name: 'Mod', discordId: moderator },
+    };
+    const plain = vi.fn().mockResolvedValue(undefined);
+    vi.spyOn(discord.client.channels, 'fetch').mockResolvedValue({
+      isSendable: () => true,
+      send: plain,
+    } as never);
+    post.mockRejectedValueOnce(new Error('Discord rejected interactive report'));
+    await punishments.recordPunishment(input);
+    await punishments.flush();
+    expect(plain).toHaveBeenCalledOnce();
+    const { punishment } = await punishments.recordPunishment(input);
+    await punishments.flush();
+    expect(plain).toHaveBeenCalledOnce();
+    const buttonId = 'xesc:req:' + banId;
+    expect(post).toHaveBeenCalledWith(
+      '/channels/' + reports + '/messages',
+      expect.objectContaining({
+        body: expect.objectContaining({
+          components: [{ type: 1, components: [expect.objectContaining({ custom_id: buttonId })] }],
+        }) as unknown,
+      }),
+    );
+    const store = MongoEscalationStore.prototype;
+    vi.spyOn(store, 'loadBan').mockResolvedValue(punishment);
+    vi.spyOn(store, 'latestAction').mockResolvedValue(banId);
+    vi.spyOn(store, 'expire').mockResolvedValue([]);
+    let saved: EscalationRequest | undefined;
+    vi.spyOn(store, 'create').mockImplementation((request) => {
+      saved = request;
+      return Promise.resolve();
+    });
+    vi.spyOn(store, 'get').mockImplementation(() => Promise.resolve(saved ?? null));
+    vi.spyOn(store, 'transition').mockImplementation((_id, from, changes) => {
+      if (!saved || saved.status !== from) return Promise.resolve(null);
+      saved = { ...saved, ...changes };
+      return Promise.resolve(saved);
+    });
+    const showModal = vi.fn<(modal: ModalBuilder) => Promise<void>>().mockResolvedValue(undefined);
+    const base = {
+      guildId: config.discord.guildId,
+      channelId: reports,
+      message: { id: message },
+      user: { id: moderator, username: 'Moderator' },
+      customId: buttonId,
+      isButton: () => true,
+      isModalSubmit: () => false,
+      showModal,
+      reply: vi.fn().mockResolvedValue(undefined),
+      deferReply: vi.fn().mockResolvedValue(undefined),
+      editReply: vi.fn().mockResolvedValue(undefined),
+    };
+    await handler(base as unknown as Interaction);
+    expect(fetchMember).toHaveBeenCalledWith({ user: moderator, force: true });
+    const form = showModal.mock.calls[0]![0].toJSON().custom_id;
+    await handler({
+      ...base,
+      isButton: () => false,
+      isModalSubmit: () => true,
+      customId: form,
+      deferred: true,
+      fields: {
+        getTextInputValue: (field: string) => (field === 'minutes' ? '120' : 'Repeated FFA'),
+      },
+    } as unknown as Interaction);
+    expect(saved?.notification).toEqual({ channelId: reviews, messageId: notification });
+    const approval = {
+      ...base,
+      channelId: reviews,
+      message: { id: notification },
+      user: { id: reviewer, username: 'Reviewer' },
+      customId: 'xesc:yes:' + saved!.id,
+      deferred: true,
+    } as unknown as Interaction;
+    const send = vi.spyOn(manager, 'send');
+    fetchMember.mockResolvedValueOnce({ roles: { cache: new Map() } });
+    await handler(approval);
+    expect(fetchMember).toHaveBeenLastCalledWith({ user: reviewer, force: true });
+    expect(send).not.toHaveBeenCalled();
+    expect(saved?.status).toBe('pending');
+    vi.spyOn(manager, 'getServerState').mockReturnValue({
+      connected: true,
+      serverName: 'EU 1',
+    } as never);
+    const authorize = vi.spyOn(policy, 'authorize').mockResolvedValue({ allowed: true } as never);
+    const echo = vi.spyOn(punishments, 'registerExpectedEcho');
+    let release!: (reply: string) => void;
+    const readback = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+    send
+      .mockResolvedValueOnce(playerId + ', 30')
+      .mockResolvedValueOnce('Command processed successfully')
+      .mockReturnValueOnce(readback);
+    const decision = handler(approval);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+    const stop = app.stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(manager.stop).not.toHaveBeenCalled();
+    release(playerId + ', 120');
+    await Promise.all([decision, stop]);
+    expect(saved?.status).toBe('approved');
+    expect(authorize).toHaveBeenCalledWith(
+      expect.objectContaining({ idempotencyKey: saved!.id, durationMinutes: 120 }),
+    );
+    expect(echo).toHaveBeenCalledWith(
+      expect.objectContaining({ admin: { source: 'console', name: 'Verified RCON' } }),
+    );
+    expect(moderationStore.persistPunishment).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        idempotencyKey: saved!.id,
+        durationMinutes: 120,
+        playFabId: playerId,
+        admin: { source: 'discord', discordId: reviewer, name: 'Reviewer' },
+      }),
+    );
+    expect(patch).toHaveBeenCalledTimes(2);
+    expect(manager.stop).toHaveBeenCalledOnce();
+    await handler(approval);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(base.reply).toHaveBeenLastCalledWith(
+      expect.objectContaining({ content: 'Ban escalation is currently unavailable.' }),
+    );
   });
 });
