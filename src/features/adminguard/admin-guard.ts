@@ -808,10 +808,11 @@ export class AdminGuard {
                 deadline,
               );
             } else {
-              this.adminRecheckTargets.delete(serverId);
+              // Stop polling but keep the targets: adminListRecovered reconciles them later,
+              // even when the recovered list is unchanged and no diff is emitted.
               this.logger?.warn(
                 { serverId },
-                'Admin reconciliation expired with unknown admin list',
+                'Admin reconciliation paused until the admin list is known again',
               );
             }
             return;

@@ -414,7 +414,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     this.players.clear();
     this.adminsKnown = false;
     this.adminsRefreshedAt = null;
-    this.resetAdminStaleTracking();
+    this.resetAdminConnectionTracking();
     this.refreshQueued = false;
 
     const now = new Date(this.timers.now());
@@ -483,7 +483,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     // the first successful adminlist refresh on the new connection.
     this.adminsKnown = false;
     this.adminsRefreshedAt = null;
-    this.resetAdminStaleTracking();
+    this.resetAdminConnectionTracking();
     this.refreshQueued = false;
 
     this.logger?.warn({ reason, wasConnected }, 'Disconnected from RCON server');
@@ -914,10 +914,19 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
   }
 
   private resetAdminStaleTracking(): void {
-    this.pendingEmptyAdminConfirmation = false;
-    this.adminListFailureCount = 0;
+    this.resetAdminConnectionTracking();
     this.adminListStaleSince = null;
     this.adminListStaleAlertSent = false;
+  }
+
+  /**
+   * Per-connection reset for disconnect/re-auth. The stale episode (`adminListStaleSince`,
+   * `adminListStaleAlertSent`) survives, so the first good refresh on the new connection sends
+   * the recovered notice and a flapping server does not ping again for the same episode.
+   */
+  private resetAdminConnectionTracking(): void {
+    this.pendingEmptyAdminConfirmation = false;
+    this.adminListFailureCount = 0;
     this.lastAdminErrorMessage = null;
     this.lastAdminErrorLogAtMs = null;
     this.suppressedAdminErrorLogs = 0;
