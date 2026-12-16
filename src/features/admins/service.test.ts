@@ -499,11 +499,8 @@ describe('AdminService onboarding identity linking', () => {
   it('reports link database failures while still adding the admin without Discord roster fields', async () => {
     const { manager, rosterStore, activityStore } = setup();
     const baseStore = createInMemoryPlayerLinkStore();
-    const failingStore = {
-      ...baseStore,
-      findLinkByPlayFab: () => Promise.reject(new Error('link store offline')),
-    };
-    const failingLinkService = createPlayerLinkService({ store: failingStore });
+    baseStore.failNext('findLinkByPlayFab', new Error('link store offline'));
+    const failingLinkService = createPlayerLinkService({ store: baseStore });
     const warn = vi.fn<(payload: unknown, message: string) => void>();
     const service = new AdminService({
       manager,
@@ -812,27 +809,21 @@ describe('AdminService onboarding link deadline', () => {
     expect(roster[0]?.discordId).toBeUndefined();
   });
 
-  it('reports a stored link as linked when the bind fails after writing it', async () => {
+  it('reports LINK_FAILED and keeps no link when the bind transaction rolls back', async () => {
     const h = setup();
-    vi.spyOn(h.linkStore, 'deleteUnusedCodesForPlayFab').mockRejectedValueOnce(
-      new Error('code cleanup failed'),
-    );
+    h.linkStore.failNext('deleteUnusedCodesForPlayFab', new Error('code cleanup failed'));
 
     const result = await h.service.addAdmin('eu_1', onboarding);
 
     expect(result).toMatchObject({
       ok: true,
-      identityLink: {
-        ok: true,
-        playFabId: PLAYFAB,
-        discordId: DISCORD_ID,
-        discordUsername: DISCORD_USERNAME,
-      },
+      identityLink: { ok: false, code: 'LINK_FAILED', playFabId: PLAYFAB, discordId: DISCORD_ID },
     });
-    expect(await h.linkService.findByPlayFab(PLAYFAB)).toMatchObject({ discordId: DISCORD_ID });
-    expect(await h.rosterStore.findByServer('eu_1')).toEqual([
-      expect.objectContaining({ discordId: DISCORD_ID, discordUsername: DISCORD_USERNAME }),
-    ]);
+    expect(await h.linkService.findByPlayFab(PLAYFAB)).toBeNull();
+    const roster = await h.rosterStore.findByServer('eu_1');
+    expect(roster).toHaveLength(1);
+    expect(roster[0]?.discordId).toBeUndefined();
+    expect(roster[0]?.discordUsername).toBeUndefined();
   });
 });
 

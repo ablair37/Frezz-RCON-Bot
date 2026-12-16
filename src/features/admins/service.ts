@@ -369,18 +369,8 @@ export class AdminService {
             error: `Discord user ${discordId} is already linked to another PlayFab ID; existing link preserved`,
           };
         }
-        // The deadline has already reported this bind; nobody is waiting for a re-read.
+        // The deadline has already reported this bind and logs its late settlement.
         if (signal.aborted) throw error;
-        // A bind can fail after its link write committed (for example during code cleanup), so
-        // report what the canonical store holds rather than a failure that did not happen.
-        const existing = await this.linkService.findByPlayFab(playFabId).catch(() => null);
-        if (existing?.discordId === discordId) {
-          this.logger?.warn(
-            { err: error, playFabId, discordId },
-            'Onboarding identity link reported an error, but the link is stored',
-          );
-          return linked(existing, false);
-        }
         this.logger?.warn({ err: error, playFabId, discordId }, 'Onboarding identity link failed');
         return { ok: false, playFabId, discordId, code: 'LINK_FAILED', error: errorMessage(error) };
       }
