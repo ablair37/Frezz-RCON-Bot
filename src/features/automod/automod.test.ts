@@ -570,13 +570,25 @@ describe('AutoModService', () => {
     await t.service.stop();
   });
 
-  it('accepts a kick success status terminated by a protocol NUL', async () => {
-    const t = setup({ reply: 'Kick succeeded.\0' });
+  it.each(['Kick succeeded.\0', 'Command succeeded.'])(
+    'accepts a kick success status %j',
+    async (reply) => {
+      const t = setup({ reply });
+      await t.service.start();
+      t.login('xX_badword_Xx');
+      await t.service.flush();
+      expect(t.alerts[0]).toMatchObject({ action: 'kick', outcome: 'applied' });
+      expect(t.records.map(({ type }) => type)).toEqual(['kick']);
+      await t.service.stop();
+    },
+  );
+
+  it('accepts Request processed successfully for timed punishments', async () => {
+    const t = setup({ reply: 'Request processed successfully.' });
     await t.service.start();
-    t.login('xX_badword_Xx');
+    for (let i = 0; i < 4; i += 1) t.chat('badword');
     await t.service.flush();
-    expect(t.alerts[0]).toMatchObject({ action: 'kick', outcome: 'applied' });
-    expect(t.records.map(({ type }) => type)).toEqual(['kick']);
+    expect(t.records.map(({ type }) => type)).toEqual(['mute', 'kick', 'ban']);
     await t.service.stop();
   });
 

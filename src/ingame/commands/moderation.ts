@@ -1,4 +1,5 @@
 import { sanitizeRconFreeText } from '../../rcon/text.js';
+import { isConfirmedPunishmentResponse } from '../../rcon/punishment-response.js';
 import { randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
 import { resolvePlayer } from '../../discord/players.js';
@@ -216,21 +217,6 @@ function wireCommand(
   return `${command} ${targetId}${duration}${reason}`;
 }
 
-/** Legacy Rcon.ts checks these acknowledgements; unknown/empty timed replies never imply success. */
-function confirmed(action: InGameModerationAction, response: string): boolean {
-  const first = response.replace(/\0+$/g, '').trim().split(/\r?\n/)[0]?.trim() ?? '';
-  if (
-    /\b(error|failed|failure|invalid|unknown|denied|not|unable|cannot|no\s+(?:such|player)|unsuccessful)\b/i.test(
-      first,
-    )
-  )
-    return false;
-  if (action === 'kill' && first === '') return true; // killplayer's legacy void acknowledgement.
-  if (action === 'kick' || action === 'kill')
-    return /\b(?:succeeded|processed successfully)[.!]?$/i.test(first);
-  return /\bprocessed successfully[.!]?$/i.test(first);
-}
-
 /** Shared state spans all six handlers, preventing concurrent actions on the same server/target. */
 export function createInGameModerationCommands(
   options: InGameModerationOptions,
@@ -362,7 +348,7 @@ export function createInGameModerationCommands(
         );
         return;
       }
-      if (!confirmed(action, response)) {
+      if (!isConfirmedPunishmentResponse(action, response)) {
         cancelEcho?.();
         await ctx.reply(
           'The server did not confirm the action. Check the player/server state before retrying.',

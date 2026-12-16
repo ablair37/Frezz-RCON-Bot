@@ -1,4 +1,5 @@
 import { sanitizeRconFreeText as rconText } from '../../rcon/text.js';
+import { isConfirmedPunishmentResponse } from '../../rcon/punishment-response.js';
 import type { Logger } from 'pino';
 import type {
   ExpectedEchoInput,
@@ -127,9 +128,6 @@ export interface AutoModServiceOptions {
 
 const FAILURE_RE =
   /\b(unknown\s+command|invalid|failed|failure|error|not\s+connected|denied|not\s+found|no\s+such|no\s+player)\b/i;
-
-// Mordhau may leave say unacknowledged or echo the message. Punishments require a status line.
-const PUNISHMENT_ACK = /^(?:(?:command|kick|mute|ban)(?: request)? )?processed successfully[.!]?$/i;
 
 /** Alert outcome for a global fan-out: all, some or none of the attempted servers succeeded. */
 function globalOutcome(result: ApplyGlobalResult): { outcome: AutoModOutcome; detail: string } {
@@ -560,10 +558,9 @@ export class AutoModService {
       return { outcome: 'failed', detail: error instanceof Error ? error.message : String(error) };
     }
     const response = reply.replace(/\0+$/g, '').trim();
-    const status = response.split(/\r?\n/, 1)[0]?.trim() ?? '';
+    // Mordhau may leave say unacknowledged or echo the message. Punishments require a status line.
     const accepted = type
-      ? PUNISHMENT_ACK.test(status) ||
-        (type === 'kick' && /^(?:kick )?succeeded[.!]?$/i.test(status))
+      ? isConfirmedPunishmentResponse(type, response)
       : !FAILURE_RE.test(response) || /processed\s+successfully/i.test(response);
     if (!accepted) {
       cancelEcho?.();
