@@ -6,7 +6,18 @@ import {
 } from './features/teleport/index.js';
 import { escapeDiscordText } from './features/moderation/report.js';
 import { escapeMarkdown, MessageFlags } from 'discord.js';
-import { createEscalationHandler, createEscalationTransport } from './discord/components/index.js';
+import {
+  createAppealHandler,
+  createAppealTransport,
+  createEscalationHandler,
+  createEscalationTransport,
+} from './discord/components/index.js';
+import {
+  AppealModel,
+  AppealService,
+  MongoAppealStore,
+  createAppealUnbanExecutor,
+} from './features/appeals/index.js';
 import { EscalationModel } from './features/moderation/escalation-store.js';
 import type { Logger } from 'pino';
 import type { AppConfig } from './config/index.js';
@@ -120,9 +131,40 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     ),
   };
   const pendingEscalations = new Set<Promise<boolean>>();
+  const pendingAppeals = new Set<Promise<boolean>>();
+  let acceptingAppeals = false;
+  let handleAppeal: ReturnType<typeof createAppealHandler> | undefined;
   let handleEscalation: ReturnType<typeof createEscalationHandler> | undefined;
   const discord = createDiscordBot({
     async componentHandler(interaction) {
+      if (
+        (interaction.isButton() || interaction.isModalSubmit()) &&
+        interaction.customId.startsWith('xapl:')
+      ) {
+        if (!acceptingCommands || (config.appeals.enabled && !acceptingAppeals)) {
+          await interaction.reply({
+            content: 'The bot is starting or stopping; try again once it is ready.',
+            flags: MessageFlags.Ephemeral,
+            allowedMentions: { parse: [] },
+          });
+          return true;
+        }
+        if (!handleAppeal) {
+          await interaction.reply({
+            content: 'Ban appeals are not available here.',
+            flags: MessageFlags.Ephemeral,
+            allowedMentions: { parse: [] },
+          });
+          return true;
+        }
+        const task = handleAppeal(interaction);
+        pendingAppeals.add(task);
+        try {
+          return await task;
+        } finally {
+          pendingAppeals.delete(task);
+        }
+      }
       if (
         (!interaction.isButton() && !interaction.isModalSubmit()) ||
         !interaction.customId.startsWith('xesc:')
@@ -355,6 +397,33 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     handleEscalation = createEscalationHandler(escalationConfig, service);
   }
   const checkLimits = createPunishmentPolicyCheck(policy);
+  const appealTransport = config.appeals.enabled
+    ? createAppealTransport(config, discord.client.rest, () => discord.client.user?.id)
+    : undefined;
+  let appeals: AppealService | undefined;
+  if (appealTransport) {
+    const store = new MongoAppealStore();
+    appeals = new AppealService({
+      config,
+      store,
+      identities: defaultAdminIdentityService,
+      getRoleIds,
+      createTicket: appealTransport.createTicket,
+      update: appealTransport.update,
+      deleteTicket: appealTransport.deleteTicket,
+      listTickets: appealTransport.listTickets,
+      apply: createAppealUnbanExecutor({
+        manager,
+        checkLimits,
+        store,
+        punishments: {
+          recordPunishment: commandPunishments.recordPunishment,
+          registerCancellableExpectedEcho: commandPunishments.registerExpectedEcho,
+        },
+      }),
+    });
+    handleAppeal = createAppealHandler(config, appeals);
+  }
   const moderation: DefaultInGameCommandOptions['moderation'] = {
     config,
     logger,
@@ -497,6 +566,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     teleport,
     warns,
     automod,
+    appeals,
     async initializeTeleport() {
       try {
         await teleportStore.initialize();
@@ -515,14 +585,35 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     async initializeEscalations() {
       if (handleEscalation) await EscalationModel.createIndexes();
     },
+    async initializeAppeals() {
+      if (appeals) await AppealModel.createIndexes();
+    },
+    async startAppeals() {
+      if (!appealTransport || !appeals) return;
+      try {
+        await appealTransport.ensurePanel();
+      } catch (error) {
+        logger.warn({ err: error }, 'Appeal panel setup failed; startup will continue');
+      }
+      try {
+        await appeals.reconcileTickets();
+      } catch (error) {
+        logger.warn({ err: error }, 'Appeal ticket reconciliation failed; startup will continue');
+      }
+    },
+    enableAppeals() {
+      if (!intakeStopped) acceptingAppeals = true;
+    },
     stopCommandIntake() {
       acceptingCommands = false;
+      acceptingAppeals = false;
       mapvote.stop();
       if (!intakeStopped) {
         intakeStopped = true;
         // Detaches synchronously; queued AutoMod work drains with RCON still connected.
         track(automod.stop(), 'AutoMod shutdown');
         track(Promise.allSettled([...pendingEscalations]), 'escalation shutdown');
+        track(Promise.allSettled([...pendingAppeals]), 'appeal shutdown');
       }
     },
     installHooks() {
@@ -663,7 +754,11 @@ export function createApplication(
       checkRunning();
       await runtime.initializeEscalations();
       checkRunning();
+      await runtime.initializeAppeals();
+      checkRunning();
       await runtime.discord.start();
+      checkRunning();
+      await runtime.startAppeals();
       checkRunning();
       cleanup.push({
         name: 'policy notifications',
@@ -721,6 +816,7 @@ export function createApplication(
       cleanup.push({ name: 'status', stop: () => runtime.status.stop() });
       await runtime.status.start();
       checkRunning();
+      runtime.enableAppeals();
       logger.info({ servers: config.servers.map((server) => server.id) }, 'Frezz started');
     } catch (error) {
       try {
