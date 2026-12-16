@@ -66,6 +66,8 @@ export interface AdminAttributionInput {
 export type AdminInput = string | AdminAttributionInput;
 
 export interface RecordPunishmentInput {
+  /** Persist/audit normally, but let a feature deliver its own report without duplication. */
+  suppressReport?: boolean;
   /** Target player's canonical PlayFab ID (14–16 hex characters; normalized uppercase). */
   playerId: string;
   playerName?: string | null;
