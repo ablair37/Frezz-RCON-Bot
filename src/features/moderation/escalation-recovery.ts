@@ -104,7 +104,8 @@ export function createEscalationResolveCommand(
           const rows = await escalationBound(store.list(timestamp));
           let content = rows.length ? 'Stuck requests (oldest first):' : 'No stuck requests found.';
           for (const row of rows) {
-            const text = (value: string, limit: number) => escapeDiscordText(value).slice(0, limit);
+            const text = (value: string, limit: number) =>
+              escapeDiscordText([...value].slice(0, limit).join(''));
             const minutes = Math.max(
               0,
               Math.floor((timestamp.getTime() - row.date.getTime()) / 60000),

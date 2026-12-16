@@ -40,17 +40,18 @@ export function createEscalationExecutor(options: {
       return failed('Ban ended or is already permanent/longer; no action sent.');
     try {
       checkActive();
-      const decision = await escalationBound(
-        options.policy.authorize({
-          serverIds: [request.serverId],
-          type: 'ban',
-          playFabId: request.playerId,
-          durationMinutes: request.requestedMinutes,
-          actor: { source: 'discord', discordId: reviewer.id, name: reviewer.name },
-          idempotencyKey: request.id,
-          override: { confirmed: true, reason: request.reason },
-        }),
-      );
+      // The policy owns its admission deadline (15 seconds by default). Racing it
+      // against a shorter bound can abandon an admission that later commits.
+      // The service's outer deadline and post-await abort check still prevent late sends.
+      const decision = await options.policy.authorize({
+        serverIds: [request.serverId],
+        type: 'ban',
+        playFabId: request.playerId,
+        durationMinutes: request.requestedMinutes,
+        actor: { source: 'discord', discordId: reviewer.id, name: reviewer.name },
+        idempotencyKey: request.id,
+        override: { confirmed: true, reason: request.reason },
+      });
       checkActive();
       if (!decision.allowed) return failed(decision.message);
       if (

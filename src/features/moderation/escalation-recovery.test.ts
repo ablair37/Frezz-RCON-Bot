@@ -133,6 +133,42 @@ describe('owner escalation reconciliation', () => {
     expect(h.reply).toHaveBeenCalledWith(expect.stringContaining('Re-read'));
     expect(h.store.resolve).toHaveBeenCalledTimes(1);
   });
+  it('truncates raw server IDs before escaping to avoid partial escape sequences', async () => {
+    const h = harness({ action: 'list' });
+    h.store.list.mockResolvedValue([
+      {
+        id: ID,
+        status: 'unknown',
+        serverId: 'a'.repeat(47) + '_suffix',
+        playerId: 'AABBCCDDEEFF0011',
+        banId: '123456789012345678901234',
+        date: NOW,
+      },
+    ]);
+    await h.command.execute(h.ctx);
+    expect(h.reply.mock.calls[0]?.[0]).toContain('Server: ' + 'a'.repeat(47) + '\\_; player:');
+  });
+  it('lists only eligible rows oldest first with a limit of twenty', async () => {
+    const lean = vi.fn().mockResolvedValue([]);
+    const limit = vi.fn().mockReturnValue({ lean });
+    const sort = vi.fn().mockReturnValue({ limit });
+    const find = vi.spyOn(EscalationModel, 'find').mockReturnValue({ sort } as never);
+    await new MongoEscalationRecoveryStore().list(NOW);
+    expect(find).toHaveBeenCalledWith({
+      active: true,
+      $or: [
+        { status: 'unknown' },
+        { status: 'processing', processingAt: { $lte: new Date(NOW.getTime() - 120000) } },
+        {
+          status: 'processing',
+          processingAt: { $exists: false },
+          date: { $lte: new Date(NOW.getTime() - 120000) },
+        },
+      ],
+    });
+    expect(sort).toHaveBeenCalledWith({ date: 1 });
+    expect(limit).toHaveBeenCalledWith(20);
+  });
   it('atomically resolves only active unknown or sufficiently old processing rows', async () => {
     const lean = vi.fn().mockResolvedValue({ id: ID });
     const update = vi.spyOn(EscalationModel, 'findOneAndUpdate').mockReturnValue({ lean } as never);

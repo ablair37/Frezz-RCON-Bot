@@ -305,6 +305,17 @@ describe('ban escalation decisions', () => {
     expect(await h.store.get(row.id)).toMatchObject({ status: 'failed', active: false });
     await expect(h.submit()).resolves.toMatchObject({ status: 'pending' });
   });
+  it('preserves an owner resolution when the final result loses the race', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.apply.mockImplementation(async () => {
+      await h.store.transition(row.id, 'processing', { status: 'resolved', active: false });
+      return { status: 'approved', detail: 'Applied' };
+    });
+    expect(await h.service.review(row.id, HEAD, NOTICE, true)).toContain('resolved');
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'resolved', active: false });
+    expect(h.update).not.toHaveBeenCalled();
+  });
   it('aborts an executor that outlives the outer deadline before dispatch', async () => {
     vi.useFakeTimers();
     const h = harness();
@@ -638,20 +649,32 @@ describe('escalation moderation pipeline', () => {
       expect(h.persisted).toEqual([]);
     },
   );
-  it('bounds authorization and never sends after a late authorization completes', async () => {
+  it('allows admission within the policy deadline even when it exceeds five seconds', async () => {
     vi.useFakeTimers();
     const h = await executorHarness();
-    const authorize = h.policy.authorize.bind(h.policy);
+    h.getRoleIds.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 8000));
+      return [HEAD_ROLE];
+    });
+    const apply = h.apply(h.row, HEAD);
+    await vi.advanceTimersByTimeAsync(8001);
+    expect((await apply).status).toBe('approved');
+    expect(h.events).toHaveLength(1);
+    expect(h.persisted).toHaveLength(1);
+  });
+  it('uses the policy admission deadline and never sends after late admission completes', async () => {
+    vi.useFakeTimers();
+    const h = await executorHarness();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    vi.spyOn(h.policy, 'authorize').mockImplementation(async (input) => {
+    h.getRoleIds.mockImplementation(async () => {
       await gate;
-      return authorize(input);
+      return [HEAD_ROLE];
     });
     const apply = h.apply(h.row, HEAD);
-    await vi.advanceTimersByTimeAsync(5001);
+    await vi.advanceTimersByTimeAsync(15001);
     expect((await apply).status).toBe('failed');
     release();
     await vi.advanceTimersByTimeAsync(1);

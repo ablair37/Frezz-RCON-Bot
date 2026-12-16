@@ -295,13 +295,24 @@ export class EscalationService {
       // Promise timeouts alone do not cancel work. Cooperating executors must
       // check this signal after every preflight await and immediately before send.
       controller.abort();
-      result = (await escalationBound(
+      const saved = await escalationBound(
         this.options.store.transition(id, 'processing', {
           status: outcome.status,
           active: outcome.status === 'unknown',
           outcome: outcome.detail,
         }),
-      )) ?? { ...claimed, outcome: 'Result persistence failed; manual reconciliation required.' };
+      );
+      if (!saved) {
+        // A recovery decision may have won the conditional write. Do not overwrite
+        // its message with the stale processing snapshot or claim persistence failed.
+        const current = await escalationBound(this.options.store.get(id)).catch(() => null);
+        if (current && current.status !== 'processing')
+          return `The saved request is now ${current.status}; its recorded result remains authoritative.`;
+      }
+      result = saved ?? {
+        ...claimed,
+        outcome: 'Result persistence failed; manual reconciliation required.',
+      };
     }
     return this.publishOutcome(result);
   }
