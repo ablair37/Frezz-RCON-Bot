@@ -54,7 +54,7 @@ export const destinationState = {
   },
   /** Resolve only uncertain observations at or before this particular dispatch.
    * A newer retry of the same operation must retain its own evidence. */
-  async settle(receipt: DestinationReceipt, confirmed: boolean): Promise<void> {
+  async settle(this: void, receipt: DestinationReceipt, confirmed: boolean): Promise<void> {
     if (confirmed) await destinationState.save([{ ...receipt, uncertain: false }]);
     await model
       .deleteMany({

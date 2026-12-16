@@ -1251,7 +1251,7 @@ describe('global punishment review races', () => {
     const active = await new MongoActivePunishmentLookup(() => NOW).activeUntil(ID, 'eu2', 'ban');
     if (reply === OK) {
       expect(active).toEqual(new Date(NOW + 60 * 60_000));
-      expect(PunishmentModel.updateOne).toHaveBeenCalledWith(
+      expect(vi.spyOn(PunishmentModel, 'updateOne')).toHaveBeenCalledWith(
         { idempotencyKey: 'long', serverId: 'GLOBAL' },
         { $addToSet: { appliedServerIds: 'eu2' } },
       );
@@ -1331,6 +1331,28 @@ describe('global punishment review races', () => {
     reply(OK);
     await turn();
     await service.flush();
+  });
+  it('a late old release cannot clear a newer restriction even within one clock tick', async () => {
+    fakePunishments([]);
+    let release!: (text: string) => void;
+    const t = setup({
+      cfg: oneServer,
+      activeLookup: 'default',
+      reply: (_server, command) =>
+        command.startsWith('unban')
+          ? new Promise((resolve) => {
+              release = resolve;
+            })
+          : Promise.resolve(OK),
+    });
+    await t.service.apply({ ...ban, type: 'globalunban', idempotencyKey: 'old-release' });
+    await t.service.apply({ ...ban, durationMinutes: 0, idempotencyKey: 'new-ban' });
+    release(OK);
+    await turn();
+    await t.service.flush();
+    expect(await new MongoActivePunishmentLookup(() => NOW).activeUntil(ID, 'eu2', 'ban')).toBe(
+      'permanent',
+    );
   });
   it('blocks subsequent operations if destination evidence could not be saved', async () => {
     vi.mocked(destinationState.save).mockRejectedValue(new Error('state unavailable'));
