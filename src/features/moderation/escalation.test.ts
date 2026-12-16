@@ -81,6 +81,21 @@ class MemoryStore implements EscalationStore {
     Object.assign(row, structuredClone(patch));
     return Promise.resolve(structuredClone(row));
   }
+  failUndelivered(match: { id: string } | { banId: string; before: Date }) {
+    const row = [...this.rows.values()].find(
+      (r) =>
+        r.status === 'pending' &&
+        !r.notification &&
+        ('id' in match ? r.id === match.id : r.banId === match.banId && r.date <= match.before),
+    );
+    if (!row) return Promise.resolve(null);
+    Object.assign(row, {
+      status: 'failed',
+      active: false,
+      outcome: 'Request was not delivered; no punishment was sent.',
+    });
+    return Promise.resolve(structuredClone(row));
+  }
   expire(banId: string, now: Date) {
     const expired: EscalationRequest[] = [];
     for (const row of this.rows.values())
@@ -353,6 +368,369 @@ describe('ban escalation decisions', () => {
       { banId: 1 },
       { unique: true, partialFilterExpression: { active: true } },
     ]);
+  });
+});
+
+describe('escalation delivery orphans', () => {
+  function gate() {
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { wait, release };
+  }
+  const only = (h: ReturnType<typeof harness>) => [...h.store.rows.values()][0]!;
+  /** Hold the notification write, either before it commits or after it commits but before the ack. */
+  function holdNotificationSave(h: ReturnType<typeof harness>, when: 'before' | 'after') {
+    const held = gate();
+    const transition = h.store.transition.bind(h.store);
+    vi.spyOn(h.store, 'transition').mockImplementation(async (id, from, patch) => {
+      if (!patch.notification) return transition(id, from, patch);
+      if (when === 'before') await held.wait;
+      const row = await transition(id, from, patch);
+      if (when === 'after') await held.wait;
+      return row;
+    });
+    return held;
+  }
+  /** Durable state left by a process that died between create and the notification save. */
+  async function crashedDelivery(h: ReturnType<typeof harness>) {
+    const template = await h.submit();
+    h.store.rows.clear();
+    h.post.mockClear();
+    const orphan: EscalationRequest = { ...template };
+    delete orphan.notification;
+    await h.store.create(orphan);
+    const restarted = new EscalationService({
+      config: h.cfg,
+      store: h.store,
+      identities: h.identities,
+      getRoleIds: h.getRoleIds,
+      apply: h.apply,
+      post: h.post,
+      update: h.update,
+      now: () => NOW + elapsed,
+    });
+    let elapsed = 0;
+    return {
+      orphan,
+      restarted,
+      advance: (ms: number) => {
+        elapsed += ms;
+      },
+    };
+  }
+
+  describe('create', () => {
+    it('fails a create that commits after its deadline, without posting', async () => {
+      vi.useFakeTimers();
+      const h = harness();
+      const create = h.store.create.bind(h.store);
+      const held = gate();
+      vi.spyOn(h.store, 'create').mockImplementation(async (row) => {
+        await held.wait;
+        await create(row);
+      });
+      const submit = h.submit().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await submit).toBeInstanceOf(Error);
+      held.release();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(only(h)).toMatchObject({ status: 'failed', active: false });
+      expect(h.post).not.toHaveBeenCalled();
+    });
+    it('names the request UUID when persistence is uncertain', async () => {
+      vi.useFakeTimers();
+      const h = harness();
+      let id = '';
+      vi.spyOn(h.store, 'create').mockImplementation((row) => {
+        id = row.id;
+        return new Promise(() => {});
+      });
+      const submit = h.submit().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(id).not.toBe('');
+      expect(String(await submit)).toContain(id);
+    });
+    it('cleans up a create that commits and then loses its connection', async () => {
+      vi.useFakeTimers();
+      const h = harness();
+      const create = h.store.create.bind(h.store);
+      const held = gate();
+      vi.spyOn(h.store, 'create').mockImplementation(async (row) => {
+        await held.wait;
+        await create(row);
+        throw new Error('connection reset');
+      });
+      const submit = h.submit().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5001);
+      await submit;
+      held.release();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(only(h)).toMatchObject({ status: 'failed', active: false });
+    });
+    it('re-reads a timed-out create that had committed and continues delivery', async () => {
+      vi.useFakeTimers();
+      const h = harness();
+      const create = h.store.create.bind(h.store);
+      vi.spyOn(h.store, 'create').mockImplementation(async (row) => {
+        await create(row);
+        await new Promise(() => {});
+      });
+      const submit = h.submit().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await submit).toMatchObject({ status: 'pending', notification: NOTICE });
+      expect(h.post).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Discord delivery', () => {
+    it('retires only the review message when Discord delivers after the deadline', async () => {
+      vi.useFakeTimers();
+      const h = harness();
+      const held = gate();
+      h.post.mockImplementation(async () => {
+        await held.wait;
+        return NOTICE;
+      });
+      const submit = h.submit().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await submit).toBeInstanceOf(Error);
+      expect(only(h)).toMatchObject({ status: 'failed', active: false });
+      expect(h.update).not.toHaveBeenCalled();
+      held.release();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.update).toHaveBeenCalledTimes(1);
+      expect(h.update).toHaveBeenCalledWith(
+        expect.objectContaining({ id: only(h).id, status: 'failed' }),
+        [NOTICE],
+      );
+      expect(only(h).notification).toBeUndefined();
+    });
+  });
+
+  describe('notification persistence', () => {
+    it('retires the message when the held write loses to cleanup', async () => {
+      vi.useFakeTimers();
+      const h = harness();
+      const held = holdNotificationSave(h, 'before');
+      const submit = h.submit().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(String(await submit)).toContain('Could not publish');
+      expect(h.update).toHaveBeenCalledWith(expect.objectContaining({ status: 'failed' }), [
+        NOTICE,
+      ]);
+      held.release();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(only(h)).toMatchObject({ status: 'failed', active: false });
+      expect(only(h).notification).toBeUndefined();
+    });
+    it('keeps a request whose write committed but whose acknowledgement timed out', async () => {
+      vi.useFakeTimers();
+      const h = harness();
+      holdNotificationSave(h, 'after');
+      const submit = h.submit().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await submit).toMatchObject({ status: 'pending', notification: NOTICE });
+      expect(only(h)).toMatchObject({ status: 'pending', active: true, notification: NOTICE });
+      expect(h.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('cleanup failure', () => {
+    function breakCleanup(h: ReturnType<typeof harness>) {
+      const down = () => Promise.reject(new Error('database offline'));
+      const transition = vi.spyOn(h.store, 'transition').mockImplementation(down);
+      const fail = vi.spyOn(h.store, 'failUndelivered').mockImplementation(down);
+      return () => {
+        transition.mockRestore();
+        fail.mockRestore();
+      };
+    }
+    it('reports the request UUID instead of the database error', async () => {
+      const h = harness();
+      h.post.mockRejectedValue(new Error('offline'));
+      breakCleanup(h);
+      const error = await h.submit().catch((e: unknown) => e);
+      expect(String(error)).toContain(only(h).id);
+      expect(String(error)).not.toContain('database offline');
+    });
+    it('unblocks the ban on a later submission once the database is back', async () => {
+      const h = harness();
+      h.post.mockRejectedValueOnce(new Error('offline'));
+      const restore = breakCleanup(h);
+      await h.submit().catch(() => undefined);
+      const orphan = only(h).id;
+      expect(only(h)).toMatchObject({ status: 'pending', active: true });
+      restore();
+      h.advance(5 * 60_000);
+      const replacement = await h.submit();
+      expect(replacement).toMatchObject({ status: 'pending', notification: NOTICE });
+      expect(h.store.rows.get(orphan)).toMatchObject({ status: 'failed', active: false });
+    });
+    it('leaves a posted message usable if the held write wins after all', async () => {
+      vi.useFakeTimers();
+      const h = harness();
+      const held = holdNotificationSave(h, 'before');
+      vi.spyOn(h.store, 'failUndelivered').mockRejectedValue(new Error('database offline'));
+      const submit = h.submit().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(String(await submit)).toContain(only(h).id);
+      expect(h.update).not.toHaveBeenCalled();
+      held.release();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(only(h)).toMatchObject({ status: 'pending', notification: NOTICE });
+      expect(h.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('process restart', () => {
+    it('does not touch an undelivered request that may still be in flight', async () => {
+      const h = harness();
+      const { orphan, restarted, advance } = await crashedDelivery(h);
+      advance(10_000);
+      await expect(restarted.submit(BAN, MOD, SOURCE, '120', 'Again')).rejects.toThrow(
+        'may already exist',
+      );
+      expect(await h.store.get(orphan.id)).toMatchObject({ status: 'pending', active: true });
+      expect(h.post).not.toHaveBeenCalled();
+    });
+    it('closes a stale undelivered request and accepts a replacement', async () => {
+      const h = harness();
+      const { orphan, restarted, advance } = await crashedDelivery(h);
+      advance(5 * 60_000);
+      const replacement = await restarted.submit(BAN, MOD, SOURCE, '120', 'Again');
+      expect(replacement.id).not.toBe(orphan.id);
+      expect(await h.store.get(orphan.id)).toMatchObject({ status: 'failed', active: false });
+      expect(h.update).not.toHaveBeenCalled();
+      expect(h.apply).not.toHaveBeenCalled();
+    });
+    it('closes an orphan past its expiry without stripping the report button', async () => {
+      const h = harness();
+      const { orphan, restarted, advance } = await crashedDelivery(h);
+      h.store.ban.durationMinutes = 2880;
+      orphan.expiresAt = new Date(NOW + 1000);
+      h.store.rows.set(orphan.id, orphan);
+      advance(5 * 60_000);
+      await restarted.submit(BAN, MOD, SOURCE, '5000', 'Again');
+      expect(await h.store.get(orphan.id)).toMatchObject({ status: 'failed', active: false });
+      expect(h.update).not.toHaveBeenCalled();
+    });
+    it.each([true, false])(
+      'asks a reviewer to wait while delivery may be in flight (approve=%s)',
+      async (approve) => {
+        const h = harness();
+        const { orphan, restarted } = await crashedDelivery(h);
+        await expect(restarted.review(orphan.id, HEAD, NOTICE, approve)).rejects.toThrow(
+          'still being delivered',
+        );
+        expect(await h.store.get(orphan.id)).toMatchObject({ status: 'pending', active: true });
+        expect(h.update).not.toHaveBeenCalled();
+      },
+    );
+    it.each([true, false])(
+      'closes a stale posted-but-unbound request when clicked (approve=%s)',
+      async (approve) => {
+        const h = harness();
+        const { orphan, restarted, advance } = await crashedDelivery(h);
+        advance(5 * 60_000);
+        expect(await restarted.review(orphan.id, HEAD, NOTICE, approve)).toContain('not delivered');
+        expect(await h.store.get(orphan.id)).toMatchObject({ status: 'failed', active: false });
+        expect(h.update).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ id: orphan.id, status: 'failed' }),
+          [NOTICE],
+        );
+        expect(h.apply).not.toHaveBeenCalled();
+      },
+    );
+    it('retries retiring the message of a request that already failed', async () => {
+      const h = harness();
+      const { orphan, restarted } = await crashedDelivery(h);
+      await h.store.failUndelivered({ id: orphan.id });
+      h.update.mockRejectedValueOnce(new Error('Discord offline'));
+      expect(await restarted.review(orphan.id, HEAD, NOTICE, true)).toContain(
+        'Message update failed',
+      );
+      expect(await restarted.review(orphan.id, HEAD, NOTICE, true)).toContain('not delivered');
+      expect(h.update).toHaveBeenCalledTimes(2);
+    });
+    it('refuses an unbound request clicked outside the escalation channel', async () => {
+      const h = harness();
+      const { orphan, restarted, advance } = await crashedDelivery(h);
+      advance(5 * 60_000);
+      await expect(restarted.review(orphan.id, HEAD, SOURCE, true)).rejects.toThrow(
+        'Wrong escalation message',
+      );
+      expect(await h.store.get(orphan.id)).toMatchObject({ status: 'pending' });
+      expect(h.update).not.toHaveBeenCalled();
+    });
+    it.each(['pending', 'processing', 'unknown'] as const)(
+      'never closes a delivered %s request, however old',
+      async (status) => {
+        const h = harness();
+        const row = await h.submit();
+        h.store.rows.get(row.id)!.status = status;
+        expect(
+          await h.store.failUndelivered({ banId: BAN, before: new Date(NOW + 999_999_999) }),
+        ).toBeNull();
+        expect(await h.store.failUndelivered({ id: row.id })).toBeNull();
+      },
+    );
+    it.each([
+      [{ id: 'request' }, { id: 'request' }],
+      [
+        { banId: BAN, before: new Date(NOW) },
+        { banId: BAN, date: { $lte: new Date(NOW) } },
+      ],
+    ])('closes undelivered Mongo rows conditionally: %j', async (match, selector) => {
+      const lean = vi.fn().mockResolvedValue(null);
+      const update = vi.spyOn(EscalationModel, 'findOneAndUpdate').mockReturnValue({
+        lean,
+      } as never);
+      expect(await new MongoEscalationStore().failUndelivered(match)).toBeNull();
+      expect(update).toHaveBeenCalledWith(
+        { ...selector, status: 'pending', notification: { $exists: false } },
+        {
+          $set: {
+            status: 'failed',
+            active: false,
+            outcome: 'Request was not delivered; no punishment was sent.',
+          },
+        },
+        { new: true },
+      );
+    });
+  });
+
+  describe('concurrent approval', () => {
+    it('reports the saved decision and never replays when approval beats a held acknowledgement', async () => {
+      vi.useFakeTimers();
+      const h = harness();
+      const held = holdNotificationSave(h, 'after');
+      const submit = h.submit().catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1);
+      const id = only(h).id;
+      expect(await h.service.review(id, HEAD, NOTICE, true)).toContain('Applied');
+      h.update.mockClear();
+      await vi.advanceTimersByTimeAsync(5001);
+      expect(await submit).toMatchObject({ id, status: 'approved', notification: NOTICE });
+      held.release();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(only(h)).toMatchObject({ status: 'approved', active: false });
+      expect(h.update).not.toHaveBeenCalled();
+      expect(h.apply).toHaveBeenCalledTimes(1);
+    });
+    it('cannot approve a request after cleanup has closed it', async () => {
+      const h = harness();
+      const { orphan, restarted, advance } = await crashedDelivery(h);
+      advance(5 * 60_000);
+      await Promise.all([
+        restarted.review(orphan.id, HEAD, NOTICE, true),
+        restarted.review(orphan.id, HEAD, NOTICE, true),
+      ]);
+      expect(await h.store.transition(orphan.id, 'pending', { status: 'processing' })).toBeNull();
+      expect(h.apply).not.toHaveBeenCalled();
+    });
   });
 });
 

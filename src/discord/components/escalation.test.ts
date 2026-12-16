@@ -238,6 +238,49 @@ describe('bot-authored escalation reports', () => {
       '[Free Nitro](https://evil.example)',
     );
   });
+  it('keeps waiting for a slow post so a late delivery can still be retired', async () => {
+    vi.useFakeTimers();
+    try {
+      const t = transport();
+      let deliver!: (message: { id: string }) => void;
+      t.rest.post.mockReturnValue(
+        new Promise((resolve) => {
+          deliver = resolve;
+        }),
+      );
+      const request = {
+        id: ID,
+        playerName: 'Player',
+        serverId: 'eu',
+        requesterName: 'Mod',
+        reason: 'Reason',
+        requestedMinutes: 0,
+        expiresAt: new Date(0),
+      } as EscalationRequest;
+      // EscalationService owns the deadline; a second one here would drop the message ID.
+      const posted = t.post(request, CHANNEL, []).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(10_000);
+      deliver({ id: MESSAGE });
+      expect(await posted).toEqual({ channelId: CHANNEL, messageId: MESSAGE });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('can retire one orphaned review message without touching the report', async () => {
+    const t = transport();
+    const orphan = '100000000000000006';
+    await t.update(
+      {
+        source: { channelId: CHANNEL, messageId: MESSAGE },
+        status: 'failed',
+        outcome: 'Request was not delivered; no punishment was sent.',
+      } as EscalationRequest,
+      [{ channelId: CHANNEL, messageId: orphan }],
+    );
+    expect(t.rest.patch).toHaveBeenCalledTimes(1);
+    expect(t.rest.patch.mock.calls[0]![0]).toBe(`/channels/${CHANNEL}/messages/${orphan}`);
+    expect(t.rest.patch.mock.calls[0]![1]).toMatchObject({ body: { components: [] } });
+  });
   it('clears controls on both messages for expiry', async () => {
     const t = transport();
     await t.update({
