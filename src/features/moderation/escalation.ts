@@ -249,7 +249,7 @@ export class EscalationService {
           ? `Request ${request.id}: ${retired.outcome}`
           : `Request ${request.id} changed during recovery; re-read its saved state.`;
       }
-      if (request.status === 'delivering')
+      if (request.status === 'delivering' || request.status === 'pending')
         return `Request ${request.id} delivery is still being saved; retry shortly.`;
     }
 
@@ -258,6 +258,10 @@ export class EscalationService {
       request.notification.messageId !== location.messageId
     )
       throw new EscalationError('Wrong escalation message.');
+    if (request.status === 'failed' && request.deliveryFailed && request.deliveryNeedsUpdate) {
+      await this.delivery.flush(request);
+      return `Request ${request.id}: ${request.outcome}`;
+    }
     if (request.status === 'expired') return this.publishOutcome(request);
     if (request.status !== 'pending')
       return 'Request already handled, in progress, or unavailable.';

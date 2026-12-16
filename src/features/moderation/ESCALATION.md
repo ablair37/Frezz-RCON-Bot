@@ -43,12 +43,15 @@ its acknowledgement times out. Replies include the UUID and reflect the authorit
 Recovery is persisted, not dependent on the original process:
 
 - Before a replacement submission, the service recovers stale delivery work for that ban.
-- The configured owner can run `/escalationdelivery list` to discover up to 20 oldest stale
-  deliveries or queued message edits, or `/escalationdelivery list request:<UUID>` to inspect one
+- The configured owner can run `/escalationdelivery list` to discover up to 20 stale
+  deliveries or queued message edits, with active stale deliveries first and oldest first within
+  each group, or `/escalationdelivery list request:<UUID>` to inspect one
   request even after cleanup finishes. If an uncertain create has not appeared yet, check again
   after 30 seconds.
 - `/escalationdelivery recover` retires up to 20 stale deliveries and retries failed notification
-  edits. Run it again for additional batches. It never calls the policy or RCON, never approves a
+  edits. Run it again for additional batches. Failed edits cannot block recovery of newer active
+  deliveries; queued edits remain visible until their permission/network problem is fixed.
+  It never calls the policy or RCON, never approves a
   request, and never changes delivered pending, processing, unknown, or decided requests.
 - The command is private, restricted to the exact configured owner in the configured guild,
   and defaults to no member permissions. Grant the owner its Discord integration permission

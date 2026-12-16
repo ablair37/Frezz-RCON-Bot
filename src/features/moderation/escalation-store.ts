@@ -148,16 +148,20 @@ export function staleDelivery(now: Date, immediate = false) {
 }
 export class MongoEscalationStore implements EscalationStore {
   async deliveryCandidates(now: Date, banId?: string): Promise<EscalationRequest[]> {
-    return EscalationModel.find({
-      ...(banId ? { banId } : {}),
-      $or: [
-        staleDelivery(now),
-        { status: 'failed', deliveryFailed: true, deliveryNeedsUpdate: true },
-      ],
-    })
-      .sort({ date: 1 })
-      .limit(DELIVERY_BATCH_SIZE)
-      .lean();
+    return (
+      EscalationModel.find({
+        ...(banId ? { banId } : {}),
+        $or: [
+          staleDelivery(now),
+          { status: 'failed', deliveryFailed: true, deliveryNeedsUpdate: true },
+        ],
+      })
+        // Retire active orphans before retrying edits on already-inactive requests.
+        // A full backlog of permission failures must not keep newer bans locked.
+        .sort({ active: -1, date: 1 })
+        .limit(DELIVERY_BATCH_SIZE)
+        .lean()
+    );
   }
   async failDelivery(id: string, now: Date, immediate = false): Promise<EscalationRequest | null> {
     return EscalationModel.findOneAndUpdate(

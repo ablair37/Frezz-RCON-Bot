@@ -1,5 +1,6 @@
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
+import { EscalationDelivery } from './escalation-delivery.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   EscalationModel,
@@ -108,5 +109,29 @@ describe('escalation delivery Mongo compare-and-set', () => {
     await store.failDelivery('orphan-0', NOW);
     await store.deliveryUpdated('orphan-0');
     expect((await store.get('orphan-0'))?.deliveryNeedsUpdate).toBe(false);
+  });
+
+  it('recovers newer active deliveries despite a full backlog of failed Discord edits', async () => {
+    for (let i = 0; i < 20; i++)
+      await store.create(
+        row(`stuck-${i}`, {
+          status: 'failed',
+          active: false,
+          deliveryFailed: true,
+          deliveryNeedsUpdate: true,
+          notification: NOTICE,
+        }),
+      );
+    const recovery = new EscalationDelivery(
+      store,
+      () => Promise.reject(new Error('no permission')),
+      () => NOW.getTime(),
+    );
+    for (const id of ['newer-1', 'newer-2']) {
+      await store.create(row(id, { date: new Date(NOW.getTime() - 31_000) }));
+      await recovery.recover();
+      expect(await store.get(id)).toMatchObject({ status: 'failed', active: false });
+    }
+    expect(await EscalationModel.countDocuments({ deliveryNeedsUpdate: true })).toBe(20);
   });
 });

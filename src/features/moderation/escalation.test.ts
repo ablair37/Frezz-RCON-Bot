@@ -84,6 +84,7 @@ class MemoryStore implements EscalationStore {
                     !row.notification?.messageId &&
                     row.date.getTime() + 30_000 <= now.getTime())))),
         )
+        .sort((a, b) => Number(b.active) - Number(a.active) || a.date.getTime() - b.date.getTime())
         .slice(0, 20)
         .map((row) => structuredClone(row)),
     );
@@ -782,6 +783,46 @@ describe('escalation moderation pipeline', () => {
 });
 
 describe('durable escalation delivery', () => {
+  it('retries queued cleanup when the saved failed notification is clicked', async () => {
+    const h = harness();
+    const row = await h.submit();
+    Object.assign(h.store.rows.get(row.id)!, {
+      status: 'failed',
+      active: false,
+      deliveryFailed: true,
+      deliveryNeedsUpdate: true,
+      outcome: 'Delivery did not finish; this request cannot send a punishment.',
+    });
+    await expect(
+      h.service.review(row.id, HEAD, { ...NOTICE, messageId: 'wrong' }, true),
+    ).rejects.toThrow('Wrong escalation message');
+    expect(h.update).not.toHaveBeenCalled();
+    h.update.mockRejectedValueOnce(new Error('Discord unavailable'));
+    await h.service.review(row.id, HEAD, NOTICE, true);
+    expect(h.update).toHaveBeenCalledTimes(1);
+    expect((await h.store.get(row.id))?.deliveryNeedsUpdate).toBe(true);
+    await h.service.review(row.id, HEAD, NOTICE, true);
+    expect(h.update).toHaveBeenCalledTimes(2);
+    expect(await h.store.get(row.id)).toMatchObject({
+      status: 'failed',
+      active: false,
+      deliveryNeedsUpdate: false,
+    });
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
+  it('asks a fresh legacy pending control to retry while delivery is being saved', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.store.rows.get(row.id)!.notification = undefined;
+    await expect(h.service.review(row.id, HEAD, NOTICE, true)).resolves.toContain(
+      'delivery is still being saved; retry shortly',
+    );
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'pending', active: true });
+    expect(h.update).not.toHaveBeenCalled();
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
   it('retires and disables a late orphan notification clicked after restart', async () => {
     const h = harness();
     const row = await h.submit();
