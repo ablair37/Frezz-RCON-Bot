@@ -38,6 +38,7 @@ const discordFactories: Record<string, string[]> = {
   createChatlogCommand: ['chatlog'],
   createInfoCommand: ['info'],
   createPingCommand: ['ping'],
+  createStatsCommand: ['stats'],
 };
 const ingameFactories: Record<string, string[]> = {
   createInGameWarnCommands: ['warn', 'unwarn'],
