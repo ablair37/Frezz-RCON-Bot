@@ -41,6 +41,15 @@ The activity feed is built only for servers that set `logChannels.activity` and/
 - **Failures:** a missing or unsendable channel is logged. It does not block other posts or
   other servers.
 
+## Ban escalation
+
+Set both `logChannels.punishments` and `logChannels.escalation` plus the verified
+`rcon.punishmentActor` on each participating server. The runtime creates the escalation
+indexes before Discord login. Eligible timed local ban reports offer **Request Escalation**.
+The bot refreshes guild roles when a moderator requests an extension and when a reviewer
+acts. Configure reviewer grants as described in [Ban escalation](../src/features/moderation/ESCALATION.md).
+Shutdown waits for active decisions before closing RCON.
+
 ## Punishment attribution
 
 Set `servers[].rcon.punishmentActor` to the verified actor from that server's **bot-issued**
