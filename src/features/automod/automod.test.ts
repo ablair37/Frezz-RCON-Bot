@@ -327,6 +327,83 @@ function deferred<T>() {
 }
 
 describe('AutoModService', () => {
+  it('rejects parsed Steam64 identities before infractions, echo registration or RCON', async () => {
+    const t = setup();
+    await t.service.start();
+    const id = '76561198000000000';
+    const event = parseBroadcast(`Login: badword (${id}) logged in`);
+    if (event.type !== 'login') throw new Error('Expected parsed login');
+    t.emitter.emit('login', {
+      serverId: 'eu1',
+      serverName: 'EU 1',
+      event,
+      player: { playFabId: id, name: 'badword', ping: null, team: null, joinedAt: new Date(NOW) },
+    });
+    t.chat('badword', id);
+    await t.service.flush();
+    expect(t.infractions.rows).toEqual([]);
+    expect(t.sent).toEqual([]);
+    expect(t.echoes).toEqual([]);
+    expect(t.records).toEqual([]);
+    await t.service.stop();
+  });
+
+  it('keeps the latest edits when an older refresh completes last', async () => {
+    const t = setup();
+    await t.service.start();
+    const older = deferred<string[]>();
+    t.words.list = () => older.promise;
+    const first = t.service.addWord('alpha');
+    await Promise.resolve();
+    t.words.list = () => Promise.resolve([...t.words.words]);
+    await t.service.addWord('bravo');
+    await t.service.removeWord('badword');
+    older.resolve(['badword', 'alpha']);
+    await first;
+    expect(t.service.check('alpha bravo badword')).toEqual(['alpha', 'bravo']);
+  });
+
+  it('does not publish a stale startup snapshot after stop and restart', async () => {
+    const t = setup();
+    const older = deferred<string[]>();
+    t.words.list = () => older.promise;
+    const first = t.service.start();
+    await t.service.stop();
+    t.words.list = () => Promise.resolve(['newword']);
+    await t.service.start();
+    older.resolve(['badword']);
+    await first;
+    expect(t.service.check('newword badword')).toEqual(['newword']);
+    expect(t.emitter.listenerCount('chat')).toBe(1);
+  });
+
+  it('reports saved edits whose live refresh failed and retains the last good filter', async () => {
+    const t = setup();
+    await t.service.start();
+    t.words.failList = true;
+    await expect(t.service.addWord('newword')).rejects.toThrow('change was saved');
+    expect(t.words.words.has('newword')).toBe(true);
+    await expect(t.service.removeWord('badword')).rejects.toThrow('change was saved');
+    expect(t.words.words.has('badword')).toBe(false);
+    expect(t.service.check('badword newword')).toEqual(['badword']);
+    t.words.failList = false;
+    expect(await t.service.addWord('newword')).toBe(false);
+    expect(t.service.check('badword newword')).toEqual(['newword']);
+  });
+
+  it('does not publish an older snapshot when the newer refresh fails', async () => {
+    const t = setup();
+    await t.service.start();
+    const older = deferred<string[]>();
+    t.words.list = () => older.promise;
+    const first = t.service.reloadWords();
+    t.words.list = () => Promise.reject(new Error('db unavailable'));
+    expect(await t.service.reloadWords()).toBe(false);
+    older.resolve(['outdated']);
+    expect(await first).toBe(false);
+    expect(t.service.check('badword outdated')).toEqual(['badword']);
+  });
+
   it.each(['message', 'kick', 'ban'] as const)(
     'removes RCON delimiters from %s text',
     async (action) => {
@@ -471,6 +548,7 @@ describe('AutoModService', () => {
 
   it.each([
     '',
+    'OK',
     'Not authenticated',
     'Command not processed successfully.',
     'Unknown response',
@@ -492,13 +570,39 @@ describe('AutoModService', () => {
     await t.service.stop();
   });
 
-  it('accepts a kick success status terminated by a protocol NUL', async () => {
-    const t = setup({ reply: 'Kick succeeded.\0' });
+  it.each(['Kick succeeded.\0', 'Command succeeded.'])(
+    'accepts a kick success status %j',
+    async (reply) => {
+      const t = setup({ reply });
+      await t.service.start();
+      t.login('xX_badword_Xx');
+      await t.service.flush();
+      expect(t.alerts[0]).toMatchObject({ action: 'kick', outcome: 'applied' });
+      expect(t.records.map(({ type }) => type)).toEqual(['kick']);
+      await t.service.stop();
+    },
+  );
+
+  it('accepts Request processed successfully for timed punishments', async () => {
+    const t = setup({ reply: 'Request processed successfully.' });
     await t.service.start();
-    t.login('xX_badword_Xx');
+    for (let i = 0; i < 4; i += 1) t.chat('badword');
     await t.service.flush();
-    expect(t.alerts[0]).toMatchObject({ action: 'kick', outcome: 'applied' });
+    expect(t.records.map(({ type }) => type)).toEqual(['mute', 'kick', 'ban']);
+    await t.service.stop();
+  });
+
+  it('requires processed-successfully for timed punishments even when kick succeeded is accepted', async () => {
+    const t = setup({ reply: 'succeeded' });
+    await t.service.start();
+    for (let i = 0; i < 4; i += 1) t.chat('badword');
+    await t.service.flush();
     expect(t.records.map(({ type }) => type)).toEqual(['kick']);
+    expect(t.alerts.slice(1).map(({ outcome }) => outcome)).toEqual([
+      'failed',
+      'applied',
+      'failed',
+    ]);
     await t.service.stop();
   });
 

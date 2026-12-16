@@ -39,7 +39,7 @@ export interface WordListStore {
 }
 
 export function normalizeWordEntry(word: string): string {
-  return word.trim().toLowerCase();
+  return word.replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
 export class MongoWordListStore implements WordListStore {
@@ -54,14 +54,24 @@ export class MongoWordListStore implements WordListStore {
   async add(word: string, addedBy?: string): Promise<boolean> {
     const normalized = normalizeWordEntry(word);
     if (!normalized) return false;
-    const result = await AutomodWordModel.updateOne(
-      { word: normalized },
-      {
-        $setOnInsert: { word: normalized, createdAt: new Date(), ...(addedBy ? { addedBy } : {}) },
-      },
-      { upsert: true },
-    ).exec();
-    return result.upsertedCount > 0;
+    try {
+      const result = await AutomodWordModel.updateOne(
+        { word: normalized },
+        {
+          $setOnInsert: {
+            word: normalized,
+            createdAt: new Date(),
+            ...(addedBy ? { addedBy } : {}),
+          },
+        },
+        { upsert: true },
+      ).exec();
+      return result.upsertedCount > 0;
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 11000)
+        return false;
+      throw error;
+    }
   }
 
   async remove(word: string): Promise<boolean> {

@@ -161,7 +161,6 @@ function makeServerConfig(
     teleportSystem: overrides.teleportSystem ?? false,
     automod: overrides.automod ?? false,
     whitelist: overrides.whitelist ?? { enabled: false, kickOnlineOnEnable: true },
-    punishments: overrides.punishments ?? { save: true },
     killstreaks: overrides.killstreaks ?? { enabled: false, countBotKills: false },
     status: overrides.status ?? {
       updateIntervalSeconds: 60,
@@ -181,7 +180,6 @@ function makeServerConfig(
       channel: '100000000000000011',
       pingRoles: ['100000000000000002'],
     },
-    stats: overrides.stats ?? {},
     logChannels: overrides.logChannels ?? {},
     ingameCommands: overrides.ingameCommands ?? [],
   };
