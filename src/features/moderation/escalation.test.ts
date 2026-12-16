@@ -434,6 +434,18 @@ describe('escalation moderation pipeline', () => {
       'banlist',
     ]);
   });
+  it.each([
+    ['a\u202Eb\u200Bc\u0085d\u2028e|f', 'a b c d e f'],
+    ['a'.repeat(249) + '😀z', 'a'.repeat(249) + '😀'],
+  ])(
+    'sanitizes escalation wire reasons without splitting Unicode: %j',
+    async (reason, expected) => {
+      const h = await executorHarness();
+      expect((await h.apply({ ...h.row, reason }, HEAD)).status).toBe('approved');
+      expect(h.send.mock.calls[1]?.[1]).toBe(`ban ${PLAYER} 120 ${expected}`);
+      expect(h.persisted[0]?.reason).toBe(reason);
+    },
+  );
   it('does not dispatch when the server is offline or the ban ended', async () => {
     const h = await executorHarness();
     const offline = createEscalationExecutor({

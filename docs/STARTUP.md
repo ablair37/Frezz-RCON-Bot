@@ -6,7 +6,8 @@ and starts status updates. PlayFab profile lookup is lazy and uses the configure
 Chat webhooks are resolved once per configured channel; lookup failures are not cached.
 
 The runtime constructs the merged chat relay, status updater, killstreak tracker, admin guard,
-whitelist, admin management/activity, punishment service, moderation policy, warnings and AutoMod.
+whitelist, admin management/activity, punishment service, moderation policy, warnings, AutoMod
+and the join/leave activity feed.
 Discord moderation and admin stats are included in the default registry. Features use their
 existing per-server flags and channel settings. Warnings share one service across Discord and
 in-game commands; AutoMod loads its database word list and listens to enabled servers' chat/login events.
@@ -18,12 +19,30 @@ Discord role and in-game allow-lists.
 
 The shared word list is editable through `/automod list`, `/automod add word:...` and
 `/automod remove word:...`; list accepts an optional `page`. Edits reload the live matcher.
+Only the newest refresh can replace the live list. If an edit is saved but its refresh fails,
+the command reports that distinction and keeps the last good filter. Retrying the same edit
+reloads the list even when the database entry is already present or absent.
 Grant `automod` (or `*`) to a Discord role without a `servers` restriction, since edits apply
 to every server. Replies are ephemeral. Entries support a trailing `*` for prefix matching.
 
 Global punishment reconciliation remains in #84/#47. Until that service lands, AutoMod retains
 its reviewed local fallback for global ladder steps. Warning global steps use the warning
 executor's existing fan-out; they do not gain durable retry or existing-ban reconciliation here.
+
+## Join/leave activity and wanted feeds
+
+The activity feed is built only for servers that set `logChannels.activity` and/or
+`logChannels.wanted`. A server with neither gets no feed posts, and there are no other settings.
+
+- **Activity channel:** each join (with a ban-history summary) and each leave.
+- **Wanted channel:** joins and leaves of players with 3 or more `ban`/`globalban` punishment
+  rows. Rows are matched by PlayFab ID, ignoring case, so imported legacy rows count.
+- **Map changes:** after a map change starts, a leave is held for two minutes. A player who
+  rejoins the next map is not re-announced.
+- **Posting:** the bot sends posts itself, with mentions disabled. It needs View Channel and
+  Send Messages in those channels; no webhook is used.
+- **Failures:** a missing or unsendable channel is logged. It does not block other posts or
+  other servers.
 
 ## Ban escalation
 
@@ -64,11 +83,33 @@ initial state refresh before recovering persisted admin activity. After Discord 
 audit notifications receive a bounded startup sweep and another sweep five seconds after each
 completion, so queued deliveries retry even without new moderation activity.
 
-SIGINT/SIGTERM stop status updates and RCON, detach listeners, stop feature services, drain
-pending warning mutations and punishment reports, stop policy audit retries and drain a final bounded batch, clear
-shared command hooks, close Discord, and finally disconnect
-MongoDB. Partial startup follows the same cleanup path. A failed cleanup is logged and does
-not prevent later services from closing; the process handler still enforces its overall timeout.
+SIGINT/SIGTERM first close Discord, in-game and map-vote command intake and detach AutoMod intake.
+In-flight commands, warning mutations, AutoMod work and punishment reports get up to four seconds
+to finish while RCON, punishment listeners, Discord and MongoDB remain available. Cleanup then
+stops status updates and RCON, detaches listeners and stops feature services. The activity feed
+detaches its listeners, drops leaves still held for a map change and drains queued posts.
+Cleanup then drains remaining punishment reports, stops policy audit retries and drains a final
+bounded batch, clears shared hooks, closes Discord and disconnects MongoDB.
+Cleanup shares an eight-second budget beneath the process handler's ten-second deadline.
+A timeout is logged, makes shutdown fail, and still allows the remaining cleanup steps to run.
+It does not cancel an already-dispatched command or database operation; uncertain actions still
+need reconciliation. Partial startup uses the same cleanup path.
+
+Tests substitute external I/O. No live database, Discord guild, PlayFab account or game server
+was contacted to validate this wiring. Deployment still needs a live smoke test.
+
+### Additional review follow-ups
+
+AutoMod ignores outdated word-list snapshots. A saved edit whose reload fails reports that
+the live filter was not refreshed; retrying the edit reloads it. Entries normalize whitespace,
+must contain matchable text, and prefixes need at least three characters before `*`.
+Unsupported player IDs are skipped before persistence or enforcement until PlayFab identity
+resolution is available. A missing punishment actor produces a startup warning. AutoMod
+alerts include the server, source text, count and duration with Discord text escaped.
+
+RCON free-text paths share Unicode-aware control/delimiter removal and code-point length limits.
+Automated kick acknowledgments accept `succeeded` or `processed successfully`; timed
+punishments require `processed successfully`, matching in-game moderation.
 
 ## Startup smoke test
 
