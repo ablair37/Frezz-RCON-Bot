@@ -6,6 +6,7 @@ import { CommandRegistry } from '../../discord/commands/registry.js';
 import type { CommandContext } from '../../discord/commands/types.js';
 import { createInteractionHandler } from '../../discord/router.js';
 import { createAutoModCommand, setDefaultAutoModService } from './commands.js';
+import { AutoModRefreshError } from './service.js';
 
 const logger = pino({ level: 'silent' });
 const service = () => ({
@@ -26,6 +27,17 @@ function context(action = 'add', word = ' BadWord* ', page: number | null = null
 afterEach(() => setDefaultAutoModService(undefined));
 
 describe('/automod', () => {
+  it.each(['add', 'remove'])(
+    'reports a saved %s with an unconfirmed live refresh',
+    async (action) => {
+      const words = service();
+      words.addWord.mockRejectedValue(new AutoModRefreshError());
+      words.removeWord.mockRejectedValue(new AutoModRefreshError());
+      const ctx = context(action);
+      await createAutoModCommand(words).execute(ctx);
+      expect(ctx.reply).toHaveBeenCalledWith(new AutoModRefreshError().message);
+    },
+  );
   it('normalizes edits and preserves the author', async () => {
     const words = service();
     const command = createAutoModCommand(words);

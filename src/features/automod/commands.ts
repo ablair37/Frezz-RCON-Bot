@@ -1,7 +1,7 @@
 import { SlashCommandBuilder } from 'discord.js';
 import type { SlashCommand } from '../../discord/commands/types.js';
 import { escapeDiscordText } from '../moderation/report.js';
-import type { AutoModService } from './service.js';
+import { AutoModRefreshError, type AutoModService } from './service.js';
 
 type WordService = Pick<AutoModService, 'listWords' | 'addWord' | 'removeWord'>;
 let defaultService: WordService | undefined;
@@ -91,9 +91,12 @@ export function createAutoModCommand(service?: WordService): SlashCommand {
               ? 'Word removed from AutoMod.'
               : 'That word is not in AutoMod.',
         );
-      } catch {
+      } catch (error) {
+        ctx.logger.warn({ err: error }, 'AutoMod word-list request failed');
         await ctx.reply(
-          'AutoMod could not complete that request. Check the word list before retrying.',
+          error instanceof AutoModRefreshError
+            ? error.message
+            : 'AutoMod could not complete that request. Check the word list before retrying.',
         );
       }
     },

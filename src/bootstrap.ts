@@ -64,6 +64,7 @@ import {
   type ServerDownEvent,
   type ServerUpEvent,
   type ServerPunishmentEvent,
+  type ServerChatEvent,
 } from './servers/index.js';
 import {
   createPunishmentReportSink,
@@ -74,7 +75,9 @@ import {
 /** Construct the production graph without opening connections. */
 export function createRuntimeServices(config: AppConfig, logger: Logger) {
   const pending = new Set<Promise<unknown>>();
+  const pendingEvents = new Set<Promise<unknown>>();
   let acceptingCommands = false;
+  let intakeStopped = false;
   const manager = new ServerManager({
     servers: config.servers,
     discordRoles: config.discord.roles,
@@ -311,15 +314,16 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
   });
 
-  function track(operation: Promise<unknown>, label: string): void {
+  function track(operation: Promise<unknown>, label: string, events = false): void {
+    const tasks = events ? pendingEvents : pending;
     const task = operation
       .catch((error: unknown) => {
         logger.error({ err: error, service: label }, 'Runtime event handler failed');
       })
       .finally(() => {
-        pending.delete(task);
+        tasks.delete(task);
       });
-    pending.add(task);
+    tasks.add(task);
   }
   const onPunishment = (event: ServerPunishmentEvent): void => {
     track(
@@ -327,7 +331,11 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         serverName: event.serverName,
       }),
       'punishments',
+      true,
     );
+  };
+  const onChatCommand = (event: ServerChatEvent): void => {
+    if (acceptingCommands) track(router.handleChatEvent(event), 'in-game command');
   };
   const onDown = (event: ServerDownEvent): void => {
     track(
@@ -336,6 +344,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         allowedMentions: { parse: [], roles: [...event.pingRoleIds] },
       }),
       'serverDown',
+      true,
     );
   };
   const onUp = (event: ServerUpEvent): void => {
@@ -344,6 +353,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         content: `${escapeMarkdown(event.serverName)} is back online.`,
       }),
       'serverUp',
+      true,
     );
   };
   return {
@@ -365,6 +375,11 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     automod,
     stopCommandIntake() {
       acceptingCommands = false;
+      if (!intakeStopped) {
+        intakeStopped = true;
+        // Detaches synchronously; queued AutoMod work drains with RCON still connected.
+        track(automod.stop(), 'AutoMod shutdown');
+      }
     },
     installHooks() {
       acceptingCommands = true;
@@ -396,13 +411,13 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       };
     },
     attach() {
-      const detachRouter = router.attach(manager);
+      manager.on('chat', onChatCommand);
       const detachKillstreaks = killstreaks.attach(manager);
       manager.on('punishment', onPunishment);
       manager.on('serverDown', onDown);
       manager.on('serverUp', onUp);
       return () => {
-        detachRouter();
+        manager.off('chat', onChatCommand);
         detachKillstreaks();
         manager.off('punishment', onPunishment);
         manager.off('serverDown', onDown);
@@ -410,8 +425,16 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       };
     },
     async drain() {
-      await Promise.allSettled([...pending]);
-      await warns.flush();
+      do {
+        await Promise.allSettled([...pending, ...pendingEvents]);
+        await warns.flush();
+        await punishments.flush();
+      } while (pending.size || pendingEvents.size);
+    },
+    async drainReports() {
+      // RCON is closed and listeners detached. Do not rejoin timed-out commands,
+      // but finish any punishment broadcasts received during connection teardown.
+      await Promise.allSettled([...pendingEvents]);
       await punishments.flush();
     },
   };
@@ -446,14 +469,33 @@ export function createApplication(
   async function clean() {
     services?.stopCommandIntake();
     const failures: unknown[] = [];
-    while (cleanup.length) {
-      const entry = cleanup.pop()!;
+    // Leave room for the process handler's 10-second emergency deadline. A stalled
+    // command must not prevent sockets, hooks and the database from being closed.
+    const deadline = Date.now() + 8000;
+    async function stopEntry(entry: { name: string; stop: () => unknown }, limitMs = Infinity) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await entry.stop();
+        await Promise.race([
+          Promise.resolve().then(entry.stop),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Shutdown timed out while draining ${entry.name}`)),
+              Math.max(1, Math.min(limitMs, deadline - Date.now())),
+            );
+          }),
+        ]);
       } catch (error) {
         failures.push(error);
         logger.error({ err: error, service: entry.name }, 'Service cleanup failed');
+      } finally {
+        clearTimeout(timer);
       }
+    }
+    // Keep punishment listeners, Discord, RCON and Mongo alive while commands finish.
+    if (services) await stopEntry({ name: 'command drain', stop: () => services!.drain() }, 4000);
+    while (cleanup.length) {
+      const entry = cleanup.pop()!;
+      await stopEntry(entry);
     }
     if (failures.length) throw new AggregateError(failures, 'Application cleanup failed');
   }
@@ -474,7 +516,7 @@ export function createApplication(
         stop: () => runtime.policyNotifications.stop(),
       });
       runtime.policyNotifications.start();
-      cleanup.push({ name: 'event drain', stop: () => runtime.drain() });
+      cleanup.push({ name: 'report drain', stop: () => runtime.drainReports() });
       cleanup.push({ name: 'admin activity', stop: () => runtime.admins.stop() });
       cleanup.push({ name: 'chat relay', stop: () => runtime.relay.stop() });
       await runtime.relay.start();

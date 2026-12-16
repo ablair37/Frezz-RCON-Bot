@@ -18,6 +18,9 @@ Discord role and in-game allow-lists.
 
 The shared word list is editable through `/automod list`, `/automod add word:...` and
 `/automod remove word:...`; list accepts an optional `page`. Edits reload the live matcher.
+Only the newest refresh can replace the live list. If an edit is saved but its refresh fails,
+the command reports that distinction and keeps the last good filter. Retrying the same edit
+reloads the list even when the database entry is already present or absent.
 Grant `automod` (or `*`) to a Discord role without a `servers` restriction, since edits apply
 to every server. Replies are ephemeral. Entries support a trailing `*` for prefix matching.
 
@@ -55,11 +58,15 @@ initial state refresh before recovering persisted admin activity. After Discord 
 audit notifications receive a bounded startup sweep and another sweep five seconds after each
 completion, so queued deliveries retry even without new moderation activity.
 
-SIGINT/SIGTERM stop status updates and RCON, detach listeners, stop feature services, drain
-pending warning mutations and punishment reports, stop policy audit retries and drain a final bounded batch, clear
-shared command hooks, close Discord, and finally disconnect
-MongoDB. Partial startup follows the same cleanup path. A failed cleanup is logged and does
-not prevent later services from closing; the process handler still enforces its overall timeout.
+SIGINT/SIGTERM first close Discord and in-game command intake and detach AutoMod intake.
+In-flight commands, warning mutations, AutoMod work and punishment reports get up to four seconds
+to finish while RCON, punishment listeners, Discord and MongoDB remain available. Cleanup then
+stops status updates and RCON, detaches listeners, stops feature services, drains remaining
+reports and policy audits, clears shared hooks, closes Discord and disconnects MongoDB.
+Cleanup shares an eight-second budget beneath the process handler's ten-second deadline.
+A timeout is logged, makes shutdown fail, and still allows the remaining cleanup steps to run.
+It does not cancel an already-dispatched command or database operation; uncertain actions still
+need reconciliation. Partial startup uses the same cleanup path.
 
 Tests substitute external I/O. No live database, Discord guild, PlayFab account or game server
 was contacted to validate this wiring. Deployment still needs a live smoke test.

@@ -20,6 +20,15 @@ export const RCON_ECHO_ADMIN = { source: 'automod' as const, name: 'RCON' };
 const NAME_KICK_REASON = 'Inappropriate name';
 const DEFAULT_WARNING = 'watch your language.';
 
+export class AutoModRefreshError extends Error {
+  constructor() {
+    super(
+      'The word-list change was saved, but the live filter refresh could not be confirmed. Check the list and retry the edit to reload it.',
+    );
+    this.name = 'AutoModRefreshError';
+  }
+}
+
 export interface AutoModSettings {
   adminsBypass: boolean;
   infiniteDurationScaling: boolean;
@@ -169,6 +178,8 @@ export class AutoModService {
   private readonly servers = new Map<string, ServerRuntime>();
   private compiled: CompiledEntry[] = [];
   private loaded = false;
+  private reloadRevision = 0;
+  private latestReload: Promise<boolean> | undefined;
   private running = false;
   /** The start in progress, shared by concurrent `start()` calls. */
   private starting: Promise<void> | null = null;
@@ -242,27 +253,42 @@ export class AutoModService {
 
   async addWord(word: string, addedBy?: string): Promise<boolean> {
     const added = await this.words.add(word, addedBy);
-    await this.reloadWords();
+    if (!(await this.reloadWords())) throw new AutoModRefreshError();
     return added;
   }
 
   async removeWord(word: string): Promise<boolean> {
     const removed = await this.words.remove(word);
-    await this.reloadWords();
+    if (!(await this.reloadWords())) throw new AutoModRefreshError();
     return removed;
   }
 
-  /** Reloads the compiled list; on failure the previous list stays in use. */
-  async reloadWords(): Promise<void> {
-    try {
-      this.compiled = compileWordList(await this.words.list());
-      this.loaded = true;
-    } catch (error) {
-      this.logger?.warn(
-        { err: error },
-        'Could not load the AutoMod word list; keeping the last one',
-      );
-    }
+  /** Only the newest refresh may publish; failed refreshes keep the last good list. */
+  reloadWords(): Promise<boolean> {
+    const revision = ++this.reloadRevision;
+    const generation = this.generation;
+    const reload = (async (): Promise<boolean> => {
+      try {
+        const words = await this.words.list();
+        if (generation !== this.generation) return false;
+        // A later refresh includes writes completed before this read. Await its outcome
+        // so concurrent edits do not report success if that authoritative refresh failed.
+        if (revision !== this.reloadRevision) return this.latestReload!;
+        this.compiled = compileWordList(words);
+        this.loaded = true;
+        return true;
+      } catch (error) {
+        this.logger?.warn(
+          { err: error },
+          'Could not load the AutoMod word list; keeping the last one',
+        );
+        if (generation === this.generation && revision !== this.reloadRevision)
+          return this.latestReload!;
+        return false;
+      }
+    })();
+    this.latestReload = reload;
+    return reload;
   }
 
   /** Banned words in `text` according to the current list. */
