@@ -247,7 +247,7 @@ option. Use Discord's option picker for exact argument names and confirmation pr
 | Map vote | After the initial delay, players use `!votemap` until the configured fraction is reached, then `!votemap <listed map>`; after the timer, the winning supported map loads. Separately test admin `!cancelmapvote`. |
 | Teleport | On the map with the prepared safe location, `!tp` lists it and `!tp safe_test` moves the caller there. A live game admin uses `!tpwith <test-player-ID> safe_test`: both consenting testers move. A non-admin cannot move another player. Edit/list/remove the test location through the Discord commands and confirm each change. |
 | Killstreaks | A human tester gets five consecutive eligible kills: the in-game announcement appears. `!killstreak`, `!topkillstreak` and `/killstreaks` agree. See the Discord posting note below. |
-| Escalation | On a current short local ban report, Request Escalation opens a request; an eligible Head Admin denies it with a reason. Controls reflect denial and the ban is not extended. Test approvals separately after rejection handling is reviewed. |
+| Escalation | On a current short local ban report, Request Escalation opens a request; an eligible Head Admin denies it with a reason. Controls reflect denial and the ban is not extended. Test approvals separately with the reviewed rejection handling in #142; inspect the server and audit after any uncertain result. |
 | Shutdown | Press Ctrl+C once: expect `Shutting down`, then `Shutdown complete` and process exit within the ten-second outer deadline. A timeout or failed cleanup is FAIL. Restart and confirm a single set of listeners/posts. |
 
 ### Features with separate integration work
@@ -266,8 +266,13 @@ Keep BLOCKED results visible rather than treating a config flag as proof the fea
   tracks listener ordering. Check its status before evaluating admin sessions across restart.
 - **Stalled shutdown:** [#134](https://github.com/ablair37/Frezz-RCON-Bot/pull/134) bounds a
   stuck activity send. Include it before deliberate stalled-send testing.
-- **Escalation recovery:** [#128](https://github.com/ablair37/Frezz-RCON-Bot/issues/128) tracks
-  rejected/stuck requests. Do not repeatedly click approval after an uncertain result.
+- **Escalation recovery:** with [#142](https://github.com/ablair37/Frezz-RCON-Bot/pull/142),
+  the configured owner can use `/escalationresolve list`, inspect the server ban list and audit,
+  then `/escalationresolve resolve` with `confirm:RESOLVE` and an inspection note. This releases
+  the saved request without sending RCON. Do not repeatedly approve an uncertain result.
+  Notification-orphan recovery remains in [#135](https://github.com/ablair37/Frezz-RCON-Bot/issues/135);
+  cancellation of AdminGuard notes after rejection remains in
+  [#149](https://github.com/ablair37/Frezz-RCON-Bot/issues/149).
 - **Automated startup smoke:** [#133](https://github.com/ablair37/Frezz-RCON-Bot/issues/133)
   is the mocked/local integration counterpart. Use its documented command once merged.
 

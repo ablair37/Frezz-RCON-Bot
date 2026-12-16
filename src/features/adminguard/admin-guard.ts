@@ -3,6 +3,8 @@ import type { PunishmentAction } from '../../rcon/index.js';
 import {
   normalizePlayerId,
   type ServerAdminListDiffEvent,
+  type ServerAdminListRecoveredEvent,
+  type ServerAdminListStaleEvent,
   type ServerLiveState,
   type ServerPunishmentEvent,
   type ServerStateChangeEvent,
@@ -63,6 +65,7 @@ interface ResolvedServer {
   rollbackEnabled: boolean;
   pingRoleIds: readonly string[];
   channelId: string | null;
+  staleAlertChannelId: string | null;
   debounceMs: number;
   graceMs: number;
   ignoredAdmins: ReadonlySet<string>;
@@ -233,6 +236,76 @@ export class AdminGuard {
     }
   };
 
+  private readonly onAdminListStaleBound = (payload: ServerAdminListStaleEvent): void => {
+    const state = this.servers.get(payload.serverId);
+    if (!state) return;
+    const pingRoleIds =
+      state.resolved.pingRoleIds.length > 0 ? state.resolved.pingRoleIds : payload.pingRoleIds;
+    const channelId = state.resolved.staleAlertChannelId ?? payload.channelId;
+    const reason = `${payload.consecutiveFailures} consecutive adminlist failures since ${payload.staleSince.toISOString()}: ${payload.lastError}`;
+    this.enqueue(payload.serverId, async () => {
+      await this.sendAlert({
+        kind: 'admin_list_stale',
+        serverId: payload.serverId,
+        serverName: state.resolved.config.name,
+        adminId: 'SYSTEM',
+        adminName: null,
+        action: 'admin_list_stale',
+        timestamp: new Date(this.now()).toISOString(),
+        targetId: null,
+        targetName: null,
+        durationMinutes: null,
+        reason,
+        raw: null,
+        pingRoleIds,
+        mentions: buildRoleMentions(pingRoleIds),
+        channelId,
+        rollback: skippedReport(false, 'disabled'),
+      });
+    });
+  };
+
+  private readonly onAdminListRecoveredBound = (payload: ServerAdminListRecoveredEvent): void => {
+    const state = this.servers.get(payload.serverId);
+    if (!state) return;
+
+    if (state.resolved.enabled && this.adminRecheckTargets.has(payload.serverId)) {
+      const handle = this.adminRecheckTimers.get(payload.serverId);
+      if (handle !== undefined) {
+        this.clearTimer(handle);
+        this.adminRecheckTimers.delete(payload.serverId);
+      }
+      this.scheduleAdminRecheck(state, 1);
+    }
+
+    if (payload.wasAlerted) {
+      const channelId = state.resolved.staleAlertChannelId;
+      const reason = payload.staleSince
+        ? `Stale since ${payload.staleSince.toISOString()}; ${payload.admins.size} live admin(s) loaded`
+        : `${payload.admins.size} live admin(s) loaded`;
+      this.enqueue(payload.serverId, async () => {
+        await this.sendAlert({
+          kind: 'admin_list_recovered',
+          serverId: payload.serverId,
+          serverName: state.resolved.config.name,
+          adminId: 'SYSTEM',
+          adminName: null,
+          action: 'admin_list_recovered',
+          timestamp: new Date(this.now()).toISOString(),
+          targetId: null,
+          targetName: null,
+          durationMinutes: null,
+          reason,
+          raw: null,
+          pingRoleIds: [],
+          mentions: [],
+          channelId,
+          rollback: skippedReport(false, 'disabled'),
+        });
+      });
+    }
+  };
+
   constructor(options: AdminGuardOptions) {
     this.manager = options.manager;
     this.alertSink = options.alertSink;
@@ -262,6 +335,11 @@ export class AdminGuard {
           rollbackEnabled,
           pingRoleIds: derivePingRoleIds(server.id, options.config, options.pingRoleIds),
           channelId: server.logChannels?.audit ?? server.logChannels?.punishments ?? null,
+          staleAlertChannelId:
+            server.logChannels?.audit ??
+            server.logChannels?.punishments ??
+            server.serverDown?.channel ??
+            null,
           debounceMs: settings?.punishmentDebounceMs ?? DEFAULT_PUNISHMENT_DEBOUNCE_MS,
           graceMs: settings?.punishmentGraceMs ?? DEFAULT_PUNISHMENT_GRACE_MS,
           ignoredAdmins: ignored,
@@ -300,6 +378,8 @@ export class AdminGuard {
     }
 
     this.manager.on('adminListDiff', this.onAdminListDiffBound);
+    this.manager.on('adminListStale', this.onAdminListStaleBound);
+    this.manager.on('adminListRecovered', this.onAdminListRecoveredBound);
     this.manager.on('punishment', this.onPunishmentBound);
     this.manager.on('stateChange', this.onStateChangeBound);
   }
@@ -321,6 +401,8 @@ export class AdminGuard {
     }
     for (const serverId of this.reconnectChecks.keys()) this.cancelReconnectCheck(serverId);
     this.manager.off('adminListDiff', this.onAdminListDiffBound);
+    this.manager.off('adminListStale', this.onAdminListStaleBound);
+    this.manager.off('adminListRecovered', this.onAdminListRecoveredBound);
     this.manager.off('punishment', this.onPunishmentBound);
     this.manager.off('stateChange', this.onStateChangeBound);
   }
@@ -682,6 +764,15 @@ export class AdminGuard {
     this.adminRecheckTimers.delete(serverId);
   }
 
+  private queueAdminRecheck(state: ServerState, targetIds: Iterable<string>, delay?: number): void {
+    const serverId = state.resolved.config.id;
+    const targets = this.adminRecheckTargets.get(serverId) ?? new Set<string>();
+    for (const id of targetIds) targets.add(id);
+    if (targets.size === 0) return;
+    this.adminRecheckTargets.set(serverId, targets);
+    this.scheduleAdminRecheck(state, delay ?? Math.max(1, this.unknownAdminListRetryMs));
+  }
+
   /** Coalesce skipped changes, then observe again instead of replaying an old diff. */
   private scheduleAdminRecheck(state: ServerState, delay: number, unknownDeadline?: number): void {
     const serverId = state.resolved.config.id;
@@ -717,10 +808,11 @@ export class AdminGuard {
                 deadline,
               );
             } else {
-              this.adminRecheckTargets.delete(serverId);
+              // Stop polling but keep the targets: adminListRecovered reconciles them later,
+              // even when the recovered list is unchanged and no diff is emitted.
               this.logger?.warn(
                 { serverId },
-                'Admin reconciliation expired with unknown admin list',
+                'Admin reconciliation paused until the admin list is known again',
               );
             }
             return;
@@ -782,6 +874,7 @@ export class AdminGuard {
     }
     if (!live.adminsKnown) {
       fillSkipped(skippedReport(true, 'ambiguous_state', ['admin list is not known']));
+      this.queueAdminRecheck(state, [...unauthorizedAdded, ...unauthorizedRemoved]);
       return reports;
     }
 
@@ -822,6 +915,7 @@ export class AdminGuard {
     ];
 
     let started = false;
+    const skippedUnknownTargets: string[] = [];
     for (const target of targets) {
       if (
         !this.running ||
@@ -844,6 +938,9 @@ export class AdminGuard {
       }
       if (!current.adminsKnown || state.expected === null) {
         reports.set(target.id, skippedReport(true, 'ambiguous_state', ['admin list is not known']));
+        if (!current.adminsKnown && state.expected !== null) {
+          skippedUnknownTargets.push(target.id);
+        }
         continue;
       }
       const currentAdmins = normalizeIdSet(current.admins);
@@ -913,6 +1010,15 @@ export class AdminGuard {
           errors: [message],
         });
       }
+    }
+
+    if (
+      skippedUnknownTargets.length > 0 &&
+      this.running &&
+      this.runId === runId &&
+      state.connectionGeneration === connectionGeneration
+    ) {
+      this.queueAdminRecheck(state, skippedUnknownTargets);
     }
 
     return reports;

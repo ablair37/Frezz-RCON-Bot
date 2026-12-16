@@ -1786,6 +1786,24 @@ export class PlayFabService {
     return hits;
   }
 
+  /**
+   * Every unexpired cached profile with this SteamID64, for spotting accounts that share it.
+   * Reads the L2 cache only (no API calls). Read failures are thrown, not hidden.
+   */
+  async findCachedBySteamId(rawSteamId: string): Promise<PlayerProfile[]> {
+    const steamId = normalizeSteamId64(rawSteamId);
+    if (!steamId) throw new PlayFabInvalidIdError(rawSteamId);
+    if (!this.cacheModel) return [];
+    const nowMs = this.now();
+    const docs = await this.cacheModel
+      .find({ steamId, expiresAt: { $gt: new Date(nowMs) } })
+      .lean();
+    return docs.flatMap((doc) => {
+      const hydrated = this.hydrateCacheDoc(doc, nowMs);
+      return hydrated ? [hydrated] : [];
+    });
+  }
+
   private async readCacheBySteamIds(
     steamIds: readonly string[],
   ): Promise<Map<string, PlayerProfile>> {
