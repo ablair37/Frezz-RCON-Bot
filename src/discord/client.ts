@@ -1,4 +1,4 @@
-import { Client, Events, GatewayIntentBits, REST } from 'discord.js';
+import { Client, Events, GatewayIntentBits, REST, type Interaction } from 'discord.js';
 import type { Logger } from 'pino';
 import type { AppConfig } from '../config/index.js';
 import { CommandRegistry, registerGuildCommands } from './commands/registry.js';
@@ -11,6 +11,7 @@ import type { SlashCommand } from './commands/types.js';
 import { createInteractionHandler } from './router.js';
 
 export interface DiscordBotOptions {
+  componentHandler?: (interaction: Interaction) => Promise<boolean>;
   config: AppConfig;
   logger: Logger;
   commands: readonly SlashCommand[];
@@ -42,7 +43,12 @@ export function createDiscordBot(options: DiscordBotOptions): DiscordBot {
     allowedMentions: { parse: [] },
   });
 
-  const handle = createInteractionHandler({ registry, config, logger });
+  const handle = createInteractionHandler({
+    registry,
+    config,
+    logger,
+    componentHandler: options.componentHandler,
+  });
   client.on(Events.InteractionCreate, (interaction) => {
     void handle(interaction);
   });

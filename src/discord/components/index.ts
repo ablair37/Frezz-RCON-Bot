@@ -10,3 +10,4 @@ export {
   type ConfirmResult,
   type PromptOwner,
 } from './prompt.js';
+export { createEscalationTransport, createEscalationHandler } from './escalation.js';
