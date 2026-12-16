@@ -55,6 +55,15 @@ Shutdown waits for active decisions before closing RCON.
 
 ## Ban appeals
 
+When enabled, startup creates the appeals lock index before Discord login. An index failure
+stops startup so the database guards cannot be bypassed. After login the bot ensures the
+pinned panel exists and reconciles orphan ticket channels; failures in either Discord step
+are logged and startup continues. Appeal controls become available after startup completes.
+Disabled controls receive an explicit unavailable reply. During shutdown, new interactions
+are refused and accepted interactions share the existing four-second command drain before
+RCON, Discord and MongoDB close. If that deadline expires, check the saved appeal and live
+ban list before retrying an uncertain approval.
+
 Off by default. To turn it on, add a top-level `appeals` block:
 
 ```json
