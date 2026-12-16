@@ -11,6 +11,7 @@ import {
   setDefaultRconAuditSink,
   setDefaultKillstreaksSource,
 } from './discord/commands/index.js';
+import { ActivityFeed, createMongoBanHistoryProvider } from './features/activity/index.js';
 import { AdminGuard, formatAdminGuardAlert } from './features/adminguard/index.js';
 import { AdminService, isAdminCommandSuccessResponse } from './features/admins/index.js';
 import { createPolicyNotifications } from './policy-notifications.js';
@@ -157,6 +158,22 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     manager,
     logger,
   });
+  const feedServers = config.servers.filter(
+    (server) => server.logChannels.activity || server.logChannels.wanted,
+  );
+  const activityFeed = feedServers.length
+    ? new ActivityFeed({
+        config: { servers: feedServers },
+        manager,
+        logger,
+        banHistory: createMongoBanHistoryProvider(),
+        sink: async (post) => {
+          await sendChannelMessage(discord.client, post.channelId, {
+            content: post.content.slice(0, 2000),
+          });
+        },
+      })
+    : undefined;
   const relay = new ChatRelay({
     config,
     manager,
@@ -262,6 +279,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     guard,
     admins,
     whitelist,
+    activityFeed,
     killstreaks,
     relay,
     status,
@@ -372,6 +390,11 @@ export function createApplication(
       runtime.guard.start();
       cleanup.push({ name: 'whitelist', stop: () => runtime.whitelist.stop() });
       runtime.whitelist.start();
+      if (runtime.activityFeed) {
+        const feed = runtime.activityFeed;
+        cleanup.push({ name: 'activity feed', stop: () => feed.stop() });
+        feed.start();
+      }
       cleanup.push({ name: 'event listeners', stop: runtime.attach() });
       cleanup.push({ name: 'RCON', stop: () => runtime.manager.stop() });
       await runtime.manager.start();
