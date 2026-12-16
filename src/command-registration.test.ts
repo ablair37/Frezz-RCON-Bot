@@ -16,6 +16,7 @@ const discordFactories: Record<string, string[]> = {
   createTeleportAddCommand: ['teleportadd'],
   createTeleportEditCommand: ['teleportedit'],
   createTeleportRemoveCommand: ['teleportremove'],
+  createAnnouncementsCommand: ['announcements'],
   createAutoModCommand: ['automod'],
   createEscalationResolveCommand: ['escalationresolve'],
   createAdminActionsCommand: ['adminactions'],
