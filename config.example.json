@@ -139,7 +139,8 @@
         "channel": "100000000000000010",
         "updateIntervalSeconds": 60,
         "showPlayerList": true,
-        "hideIpPort": true
+        "hideIpPort": true,
+        "country": "US"
       },
       "mapVote": {
         "enabled": true,

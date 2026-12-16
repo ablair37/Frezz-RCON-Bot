@@ -48,6 +48,8 @@ export interface AdminActivityStore {
     toDate: string,
     serverId?: string,
   ): Promise<AdminActivityRecord[]>;
+  /** Optional read-only lookup of one admin's rows, for player profiles. */
+  findActivityForPlayer?(playFabId: string): Promise<AdminActivityRecord[]>;
 }
 
 /** Structural subset of `ServerConnection` used by the admin service (keeps it unit-testable). */
