@@ -240,6 +240,7 @@ describe('admin management slash command registration', () => {
       'kill',
       'killstreaks',
       'link',
+      'lookupplayer',
       'mute',
       'ping',
       'players',

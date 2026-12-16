@@ -30,5 +30,7 @@ export {
   type PlayerCacheModelLike,
   type PlayerCacheQueryLike,
   type PlayerProfile,
+  type PlayerRankModeStats,
+  type PlayerRankStats,
   type SteamProfile,
 } from './playfab.js';

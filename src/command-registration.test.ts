@@ -43,6 +43,7 @@ const discordFactories: Record<string, string[]> = {
   createRconCommand: ['rcon'],
   createHistoryCommands: ['history', 'deletehistory', 'deletepunishment', 'banned'],
   createPlayersCommand: ['players'],
+  createLookupPlayerCommand: ['lookupplayer'],
   createServerCommand: ['server'],
   createChatlogCommand: ['chatlog'],
   createInfoCommand: ['info'],
