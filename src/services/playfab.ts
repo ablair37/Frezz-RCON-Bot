@@ -124,6 +124,19 @@ const playFabAccountInfoDataSchema = z.object({
     .optional(),
 });
 
+const playFabCombinedInfoDataSchema = z.object({
+  InfoResultPayload: z.object({
+    PlayerStatistics: z
+      .array(
+        z.object({
+          StatisticName: z.string(),
+          Value: z.number(),
+        }),
+      )
+      .optional(),
+  }),
+});
+
 const steamSummariesResponseSchema = z.object({
   response: z
     .object({
@@ -242,6 +255,19 @@ export interface PlayerProfile {
   platformIds: PlatformId[];
   updatedAt: Date;
   expiresAt: Date;
+}
+
+export interface PlayerRankModeStats {
+  /** MMR/rank value; 0 when not recorded. */
+  mmr: number;
+  /** Number of ranked fights; 0 when not recorded. */
+  fights: number;
+}
+
+export interface PlayerRankStats {
+  teamfight: PlayerRankModeStats;
+  duel: PlayerRankModeStats;
+  casual: PlayerRankModeStats;
 }
 
 export interface PlayFabLogger {
@@ -470,6 +496,38 @@ function cloneProfile(profile: PlayerProfile): PlayerProfile {
   };
 }
 
+const RANK_STAT_NAMES = {
+  teamfight: { mmr: 'TeamfightRank', fights: 'TeamfightRankSamples' },
+  duel: { mmr: 'DuelRank', fights: 'DuelRankSamples' },
+  casual: { mmr: 'CasualRank', fights: 'CasualRankSamples' },
+} as const;
+
+function cloneRankStats(stats: PlayerRankStats): PlayerRankStats {
+  return {
+    teamfight: { ...stats.teamfight },
+    duel: { ...stats.duel },
+    casual: { ...stats.casual },
+  };
+}
+
+function parseRankStats(
+  statistics: readonly { StatisticName: string; Value: number }[],
+): PlayerRankStats {
+  const values = new Map<string, number>();
+  for (const stat of statistics) {
+    values.set(stat.StatisticName, stat.Value);
+  }
+  const readMode = (names: { mmr: string; fights: string }): PlayerRankModeStats => ({
+    mmr: values.get(names.mmr) ?? 0,
+    fights: values.get(names.fights) ?? 0,
+  });
+  return {
+    teamfight: readMode(RANK_STAT_NAMES.teamfight),
+    duel: readMode(RANK_STAT_NAMES.duel),
+    casual: readMode(RANK_STAT_NAMES.casual),
+  };
+}
+
 function chunkArray<T>(items: readonly T[], size: number): T[][] {
   const chunks: T[][] = [];
   for (let i = 0; i < items.length; i += size) {
@@ -531,10 +589,12 @@ export class PlayFabService {
 
   private readonly profileCache: BoundedTtlCache<PlayerProfile>;
   private readonly steamToPlayFabCache: BoundedTtlCache<string>;
+  private readonly statsCache: BoundedTtlCache<PlayerRankStats>;
 
   private readonly inFlightPlayFab = new Map<string, Promise<PlayerProfile | null>>();
   private readonly inFlightSteam = new Map<string, Promise<PlayerProfile | null>>();
   private readonly inFlightSteamToPlayFab = new Map<string, Promise<string | null>>();
+  private readonly inFlightStats = new Map<string, Promise<PlayerRankStats>>();
 
   private sessionTicket: string | null = null;
   private inFlightLogin: Promise<string> | null = null;
@@ -588,6 +648,7 @@ export class PlayFabService {
 
     this.profileCache = new BoundedTtlCache<PlayerProfile>(maxCacheEntries, this.now);
     this.steamToPlayFabCache = new BoundedTtlCache<string>(maxCacheEntries, this.now);
+    this.statsCache = new BoundedTtlCache<PlayerRankStats>(maxCacheEntries, this.now);
   }
 
   /** Number of PlayFab player profiles currently held in the L1 in-memory cache. */
@@ -599,6 +660,7 @@ export class PlayFabService {
   clearMemoryCache(): void {
     this.profileCache.clear();
     this.steamToPlayFabCache.clear();
+    this.statsCache.clear();
   }
 
   /**
@@ -613,6 +675,39 @@ export class PlayFabService {
     return parsed.kind === 'playfab'
       ? this.lookupByPlayFabId(parsed.id)
       : this.lookupBySteamId(parsed.id);
+  }
+
+  /**
+   * Looks up Mordhau ranked statistics (Teamfight/Duel/Casual MMR and fight counts) for a
+   * canonical PlayFab ID. Successful results are cached for `cacheTtlMs`; failures are never
+   * cached and can be retried immediately.
+   */
+  async lookupPlayerStats(rawPlayFabId: string): Promise<PlayerRankStats> {
+    const playFabId = normalizePlayFabId(rawPlayFabId);
+    if (!playFabId) {
+      throw new PlayFabInvalidIdError(
+        rawPlayFabId,
+        `Invalid PlayFab ID "${rawPlayFabId}": must be 14-16 hexadecimal characters`,
+      );
+    }
+
+    const cached = this.statsCache.get(playFabId);
+    if (cached) return cloneRankStats(cached);
+
+    const existing = this.inFlightStats.get(playFabId);
+    if (existing) return cloneRankStats(await existing);
+
+    const promise = this.fetchPlayerStats(playFabId)
+      .then((stats) => {
+        this.statsCache.set(playFabId, cloneRankStats(stats), this.now() + this.cacheTtlMs);
+        return stats;
+      })
+      .finally(() => {
+        this.inFlightStats.delete(playFabId);
+      });
+    this.inFlightStats.set(playFabId, promise);
+
+    return cloneRankStats(await promise);
   }
 
   /** Looks up a single player by canonical 14-16 char hexadecimal PlayFab ID. */
@@ -1292,6 +1387,26 @@ export class PlayFabService {
         'PlayFab credentials are missing: configure playFabCustomId (PLAYFAB_CUSTOM_ID) or playFabSecretKey',
       );
     }
+  }
+
+  private async fetchPlayerStats(playFabId: string): Promise<PlayerRankStats> {
+    this.assertPlayFabConfigured();
+    const endpoint =
+      this.playFabSecretKey !== undefined
+        ? '/Server/GetPlayerCombinedInfo'
+        : '/Client/GetPlayerCombinedInfo';
+    const data = await this.playFabPost(endpoint, {
+      PlayFabId: playFabId,
+      InfoRequestParameters: { GetPlayerStatistics: true },
+    });
+    const parsed = playFabCombinedInfoDataSchema.safeParse(data);
+    if (!parsed.success) {
+      throw new PlayFabApiError(
+        endpoint,
+        `PlayFab ${endpoint} returned an invalid player statistics payload`,
+      );
+    }
+    return parseRankStats(parsed.data.InfoResultPayload.PlayerStatistics ?? []);
   }
 
   private async fetchSingleSteamToPlayFab(steamId: string): Promise<string | null> {

@@ -4,6 +4,7 @@ import {
   SlashCommandBuilder,
 } from 'discord.js';
 import { describe, expect, it, vi } from 'vitest';
+import { commands } from './index.js';
 import { addServerOption, CommandRegistry, registerGuildCommands } from './registry.js';
 import type { SlashCommand } from './types.js';
 
@@ -58,6 +59,21 @@ describe('CommandRegistry', () => {
   it('refuses more servers than Discord allows as choices', () => {
     const many = Array.from({ length: 26 }, (_, i) => ({ id: `s${i}`, name: `Server ${i}` }));
     expect(() => new CommandRegistry([command('kick', true)]).toJSON(many)).toThrow(/25/);
+  });
+});
+
+describe('default command registry', () => {
+  it('registers /lookupplayer as restricted with a required player option', () => {
+    const command = new CommandRegistry(commands).get('lookupplayer');
+    expect(command).toBeDefined();
+    expect(command?.access ?? 'restricted').toBe('restricted');
+    const option = command?.data.options?.find((entry) => entry.name === 'player');
+    expect(option).toMatchObject({
+      name: 'player',
+      type: ApplicationCommandOptionType.String,
+      required: true,
+      autocomplete: true,
+    });
   });
 });
 
