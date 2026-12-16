@@ -4,6 +4,8 @@ import {
   defaultAdminIdentityService,
   type AdminIdentityService,
 } from '../../../features/identity/index.js';
+import { formatAppealHistory } from '../../../features/appeals/history.js';
+import type { AppealStore } from '../../../features/appeals/types.js';
 import { escapeDiscordText } from '../../../features/moderation/report.js';
 import { confirm } from '../../components/prompt.js';
 import { pickPlayer, playerChoices, type PlayerRef } from '../../players.js';
@@ -22,6 +24,8 @@ import {
 
 export interface HistoryCommandOptions extends BanLookupOptions {
   players: (serverId: string) => readonly PlayerRef[];
+  /** Ban appeals (#146) shown on a player's `/history`. */
+  appeals?: Pick<AppealStore, 'listForPlayer'>;
   identities?: Pick<AdminIdentityService, 'resolveIdentity'>;
   store?: HistoryStore;
   pick?: typeof pickPlayer;
@@ -48,17 +52,22 @@ export function formatHistoryRecord(record: HistoryRecord): string {
     `Duration: ${duration(record)} | Reason: ${safe(record.reason ?? 'None given')}`,
   ].join('\n');
 }
-function payload(content: string, records?: readonly HistoryRecord[]): InteractionEditReplyOptions {
+function payload(
+  content: string,
+  records?: readonly HistoryRecord[],
+  extra: readonly string[] = [],
+): InteractionEditReplyOptions {
+  const entries = [...(records ?? []).map(formatHistoryRecord), ...extra];
   return {
     content,
     components: [],
     allowedMentions: { parse: [] },
     attachments: [],
-    ...(records?.length
+    ...(entries.length
       ? {
           files: [
             {
-              attachment: Buffer.from(records.map(formatHistoryRecord).join('\n\n')),
+              attachment: Buffer.from(entries.join('\n\n')),
               name: 'punishment-history.txt',
             },
           ],
@@ -211,6 +220,38 @@ export function createHistoryCommands(options: HistoryCommandOptions): SlashComm
             deleting ? MAX_DELETE + 1 : 10,
             requestedIds,
           );
+          let appeals: { summary: string[]; detail: string[] } = { summary: [], detail: [] };
+          // An appeal needs a ban, so a player with no history has none to show. The lookup is
+          // bounded so a slow appeals store never holds up the punishment history.
+          if (
+            name === 'history' &&
+            subject.kind === 'player' &&
+            options.appeals &&
+            page === 1 &&
+            snapshot.records.length
+          ) {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              appeals = formatAppealHistory(
+                await Promise.race([
+                  options.appeals.listForPlayer(subject.playFabId, 10),
+                  new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('Appeal lookup timed out')), 3000);
+                  }),
+                ]),
+              );
+            } catch (error) {
+              ctx.logger.warn({ err: error }, 'Appeal history lookup failed');
+              appeals = { summary: ['Appeals: unavailable right now.'], detail: [] };
+            } finally {
+              if (timer) clearTimeout(timer);
+            }
+          }
+          const appealLines = appeals.detail.length
+            ? `\nAppeals (latest ${appeals.summary.length}):\n${appeals.summary.join('\n')}`
+            : appeals.summary.length
+              ? `\n${appeals.summary.join('\n')}`
+              : '';
           if (!snapshot.records.length) {
             await ctx.reply(payload('No matching punishment records. Nothing changed.'));
             return;
@@ -235,8 +276,12 @@ export function createHistoryCommands(options: HistoryCommandOptions): SlashComm
           if (!deleting) {
             await ctx.reply(
               payload(
-                `${summary} Page ${page} of ${Math.ceil(snapshot.total / 10)}.\n${snapshot.records.map((record) => `${record.id} | ${record.type} | ${record.admin.source} | ${duration(record)}`).join('\n')}\nFull entries are attached.`,
+                `${summary} Page ${page} of ${Math.max(1, Math.ceil(snapshot.total / 10))}.\n${snapshot.records.map((record) => `${record.id} | ${record.type} | ${record.admin.source} | ${duration(record)}`).join('\n')}${appealLines}\nFull entries are attached.`.slice(
+                  0,
+                  1990,
+                ),
                 snapshot.records,
+                appeals.detail,
               ),
             );
             return;
