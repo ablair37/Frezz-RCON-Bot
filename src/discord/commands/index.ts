@@ -1,7 +1,10 @@
+import { announcementsCommand } from '../../features/announcements/commands.js';
+import { createTeleportCommands } from '../../features/teleport/commands.js';
 import { automodCommand } from '../../features/automod/commands.js';
 import { addAdminCommand } from './addadmin.js';
 import { createWarnCommands } from '../../features/warns/commands.js';
 import { whitelistCommand } from '../../features/whitelist/command.js';
+import { profileCommand } from '../../features/profile/command.js';
 import { killstreaksCommand } from './killstreaks.js';
 import { adminActionsCommand } from '../../features/stats/index.js';
 import { adminsCommand } from './admins.js';
@@ -14,6 +17,7 @@ import {
   pingCommand,
   playersCommand,
   serverCommand,
+  statsCommand,
 } from './info/index.js';
 import { linkCommand } from './link.js';
 import {
@@ -89,7 +93,9 @@ export type {
 
 /** Every slash command. Feature issues add theirs here (each command in its own file). */
 export const commands: readonly SlashCommand[] = [
+  ...createTeleportCommands(),
   ...createWarnCommands(),
+  announcementsCommand,
   automodCommand,
   killstreaksCommand,
   whitelistCommand,
@@ -101,11 +107,13 @@ export const commands: readonly SlashCommand[] = [
   globalAddAdminCommand,
   globalRemoveAdminCommand,
   linkCommand,
+  profileCommand,
   playersCommand,
   serverCommand,
   chatlogCommand,
   infoCommand,
   pingCommand,
+  statsCommand,
   rconCommand,
   banCommand,
   kickCommand,

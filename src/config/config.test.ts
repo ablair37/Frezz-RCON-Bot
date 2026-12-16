@@ -34,7 +34,7 @@ describe('parseConfig', () => {
   it('accepts a minimal config and fills in defaults', () => {
     const config = parseConfig(minimalConfig(), validEnv);
 
-    expect(config.timezone).toBe('UTC');
+    expect(config).not.toHaveProperty('timezone');
     expect(config.ingamePrefix).toBe('!');
     expect(config.env.CONFIG_PATH).toBe('config.json');
     expect(config.env.STEAM_API_KEY).toBeUndefined();
@@ -46,6 +46,7 @@ describe('parseConfig', () => {
       password: 'eu-secret',
     });
     expect(server?.mapVote.enabled).toBe(false);
+    expect(server?.announcements).toBeUndefined();
     expect(server?.killstreaks).toEqual({ enabled: false, countBotKills: false });
     expect(server?.whitelist).toEqual({ enabled: false, kickOnlineOnEnable: true });
     expect(server?.logChannels).toEqual({});
@@ -89,6 +90,33 @@ describe('parseConfig', () => {
     expect(config.servers[0]?.logChannels.audit).toBe('100000000000000021');
     expect(config.servers[0]?.logChannels.overrides).toBe('100000000000000022');
     expect(config.servers[0]?.logChannels.escalation).toBe('100000000000000023');
+    expect(config.servers[0]?.status.country).toBe('US');
+  });
+
+  it('accepts an optional status.country string and rejects non-string values', () => {
+    const raw = minimalConfig();
+    raw.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        status: { country: 'us' },
+      },
+    ];
+    expect(parseConfig(raw, validEnv).servers[0]?.status.country).toBe('us');
+
+    const bad = minimalConfig();
+    bad.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        status: { country: 123 },
+      },
+    ];
+    expect(problemsFor(bad)).toEqual([
+      expect.stringMatching(/^config\.json servers\[0\]\.status\.country: /),
+    ]);
   });
 
   it('accepts optional owner IDs from config and env and rejects malformed ones', () => {
@@ -244,10 +272,18 @@ describe('parseConfig', () => {
     expect(parseConfig(good, validEnv).warns.thresholds.map((s) => s.at)).toEqual([1, 5]);
   });
 
-  it('rejects an unknown time zone', () => {
-    expect(problemsFor({ ...minimalConfig(), timezone: 'Mars/Olympus' })).toEqual([
-      'config.json timezone: must be an IANA time zone such as "UTC" or "America/New_York"',
-    ]);
+  it.each(['UTC', 'America/New_York'])('rejects the retired timezone setting %s', (timezone) => {
+    expect(() => parseConfig({ ...minimalConfig(), timezone }, validEnv)).toThrow(ConfigError);
+  });
+  it.each([
+    { punishments: { save: false } },
+    { punishments: { save: true } },
+    { stats: { adminActionChannel: '100000000000000001' } },
+  ])('rejects retired server settings %j', (setting) => {
+    const raw = minimalConfig();
+    const servers = raw.servers as Record<string, unknown>[];
+    Object.assign(servers[0]!, setting);
+    expect(() => parseConfig(raw, validEnv)).toThrow(ConfigError);
   });
 
   it('accepts per-server banLimits overrides and explicit role/user/PlayFab overrides', () => {
@@ -411,6 +447,123 @@ describe('parseConfig', () => {
         'config.json banLimits.overrides[4]: must enable bypassBanLimits or at least one granular flag (durationCap, permanent, perTargetWindow, perAdminWindow)',
       ]),
     );
+  });
+
+  it('validates servers[].announcements options and rejects invalid intervals or over-length messages', () => {
+    const valid = minimalConfig();
+    valid.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        announcements: {
+          enabled: true,
+          intervalMinutes: 10,
+          order: 'random',
+          messages: ['Welcome to Fred Fights!', 'Type !votemap to change map.'],
+          onJoin: 'Welcome {player}!',
+          onMatchStart: 'Match started! Have fun.',
+          sendWhenEmpty: true,
+        },
+      },
+    ];
+    const parsed = parseConfig(valid, validEnv);
+    expect(parsed.servers[0]?.announcements).toEqual({
+      enabled: true,
+      intervalMinutes: 10,
+      order: 'random',
+      messages: ['Welcome to Fred Fights!', 'Type !votemap to change map.'],
+      onJoin: 'Welcome {player}!',
+      onMatchStart: 'Match started! Have fun.',
+      sendWhenEmpty: true,
+    });
+
+    const emptyBlock = minimalConfig();
+    emptyBlock.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        announcements: {},
+      },
+    ];
+    expect(parseConfig(emptyBlock, validEnv).servers[0]?.announcements).toEqual({
+      enabled: false,
+      intervalMinutes: 15,
+      order: 'sequential',
+      messages: [],
+      sendWhenEmpty: false,
+    });
+
+    const invalid = minimalConfig();
+    invalid.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        announcements: {
+          enabled: true,
+          intervalMinutes: 0,
+          order: 'shuffle',
+          messages: ['a'.repeat(201), ';|"\\'],
+          onJoin: 'b'.repeat(201),
+          onMatchStart: '   ',
+        },
+      },
+    ];
+    const problems = problemsFor(invalid);
+    expect(
+      problems.some((p) => p.startsWith('config.json servers[0].announcements.intervalMinutes:')),
+    ).toBe(true);
+    expect(problems.some((p) => p.startsWith('config.json servers[0].announcements.order:'))).toBe(
+      true,
+    );
+    expect(
+      problems.some((p) => p.startsWith('config.json servers[0].announcements.messages[0]:')),
+    ).toBe(true);
+    expect(
+      problems.some((p) => p.startsWith('config.json servers[0].announcements.messages[1]:')),
+    ).toBe(true);
+    expect(problems.some((p) => p.startsWith('config.json servers[0].announcements.onJoin:'))).toBe(
+      true,
+    );
+    expect(
+      problems.some((p) => p.startsWith('config.json servers[0].announcements.onMatchStart:')),
+    ).toBe(true);
+
+    const maxValid = minimalConfig();
+    maxValid.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        announcements: { enabled: true, intervalMinutes: 1440 },
+      },
+    ];
+    expect(parseConfig(maxValid, validEnv).servers[0]?.announcements?.intervalMinutes).toBe(1440);
+
+    const overflow = minimalConfig();
+    overflow.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        announcements: {
+          enabled: true,
+          intervalMinutes: 60000,
+          messages: Array.from({ length: 51 }, (_, idx) => `Msg ${idx + 1}`),
+        },
+      },
+    ];
+    const overflowProblems = problemsFor(overflow);
+    expect(
+      overflowProblems.some((p) =>
+        p.startsWith('config.json servers[0].announcements.intervalMinutes:'),
+      ),
+    ).toBe(true);
+    expect(
+      overflowProblems.some((p) => p.startsWith('config.json servers[0].announcements.messages:')),
+    ).toBe(true);
   });
 });
 

@@ -69,7 +69,6 @@ const EU_SERVER: ServerConfig = {
   teleportSystem: false,
   automod: false,
   whitelist: { enabled: false, kickOnlineOnEnable: true },
-  punishments: { save: true },
   killstreaks: { enabled: false, countBotKills: false },
   status: { updateIntervalSeconds: 60, showPlayerList: true, hideIpPort: false },
   mapVote: {
@@ -81,7 +80,6 @@ const EU_SERVER: ServerConfig = {
     maps: [],
   },
   serverDown: { afterMinutes: 5, pingRoles: [] },
-  stats: {},
   logChannels: { audit: AUDIT_CHANNEL },
   ingameCommands: [],
 };

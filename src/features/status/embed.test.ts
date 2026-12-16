@@ -22,6 +22,7 @@ interface ServerOverrides {
   channel?: string | null;
   showPlayerList?: boolean;
   hideIpPort?: boolean;
+  country?: string;
 }
 
 function makeServer(overrides: ServerOverrides = {}): ServerConfig {
@@ -41,13 +42,13 @@ function makeServer(overrides: ServerOverrides = {}): ServerConfig {
     teleportSystem: false,
     automod: false,
     whitelist: { enabled: false, kickOnlineOnEnable: true },
-    punishments: { save: true },
     killstreaks: { enabled: false, countBotKills: false },
     status: {
       ...(channel ? { channel } : {}),
       updateIntervalSeconds: 60,
       showPlayerList: overrides.showPlayerList ?? true,
       hideIpPort: overrides.hideIpPort ?? false,
+      ...(overrides.country !== undefined ? { country: overrides.country } : {}),
     },
     mapVote: {
       enabled: false,
@@ -58,7 +59,6 @@ function makeServer(overrides: ServerOverrides = {}): ServerConfig {
       maps: [],
     },
     serverDown: { afterMinutes: 5, pingRoles: [] },
-    stats: {},
     logChannels: {},
     ingameCommands: [],
   };
@@ -225,10 +225,38 @@ describe('status embed', () => {
     expect(JSON.stringify(embed)).not.toContain('HiddenPlayer');
   });
 
-  it('omits the connect link and host/port when hideIpPort is true', () => {
-    const server = makeServer({ host: '203.0.113.44', port: 27099, hideIpPort: true });
+  it('shows the configured country flag and normalizes the ISO code', () => {
+    const server = makeServer({ country: ' us ' });
     const embed = buildStatusEmbed(server, makeState());
 
+    expect(singleField(embed, 'Country')).toBe('🇺🇸 US');
+    expect(JSON.stringify(embed)).toContain('🇺🇸');
+  });
+
+  it('shows no country flag when status.country is unset', () => {
+    const embed = buildStatusEmbed(makeServer(), makeState());
+
+    expect(fieldValues(embed).get('Country')).toBeUndefined();
+    expect(JSON.stringify(embed)).not.toContain('🇺🇸');
+  });
+
+  it('shows no country flag when status.country is not a valid ISO code', () => {
+    const embed = buildStatusEmbed(makeServer({ country: 'ZZ' }), makeState());
+
+    expect(fieldValues(embed).get('Country')).toBeUndefined();
+    expect(JSON.stringify(embed)).not.toContain('Country');
+  });
+
+  it('shows the country flag but still hides the IP and port when hideIpPort is true', () => {
+    const server = makeServer({
+      host: '203.0.113.44',
+      port: 27099,
+      hideIpPort: true,
+      country: 'DE',
+    });
+    const embed = buildStatusEmbed(server, makeState());
+
+    expect(singleField(embed, 'Country')).toBe('🇩🇪 DE');
     expect(fieldValues(embed).get('Connect')).toBeUndefined();
     const serialized = JSON.stringify(embed);
     expect(serialized).not.toContain('203.0.113.44');

@@ -1,6 +1,7 @@
 import type { APIEmbed, APIEmbedField } from 'discord.js';
 import type { ServerConfig } from '../../config/index.js';
 import type { ServerLiveState } from '../../servers/index.js';
+import { countryFlag } from './country.js';
 
 export const UNKNOWN_FALLBACK = 'Unknown';
 export const STATUS_ONLINE_COLOR = 0x2ecc71;
@@ -146,6 +147,11 @@ export function buildStatusEmbed(
       inline: true,
     },
   ];
+
+  const flag = countryFlag(server.status.country);
+  if (flag) {
+    fields.push({ name: 'Country', value: `${flag.emoji} ${flag.code}`, inline: true });
+  }
 
   if (!server.status.hideIpPort) {
     const host = server.rcon.host.trim();

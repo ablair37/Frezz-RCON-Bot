@@ -4,5 +4,6 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['src/**/*.{test,spec}.ts', 'scripts/**/*.{test,spec}.ts'],
+    exclude: ['src/**/*.smoke.test.ts'],
   },
 });

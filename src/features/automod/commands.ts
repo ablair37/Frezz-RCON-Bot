@@ -1,7 +1,9 @@
+import { compileWordList } from './matcher.js';
+import { normalizeWordEntry } from './store.js';
 import { SlashCommandBuilder } from 'discord.js';
 import type { SlashCommand } from '../../discord/commands/types.js';
 import { escapeDiscordText } from '../moderation/report.js';
-import type { AutoModService } from './service.js';
+import { AutoModRefreshError, type AutoModService } from './service.js';
 
 type WordService = Pick<AutoModService, 'listWords' | 'addWord' | 'removeWord'>;
 let defaultService: WordService | undefined;
@@ -73,9 +75,16 @@ export function createAutoModCommand(service?: WordService): SlashCommand {
           return;
         }
         const raw = ctx.interaction.options.getString('word', true);
-        const word = raw.trim().toLowerCase();
-        if (!word || word.length > 64 || /\p{Cc}/u.test(raw)) {
+        const word = normalizeWordEntry(raw);
+        if (!word || word.length > 64 || /[\p{Cc}\p{Cf}]/u.test(raw)) {
           await ctx.reply('Enter a word of 1–64 characters without control characters.');
+          return;
+        }
+        const entry = compileWordList([word])[0];
+        if (action === 'add' && (!entry || (entry.prefix && Array.from(entry.stem).length < 3))) {
+          await ctx.reply(
+            'Enter matchable text; a prefix ending in * needs at least three characters.',
+          );
           return;
         }
         const changed =
@@ -91,9 +100,12 @@ export function createAutoModCommand(service?: WordService): SlashCommand {
               ? 'Word removed from AutoMod.'
               : 'That word is not in AutoMod.',
         );
-      } catch {
+      } catch (error) {
+        ctx.logger.warn({ err: error }, 'AutoMod word-list request failed');
         await ctx.reply(
-          'AutoMod could not complete that request. Check the word list before retrying.',
+          error instanceof AutoModRefreshError
+            ? error.message
+            : 'AutoMod could not complete that request. Check the word list before retrying.',
         );
       }
     },
