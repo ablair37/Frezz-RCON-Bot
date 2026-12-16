@@ -172,6 +172,8 @@ export class AdminGuard {
   private readonly servers = new Map<string, ServerState>();
   private readonly queues = new Map<string, Promise<void>>();
   private readonly recheckTimers = new Set<NodeJS.Timeout>();
+  private readonly adminRecheckTimers = new Map<string, NodeJS.Timeout>();
+  private readonly adminRecheckTargets = new Map<string, Set<string>>();
   private readonly reconnectChecks = new Map<string, NodeJS.Timeout>();
 
   private running = false;
@@ -216,6 +218,7 @@ export class AdminGuard {
   private readonly onStateChangeBound = (payload: ServerStateChangeEvent): void => {
     const state = this.servers.get(payload.serverId);
     if (!state || !state.resolved.enabled) return;
+    this.cancelAdminRecheck(payload.serverId);
     state.connectionGeneration += 1;
     this.cancelReconnectCheck(payload.serverId);
     if (payload.connected) {
@@ -313,6 +316,9 @@ export class AdminGuard {
       this.clearTimer(handle);
     }
     this.recheckTimers.clear();
+    for (const serverId of this.adminRecheckTimers.keys()) {
+      this.cancelAdminRecheck(serverId);
+    }
     for (const serverId of this.reconnectChecks.keys()) this.cancelReconnectCheck(serverId);
     this.manager.off('adminListDiff', this.onAdminListDiffBound);
     this.manager.off('punishment', this.onPunishmentBound);
@@ -379,6 +385,8 @@ export class AdminGuard {
     // unchanged baseline would repeatedly ping for the same uncorrected admin change.
     if (!this.running || !state.resolved.rollbackEnabled || this.reconnectChecks.has(serverId))
       return;
+    // Fresh reconnect recovery owns this server's unresolved changes until it settles.
+    this.cancelAdminRecheck(serverId);
     const generation = state.connectionGeneration;
     const handle = this.setTimer(
       () => {
@@ -456,6 +464,7 @@ export class AdminGuard {
           }
           const freshCurrent = normalizeIdSet(fresh.admins);
           this.applyObservedApprovals(state, freshCurrent);
+          this.cancelAdminRecheck(serverId);
           const previous = new Set(state.expected);
           await this.processAdminListDiff(
             {
@@ -665,6 +674,79 @@ export class AdminGuard {
     }
   }
 
+  private cancelAdminRecheck(serverId: string): void {
+    this.adminRecheckTargets.delete(serverId);
+    const handle = this.adminRecheckTimers.get(serverId);
+    if (handle === undefined) return;
+    this.clearTimer(handle);
+    this.adminRecheckTimers.delete(serverId);
+  }
+
+  /** Coalesce skipped changes, then observe again instead of replaying an old diff. */
+  private scheduleAdminRecheck(state: ServerState, delay: number, unknownDeadline?: number): void {
+    const serverId = state.resolved.config.id;
+    if (this.reconnectChecks.has(serverId)) {
+      this.cancelAdminRecheck(serverId);
+      return;
+    }
+    if (!this.running || this.adminRecheckTimers.has(serverId)) return;
+    const handle = this.setTimer(
+      () => {
+        this.enqueue(serverId, async () => {
+          // Keep the handle until execution so stop/disconnect also cancels queued checks.
+          if (this.adminRecheckTimers.get(serverId) !== handle) return;
+          this.adminRecheckTimers.delete(serverId);
+          const remaining =
+            state.lastRollbackAtMs === null
+              ? 0
+              : state.resolved.rollbackCooldownMs - (this.now() - state.lastRollbackAtMs);
+          // Timers can fire slightly early; wait silently instead of issuing another alert.
+          if (remaining > 0) {
+            this.scheduleAdminRecheck(state, Math.ceil(remaining) + 1, unknownDeadline);
+            return;
+          }
+          const live = this.manager.getServerState(serverId);
+          if (!live?.connected || state.expected === null) return;
+          if (!live.adminsKnown) {
+            const now = this.now();
+            const deadline = unknownDeadline ?? now + this.unknownAdminListTimeoutMs;
+            if (now < deadline && this.unknownAdminListRetryMs > 0) {
+              this.scheduleAdminRecheck(
+                state,
+                Math.min(this.unknownAdminListRetryMs, deadline - now),
+                deadline,
+              );
+            } else {
+              this.adminRecheckTargets.delete(serverId);
+              this.logger?.warn(
+                { serverId },
+                'Admin reconciliation expired with unknown admin list',
+              );
+            }
+            return;
+          }
+          const current = normalizeIdSet(live.admins);
+          const previous = new Set(state.expected);
+          const targets = this.adminRecheckTargets.get(serverId) ?? new Set<string>();
+          this.adminRecheckTargets.delete(serverId);
+          await this.processAdminListDiff(
+            {
+              serverId,
+              serverName: state.resolved.config.name,
+              previous,
+              current,
+              added: [...targets].filter((id) => current.has(id) && !previous.has(id)),
+              removed: [...targets].filter((id) => previous.has(id) && !current.has(id)),
+            },
+            ++this.eventSeq,
+          );
+        });
+      },
+      Math.max(1, delay),
+    );
+    this.adminRecheckTimers.set(serverId, handle);
+  }
+
   private async attemptAdminListRollback(
     state: ServerState,
     payload: ServerAdminListDiffEvent,
@@ -716,6 +798,13 @@ export class AdminGuard {
       now - state.lastRollbackAtMs < state.resolved.rollbackCooldownMs
     ) {
       fillSkipped(skippedReport(true, 'rate_limited'));
+      const targets = this.adminRecheckTargets.get(payload.serverId) ?? new Set<string>();
+      for (const id of [...unauthorizedAdded, ...unauthorizedRemoved]) targets.add(id);
+      this.adminRecheckTargets.set(payload.serverId, targets);
+      this.scheduleAdminRecheck(
+        state,
+        Math.ceil(state.resolved.rollbackCooldownMs - (now - state.lastRollbackAtMs)) + 1,
+      );
       return reports;
     }
 
