@@ -29,7 +29,7 @@ function text(value: string, length: number): string {
   return Array.from(sanitizeChatText(value)).slice(0, length).join('');
 }
 
-function matchesGrant(
+export function matchesPolicyGrant(
   entry: BanLimitOverrideConfig,
   serverId: string,
   admin: CanonicalAdminIdentity,
@@ -265,7 +265,7 @@ export class ModerationPolicy {
     const grants = new Set<Grant>();
     if (event.overrideRequested)
       for (const entry of this.options.limits.overrides) {
-        if (matchesGrant(entry, serverId, event.admin, held, this.options.roles))
+        if (matchesPolicyGrant(entry, serverId, event.admin, held, this.options.roles))
           for (const grant of GRANTS) if (entry.bypassBanLimits || entry[grant]) grants.add(grant);
       }
     const checker = new BanLimitChecker({
