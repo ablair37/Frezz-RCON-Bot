@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AdminService, isAdminCommandSuccessResponse } from './index.js';
 import {
   createInMemoryAdminActivityStore,
@@ -416,5 +416,248 @@ describe('AdminService global mutations', () => {
     expect(manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
     expect(manager.isLiveAdmin('na_1', PLAYFAB)).toBe(false);
     expect(await rosterStore.findAll()).toEqual([]);
+  });
+});
+
+describe('AdminService concurrent mutations', () => {
+  function gate() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+  const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  function concurrentSetup() {
+    let now = Date.parse('2026-01-01T10:00:00Z');
+    const h = setup({ now: () => new Date((now += 1000)) });
+    const actual = new Map<string, Set<string>>();
+    for (const server of h.manager.getAllServers()) {
+      const admins = new Set<string>();
+      actual.set(server.id, admins);
+      server.online.set(PLAYFAB, { name: 'ModGuy' });
+      server.handler = (command) => {
+        const [action, id] = command.split(' ');
+        if (action === 'addadmin') admins.add(id!);
+        else admins.delete(id!);
+        return 'OK';
+      };
+    }
+    return { ...h, actual };
+  }
+
+  it.each([
+    ['single', 'single'],
+    ['global', 'single'],
+    ['single', 'global'],
+    ['global', 'global'],
+  ] as const)(
+    'serializes %s add then %s remove through a held roster write',
+    async (addScope, removeScope) => {
+      const h = concurrentSetup();
+      const entered = gate();
+      const write = gate();
+      const original = h.rosterStore.upsert.bind(h.rosterStore);
+      vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(async (record) => {
+        entered.resolve();
+        await write.promise;
+        return original(record);
+      });
+      const adding =
+        addScope === 'single'
+          ? h.service.addAdmin('eu_1', { playFabId: PLAYFAB_LOWER })
+          : h.service.addGlobalAdmin({ playFabId: PLAYFAB_LOWER, serverIds: ['eu_1'] });
+      await entered.promise;
+      const removing =
+        removeScope === 'single'
+          ? h.service.removeAdmin('eu_1', { playFabId: PLAYFAB })
+          : h.service.removeGlobalAdmin({ playFabId: PLAYFAB, serverIds: ['eu_1'] });
+      await turn();
+      const beforeRelease = [...h.manager.events];
+      write.resolve();
+      expect((await adding).ok).toBe(true);
+      expect((await removing).ok).toBe(true);
+      expect(h.actual.get('eu_1')?.has(PLAYFAB)).toBe(false);
+      expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+      expect(await h.rosterStore.findAll()).toEqual([]);
+      expect(await h.activityStore.findOpenActivity()).toEqual([]);
+      expect(beforeRelease).toEqual([`send:eu_1:addadmin ${PLAYFAB}`]);
+    },
+  );
+
+  it('serializes remove then add through a held roster deletion', async () => {
+    const h = concurrentSetup();
+    await h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    h.manager.events.length = 0;
+    const entered = gate();
+    const write = gate();
+    const original = h.rosterStore.remove.bind(h.rosterStore);
+    vi.spyOn(h.rosterStore, 'remove').mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await write.promise;
+      return original(...args);
+    });
+    const removing = h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+    await entered.promise;
+    const adding = h.service.addAdmin('eu_1', { playFabId: PLAYFAB_LOWER });
+    await turn();
+    const beforeRelease = [...h.manager.events];
+    write.resolve();
+    expect((await removing).ok).toBe(true);
+    expect((await adding).ok).toBe(true);
+    expect(h.actual.get('eu_1')?.has(PLAYFAB)).toBe(true);
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
+    expect(await h.rosterStore.findAll()).toHaveLength(1);
+    expect(await h.activityStore.findOpenActivity()).toHaveLength(1);
+    expect(beforeRelease).toEqual([`send:eu_1:removeadmin ${PLAYFAB}`]);
+  });
+
+  it.each(['persistence', 'compensation'] as const)(
+    'keeps a newer add behind failed %s',
+    async (heldStage) => {
+      const h = concurrentSetup();
+      const entered = gate();
+      const release = gate();
+      vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(async () => {
+        if (heldStage === 'persistence') {
+          entered.resolve();
+          await release.promise;
+        }
+        throw new Error('DB unavailable');
+      });
+      const server = h.manager.getServer('eu_1')!;
+      const original = server.handler;
+      server.handler = async (command) => {
+        if (heldStage === 'compensation' && command.startsWith('removeadmin')) {
+          entered.resolve();
+          await release.promise;
+        }
+        return original(command);
+      };
+      const failed = h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+      await entered.promise;
+      const adding = h.service.addAdmin('eu_1', { playFabId: PLAYFAB_LOWER });
+      await turn();
+      release.resolve();
+      expect(await failed).toMatchObject({ ok: false, rolledBack: true });
+      expect((await adding).ok).toBe(true);
+      expect(h.actual.get('eu_1')?.has(PLAYFAB)).toBe(true);
+      expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
+      expect(await h.rosterStore.findAll()).toHaveLength(1);
+      expect(h.manager.events.filter((event) => event.startsWith('send:'))).toEqual([
+        `send:eu_1:addadmin ${PLAYFAB}`,
+        `send:eu_1:removeadmin ${PLAYFAB}`,
+        `send:eu_1:addadmin ${PLAYFAB}`,
+      ]);
+    },
+  );
+
+  it('keeps activity completion inside the mutation turn', async () => {
+    const h = concurrentSetup();
+    const entered = gate();
+    const activity = gate();
+    const original = h.service.activity.startSession.bind(h.service.activity);
+    vi.spyOn(h.service.activity, 'startSession').mockImplementationOnce(async (input) => {
+      entered.resolve();
+      await activity.promise;
+      return original(input);
+    });
+    const adding = h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    await entered.promise;
+    const removing = h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+    await turn();
+    activity.resolve();
+    await Promise.all([adding, removing]);
+    expect(await h.activityStore.findOpenActivity()).toEqual([]);
+    expect(h.service.activity.getActiveSessions()).toEqual([]);
+  });
+
+  it('lets other players and servers finish while one target is blocked', async () => {
+    const h = concurrentSetup();
+    const entered = gate();
+    const write = gate();
+    const original = h.rosterStore.upsert.bind(h.rosterStore);
+    vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(async (record) => {
+      entered.resolve();
+      await write.promise;
+      return original(record);
+    });
+    const adding = h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    await entered.promise;
+    try {
+      expect((await h.service.addAdmin('eu_1', { playFabId: OTHER_PLAYFAB })).ok).toBe(true);
+      expect((await h.service.addAdmin('na_1', { playFabId: PLAYFAB })).ok).toBe(true);
+      expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+    } finally {
+      write.resolve();
+      await adding;
+    }
+  });
+
+  it('continues queued work after an unexpected rejection', async () => {
+    const h = concurrentSetup();
+    const entered = gate();
+    const write = gate();
+    const original = h.rosterStore.upsert.bind(h.rosterStore);
+    vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(async (record) => {
+      entered.resolve();
+      await write.promise;
+      return original(record);
+    });
+    const setLiveAdmin = h.manager.setLiveAdmin.bind(h.manager);
+    vi.spyOn(h.manager, 'setLiveAdmin').mockImplementation((serverId, id, isAdmin) => {
+      if (isAdmin) throw new Error('Unexpected cache error');
+      return setLiveAdmin(serverId, id, isAdmin);
+    });
+    const failed = expect(h.service.addAdmin('eu_1', { playFabId: PLAYFAB })).rejects.toThrow(
+      'Unexpected cache error',
+    );
+    await entered.promise;
+    const removing = h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+    write.resolve();
+    await failed;
+    expect((await removing).ok).toBe(true);
+    expect(h.actual.get('eu_1')?.has(PLAYFAB)).toBe(false);
+    expect(await h.rosterStore.findAll()).toEqual([]);
+  });
+
+  it('keeps the next mutation queued when an earlier turn finishes', async () => {
+    const h = concurrentSetup();
+    const firstEntered = gate();
+    const firstWrite = gate();
+    const secondEntered = gate();
+    const secondWrite = gate();
+    const upsert = h.rosterStore.upsert.bind(h.rosterStore);
+    const remove = h.rosterStore.remove.bind(h.rosterStore);
+    vi.spyOn(h.rosterStore, 'upsert').mockImplementationOnce(async (record) => {
+      firstEntered.resolve();
+      await firstWrite.promise;
+      return upsert(record);
+    });
+    vi.spyOn(h.rosterStore, 'remove').mockImplementationOnce(async (...args) => {
+      secondEntered.resolve();
+      await secondWrite.promise;
+      return remove(...args);
+    });
+    const first = h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    await firstEntered.promise;
+    const second = h.service.removeAdmin('eu_1', { playFabId: PLAYFAB });
+    firstWrite.resolve();
+    await first;
+    await secondEntered.promise;
+    const third = h.service.addAdmin('eu_1', { playFabId: PLAYFAB });
+    await turn();
+    const beforeRelease = [...h.manager.events];
+    secondWrite.resolve();
+    expect((await second).ok).toBe(true);
+    expect((await third).ok).toBe(true);
+    expect(beforeRelease.filter((event) => event.startsWith('send:'))).toEqual([
+      `send:eu_1:addadmin ${PLAYFAB}`,
+      `send:eu_1:removeadmin ${PLAYFAB}`,
+    ]);
+    expect(h.actual.get('eu_1')?.has(PLAYFAB)).toBe(true);
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
+    expect(await h.rosterStore.findAll()).toHaveLength(1);
   });
 });
