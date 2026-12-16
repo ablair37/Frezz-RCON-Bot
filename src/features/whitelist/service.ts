@@ -83,7 +83,7 @@ export class WhitelistService {
   private started = false;
   private generation = 0;
   private readonly revisions = new Map<string, number>();
-  private readonly pendingWrites = new Map<string, number>();
+  private readonly pendingWrites = new Map<string, Set<Promise<unknown>>>();
   private readonly onLogin: (payload: ServerLoginEvent) => void;
 
   constructor(options: WhitelistServiceOptions) {
@@ -138,13 +138,29 @@ export class WhitelistService {
   private async change<T>(serverId: string, operation: () => Promise<T>): Promise<T> {
     const invalidate = () => this.revisions.set(serverId, (this.revisions.get(serverId) ?? 0) + 1);
     invalidate();
-    this.pendingWrites.set(serverId, (this.pendingWrites.get(serverId) ?? 0) + 1);
+    let pending = this.pendingWrites.get(serverId);
+    if (!pending) {
+      pending = new Set();
+      this.pendingWrites.set(serverId, pending);
+    }
+    const task = (async () => operation())();
+    pending.add(task);
     try {
-      return await operation();
+      return await task;
     } finally {
       invalidate();
-      this.pendingWrites.set(serverId, (this.pendingWrites.get(serverId) ?? 1) - 1);
+      pending.delete(task);
     }
+  }
+
+  private hasPendingWrites(serverId: string): boolean {
+    return (this.pendingWrites.get(serverId)?.size ?? 0) > 0;
+  }
+
+  /** Resolves once every write pending on the server right now has settled (success or failure). */
+  private async settlePendingWrites(serverId: string): Promise<void> {
+    const pending = this.pendingWrites.get(serverId);
+    if (pending && pending.size > 0) await Promise.allSettled([...pending]);
   }
 
   private toView(serverId: string, record: WhitelistRecord | null): ServerWhitelist {
@@ -365,13 +381,20 @@ export class WhitelistService {
       payload.serverId,
       { ...payload.player, joinedAt: new Date(payload.player.joinedAt) },
       this.generation,
+      { waitForWrites: true },
     );
   }
 
+  /**
+   * `waitForWrites` (login checks) makes a retry wait for the server's pending writes to settle,
+   * so a slow write cannot use up the retries and skip the check. Batch enforcement keeps
+   * immediate retries so an admin command never blocks on a held write.
+   */
   private async checkPlayer(
     serverId: string,
     player: OnlinePlayer,
     generation: number,
+    { waitForWrites = false }: { waitForWrites?: boolean } = {},
     retries = 2,
   ): Promise<LoginCheckResult> {
     const rawId = player.playFabId;
@@ -389,13 +412,13 @@ export class WhitelistService {
       return { action: 'failed', playFabId: rawId, error: message };
     }
     if (generation !== this.generation) return { action: 'ignored' };
-    if (
-      revision !== (this.revisions.get(serverId) ?? 0) ||
-      (this.pendingWrites.get(serverId) ?? 0) > 0
-    ) {
-      return retries > 0
-        ? this.checkPlayer(serverId, player, generation, retries - 1)
-        : { action: 'ignored' };
+    if (revision !== (this.revisions.get(serverId) ?? 0) || this.hasPendingWrites(serverId)) {
+      if (retries <= 0) return { action: 'ignored' };
+      if (waitForWrites) {
+        await this.settlePendingWrites(serverId);
+        if (generation !== this.generation) return { action: 'ignored' };
+      }
+      return this.checkPlayer(serverId, player, generation, { waitForWrites }, retries - 1);
     }
     if (!state.enabled) {
       return { action: 'disabled' };

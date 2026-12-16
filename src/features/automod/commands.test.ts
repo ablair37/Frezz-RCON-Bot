@@ -6,6 +6,7 @@ import { CommandRegistry } from '../../discord/commands/registry.js';
 import type { CommandContext } from '../../discord/commands/types.js';
 import { createInteractionHandler } from '../../discord/router.js';
 import { createAutoModCommand, setDefaultAutoModService } from './commands.js';
+import { AutoModRefreshError } from './service.js';
 
 const logger = pino({ level: 'silent' });
 const service = () => ({
@@ -26,6 +27,31 @@ function context(action = 'add', word = ' BadWord* ', page: number | null = null
 afterEach(() => setDefaultAutoModService(undefined));
 
 describe('/automod', () => {
+  it.each(['*', '!!!', '--', 'a*', 'ab*'])(
+    'rejects ineffective or overly broad entry %s',
+    async (word) => {
+      const words = service();
+      await createAutoModCommand(words).execute(context('add', word));
+      expect(words.addWord).not.toHaveBeenCalled();
+    },
+  );
+  it('collapses internal whitespace for persisted edits', async () => {
+    const words = service();
+    await createAutoModCommand(words).execute(context('add', ' bad   word '));
+    expect(words.addWord).toHaveBeenCalledWith('bad word', '100000000000003');
+  });
+
+  it.each(['add', 'remove'])(
+    'reports a saved %s with an unconfirmed live refresh',
+    async (action) => {
+      const words = service();
+      words.addWord.mockRejectedValue(new AutoModRefreshError());
+      words.removeWord.mockRejectedValue(new AutoModRefreshError());
+      const ctx = context(action);
+      await createAutoModCommand(words).execute(ctx);
+      expect(ctx.reply).toHaveBeenCalledWith(new AutoModRefreshError().message);
+    },
+  );
   it('normalizes edits and preserves the author', async () => {
     const words = service();
     const command = createAutoModCommand(words);
