@@ -52,6 +52,7 @@ const ingameFactories: Record<string, string[]> = {
   registerInGameWarnCommands: ['warn', 'unwarn'],
   createInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
   registerInGameModerationCommands: ['ban', 'kick', 'mute', 'unban', 'unmute', 'kill'],
+  registerMapVoteCommands: ['votemap', 'cancelmapvote'],
   createTimeleftCommand: ['timeleft'],
   createRequestAdminCommand: ['requestadmin'],
   createInGameLinkCommand: ['link'],
@@ -60,6 +61,8 @@ const ingameFactories: Record<string, string[]> = {
   registerDefaultInGameCommands: [
     'tp',
     'tpwith',
+    'votemap',
+    'cancelmapvote',
     'warn',
     'unwarn',
     'timeleft',

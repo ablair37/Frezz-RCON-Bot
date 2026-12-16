@@ -1,3 +1,4 @@
+import { MapVoteService } from './features/mapvote/index.js';
 import {
   MongoTeleportStore,
   TeleportService,
@@ -75,6 +76,7 @@ import {
   type ServerDownEvent,
   type ServerUpEvent,
   type ServerPunishmentEvent,
+  type ServerChatEvent,
 } from './servers/index.js';
 import {
   createPunishmentReportSink,
@@ -85,8 +87,21 @@ import {
 /** Construct the production graph without opening connections. */
 export function createRuntimeServices(config: AppConfig, logger: Logger) {
   const pending = new Set<Promise<unknown>>();
+  const pendingEvents = new Set<Promise<unknown>>();
   let acceptingCommands = false;
   let teleportReady = false;
+  let intakeStopped = false;
+  for (const server of config.servers) {
+    if (
+      !server.rcon.punishmentActor &&
+      (server.automod || config.warns.thresholds.some((step) => step.action !== 'message'))
+    ) {
+      logger.warn(
+        { serverId: server.id },
+        'Missing punishmentActor: automated punishments will fail closed on this server',
+      );
+    }
+  }
   const manager = new ServerManager({
     servers: config.servers,
     discordRoles: config.discord.roles,
@@ -134,7 +149,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         if (!acceptingCommands)
           return ctx.reply('The bot is stopping; try again after it restarts.');
         const task = Promise.resolve().then(() => command.execute(ctx));
-        track(task, 'Discord command');
+        track(task, 'Discord command', false, false);
         return task;
       },
     })),
@@ -393,7 +408,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     alertSink: async (alert) => {
       await sendChannelMessage(discord.client, alert.channelId, {
         content:
-          `AutoMod ${alert.kind}: ${escapeDiscordText(alert.playerName)} (${alert.playFabId})\n${alert.action ?? 'No action'}: ${alert.outcome}\n${escapeDiscordText(alert.detail ?? alert.matchedWords.join(', '))}`.slice(
+          `AutoMod ${alert.kind} on ${escapeDiscordText(alert.serverName)}: ${escapeDiscordText(alert.playerName)} (${alert.playFabId})\n${alert.action ?? 'No action'}: ${alert.outcome}; count: ${alert.count ?? 'unknown'}; duration: ${alert.durationMinutes ?? 'n/a'} minutes\n${escapeDiscordText(alert.detail ?? alert.matchedWords.join(', '))}${alert.text ? `\nText: ${escapeDiscordText(alert.text)}` : ''}`.slice(
             0,
             2000,
           ),
@@ -401,7 +416,9 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       });
     },
   });
+  const mapvote = new MapVoteService({ servers: config.servers, manager, logger });
   registerDefaultInGameCommands(router, {
+    mapvote,
     manager,
     killstreaks,
     moderation,
@@ -414,15 +431,21 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
   });
 
-  function track(operation: Promise<unknown>, label: string): void {
+  function track(
+    operation: Promise<unknown>,
+    label: string,
+    events = false,
+    logError = true,
+  ): void {
+    const tasks = events ? pendingEvents : pending;
     const task = operation
       .catch((error: unknown) => {
-        logger.error({ err: error, service: label }, 'Runtime event handler failed');
+        if (logError) logger.error({ err: error, service: label }, 'Runtime event handler failed');
       })
       .finally(() => {
-        pending.delete(task);
+        tasks.delete(task);
       });
-    pending.add(task);
+    tasks.add(task);
   }
   const onPunishment = (event: ServerPunishmentEvent): void => {
     track(
@@ -430,7 +453,11 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         serverName: event.serverName,
       }),
       'punishments',
+      true,
     );
+  };
+  const onChatCommand = (event: ServerChatEvent): void => {
+    if (acceptingCommands) track(router.handleChatEvent(event), 'in-game command');
   };
   const onDown = (event: ServerDownEvent): void => {
     track(
@@ -439,6 +466,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         allowedMentions: { parse: [], roles: [...event.pingRoleIds] },
       }),
       'serverDown',
+      true,
     );
   };
   const onUp = (event: ServerUpEvent): void => {
@@ -447,6 +475,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         content: `${escapeMarkdown(event.serverName)} is back online.`,
       }),
       'serverUp',
+      true,
     );
   };
   return {
@@ -457,6 +486,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     whitelist,
     activityFeed,
     killstreaks,
+    mapvote,
     relay,
     status,
     router,
@@ -487,9 +517,15 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     async initializeEscalations() {
       if (handleEscalation) await EscalationModel.createIndexes();
     },
-    async stopCommandIntake() {
+    stopCommandIntake() {
       acceptingCommands = false;
-      await Promise.allSettled([...pendingEscalations]);
+      mapvote.stop();
+      if (!intakeStopped) {
+        intakeStopped = true;
+        // Detaches synchronously; queued AutoMod work drains with RCON still connected.
+        track(automod.stop(), 'AutoMod shutdown');
+        track(Promise.allSettled([...pendingEscalations]), 'escalation shutdown');
+      }
     },
     installHooks() {
       acceptingCommands = true;
@@ -510,6 +546,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       });
       return () => {
         setDefaultTeleportService(undefined);
+        mapvote.stop();
         setDefaultWarnCommandOptions(undefined);
         setDefaultAutoModService(undefined);
         setDefaultModerationDeps({});
@@ -524,14 +561,16 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     attach() {
       const detachTeleport = teleportReady ? teleport.attach(manager) : () => undefined;
-      const detachRouter = router.attach(manager);
+      mapvote.attach(manager);
+      manager.on('chat', onChatCommand);
       const detachKillstreaks = killstreaks.attach(manager);
       manager.on('punishment', onPunishment);
       manager.on('serverDown', onDown);
       manager.on('serverUp', onUp);
       return () => {
         detachTeleport();
-        detachRouter();
+        mapvote.stop();
+        manager.off('chat', onChatCommand);
         detachKillstreaks();
         manager.off('punishment', onPunishment);
         manager.off('serverDown', onDown);
@@ -539,8 +578,16 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       };
     },
     async drain() {
-      await Promise.allSettled([...pending]);
-      await warns.flush();
+      do {
+        await Promise.allSettled([...pending, ...pendingEvents]);
+        await warns.flush();
+        await punishments.flush();
+      } while (pending.size || pendingEvents.size);
+    },
+    async drainReports() {
+      // RCON is closed and listeners detached. Do not rejoin timed-out commands,
+      // but finish any punishment broadcasts received during connection teardown.
+      await Promise.allSettled([...pendingEvents]);
       await punishments.flush();
     },
   };
@@ -573,16 +620,35 @@ export function createApplication(
     if (stopRequested) throw new Error('Application stopped during startup');
   }
   async function clean() {
-    await services?.stopCommandIntake();
+    services?.stopCommandIntake();
     const failures: unknown[] = [];
-    while (cleanup.length) {
-      const entry = cleanup.pop()!;
+    // Leave room for the process handler's 10-second emergency deadline. A stalled
+    // command must not prevent sockets, hooks and the database from being closed.
+    const deadline = Date.now() + 8000;
+    async function stopEntry(entry: { name: string; stop: () => unknown }, limitMs = Infinity) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await entry.stop();
+        await Promise.race([
+          Promise.resolve().then(entry.stop),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Shutdown timed out while draining ${entry.name}`)),
+              Math.max(1, Math.min(limitMs, deadline - Date.now())),
+            );
+          }),
+        ]);
       } catch (error) {
         failures.push(error);
         logger.error({ err: error, service: entry.name }, 'Service cleanup failed');
+      } finally {
+        clearTimeout(timer);
       }
+    }
+    // Keep punishment listeners, Discord, RCON and Mongo alive while commands finish.
+    if (services) await stopEntry({ name: 'command drain', stop: () => services!.drain() }, 4000);
+    while (cleanup.length) {
+      const entry = cleanup.pop()!;
+      await stopEntry(entry);
     }
     if (failures.length) throw new AggregateError(failures, 'Application cleanup failed');
   }
@@ -606,7 +672,7 @@ export function createApplication(
         stop: () => runtime.policyNotifications.stop(),
       });
       runtime.policyNotifications.start();
-      cleanup.push({ name: 'event drain', stop: () => runtime.drain() });
+      cleanup.push({ name: 'report drain', stop: () => runtime.drainReports() });
       cleanup.push({ name: 'admin activity', stop: () => runtime.admins.stop() });
       cleanup.push({ name: 'chat relay', stop: () => runtime.relay.stop() });
       await runtime.relay.start();

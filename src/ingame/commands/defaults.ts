@@ -1,3 +1,4 @@
+import { registerMapVoteCommands, type MapVoteService } from '../../features/mapvote/index.js';
 import {
   createTeleportInGameCommands,
   type TeleportService,
@@ -25,6 +26,7 @@ export interface DefaultInGameCommandOptions {
   moderation: Omit<InGameModerationOptions, 'manager'>;
   link?: InGameLinkOptions;
   teleport?: TeleportService;
+  mapvote?: MapVoteService;
   warns?: WarnCommandOptions;
 }
 
@@ -34,6 +36,7 @@ export function registerDefaultInGameCommands(
   options: DefaultInGameCommandOptions,
 ): void {
   for (const command of createTeleportInGameCommands(options.teleport)) router.register(command);
+  registerMapVoteCommands(router, options.mapvote);
   router.register(createTimeleftCommand(options.manager));
   router.register(createRequestAdminCommand(options.requestAdmin));
   router.register(createInGameLinkCommand(options.link));
