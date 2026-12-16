@@ -1,5 +1,7 @@
 import type { Logger } from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createPlayerLinkService } from '../identity/index.js';
+import { createInMemoryPlayerLinkStore } from '../identity/fixtures/in-memory-store.js';
 import { AdminService, isAdminCommandSuccessResponse } from './index.js';
 import {
   createInMemoryAdminActivityStore,
@@ -9,6 +11,7 @@ import type {
   AdminManagerPort,
   AdminRosterStore,
   AdminServerConnectionLike,
+  GlobalAdminResult,
   ServerAdminResult,
 } from './types.js';
 
@@ -16,6 +19,7 @@ const PLAYFAB = '8DB047B901A3A6D0';
 const PLAYFAB_LOWER = '8db047b901a3a6d0';
 const OTHER_PLAYFAB = 'A1B2C3D4E5F60718';
 const DISCORD_ID = '100000000000000001';
+const DISCORD_ID_2 = '100000000000000002';
 const DISCORD_USERNAME = 'mod_guy';
 
 class FakeServer implements AdminServerConnectionLike {
@@ -90,17 +94,20 @@ function setup(options?: { now?: () => Date; persistenceTimeoutMs?: number; logg
   manager.addServer(new FakeServer('na_1', 'NA #1'));
   const rosterStore = createInMemoryAdminRosterStore();
   const activityStore = createInMemoryAdminActivityStore();
+  const linkStore = createInMemoryPlayerLinkStore();
+  const linkService = createPlayerLinkService({ store: linkStore });
   const service = new AdminService({
     manager,
     rosterStore,
     activityStore,
+    linkService,
     ...(options?.now ? { now: options.now } : {}),
     ...(options?.persistenceTimeoutMs !== undefined
       ? { persistenceTimeoutMs: options.persistenceTimeoutMs }
       : {}),
     ...(options?.logger ? { logger: options.logger } : {}),
   });
-  return { manager, rosterStore, activityStore, service };
+  return { manager, rosterStore, activityStore, linkStore, linkService, service };
 }
 
 describe('isAdminCommandSuccessResponse', () => {
@@ -370,6 +377,453 @@ describe('AdminService per-server mutations', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ durationSeconds: 1800, adminName: 'ModGuy' });
     expect(rows[0]?.endedAt?.toISOString()).toBe('2026-01-01T10:30:00.000Z');
+  });
+});
+
+describe('AdminService onboarding identity linking', () => {
+  it('binds Discord onboarding through PlayerLinkService and writes the linked fields to the roster', async () => {
+    const { manager, rosterStore, linkService, service } = setup();
+    const result = await service.addAdmin('eu_1', {
+      playFabId: PLAYFAB_LOWER,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.identityLink).toEqual({
+      ok: true,
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+      created: true,
+    });
+    expect(await linkService.findByPlayFab(PLAYFAB)).toMatchObject({
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+    expect(await linkService.findByDiscord(DISCORD_ID)).toMatchObject({
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+    });
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
+    expect(await rosterStore.findByServer('eu_1')).toEqual([
+      expect.objectContaining({
+        playFabId: PLAYFAB,
+        serverId: 'eu_1',
+        discordId: DISCORD_ID,
+        discordUsername: DISCORD_USERNAME,
+      }),
+    ]);
+  });
+
+  it('preserves an existing Discord link on DISCORD_CONFLICT and omits Discord roster fields', async () => {
+    const { rosterStore, linkService, service } = setup();
+    await linkService.bindAdmin({
+      playFabId: OTHER_PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: 'existing_admin',
+      linkedBy: 'onboarding',
+    });
+
+    const result = await service.addAdmin('eu_1', {
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.identityLink).toMatchObject({
+      ok: false,
+      code: 'DISCORD_CONFLICT',
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+    });
+    if (!result.identityLink || result.identityLink.ok) {
+      throw new Error('expected DISCORD_CONFLICT link outcome');
+    }
+    expect(result.identityLink.error).toContain('already linked to another PlayFab ID');
+    expect(result.identityLink.error).toContain('existing link preserved');
+    const roster = await rosterStore.findByServer('eu_1');
+    expect(roster).toHaveLength(1);
+    expect(roster[0]?.discordId).toBeUndefined();
+    expect(roster[0]?.discordUsername).toBeUndefined();
+    expect(await linkService.findByPlayFab(PLAYFAB)).toBeNull();
+    expect(await linkService.findByPlayFab(OTHER_PLAYFAB)).toMatchObject({
+      playFabId: OTHER_PLAYFAB,
+      discordId: DISCORD_ID,
+    });
+    expect(await linkService.findByDiscord(DISCORD_ID)).toMatchObject({
+      playFabId: OTHER_PLAYFAB,
+    });
+  });
+
+  it('preserves an existing PlayFab link on PLAYFAB_CONFLICT and omits Discord roster fields', async () => {
+    const { rosterStore, linkService, service } = setup();
+    await linkService.bindAdmin({
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID_2,
+      discordUsername: 'existing_owner',
+      linkedBy: 'onboarding',
+    });
+
+    const result = await service.addAdmin('na_1', {
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.identityLink).toMatchObject({
+      ok: false,
+      code: 'PLAYFAB_CONFLICT',
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+    });
+    if (!result.identityLink || result.identityLink.ok) {
+      throw new Error('expected PLAYFAB_CONFLICT link outcome');
+    }
+    expect(result.identityLink.error).toContain('already linked to another Discord user');
+    expect(result.identityLink.error).toContain('existing link preserved');
+    const roster = await rosterStore.findByServer('na_1');
+    expect(roster).toHaveLength(1);
+    expect(roster[0]?.discordId).toBeUndefined();
+    expect(roster[0]?.discordUsername).toBeUndefined();
+    expect(await linkService.findByPlayFab(PLAYFAB)).toMatchObject({
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID_2,
+    });
+    expect(await linkService.findByDiscord(DISCORD_ID)).toBeNull();
+  });
+
+  it('reports link database failures while still adding the admin without Discord roster fields', async () => {
+    const { manager, rosterStore, activityStore } = setup();
+    const baseStore = createInMemoryPlayerLinkStore();
+    baseStore.failNext('findLinkByPlayFab', new Error('link store offline'));
+    const failingLinkService = createPlayerLinkService({ store: baseStore });
+    const warn = vi.fn<(payload: unknown, message: string) => void>();
+    const service = new AdminService({
+      manager,
+      rosterStore,
+      activityStore,
+      linkService: failingLinkService,
+      logger: { warn } as unknown as Logger,
+    });
+
+    const result = await service.addAdmin('eu_1', {
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.identityLink).toMatchObject({
+      ok: false,
+      code: 'LINK_FAILED',
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+    });
+    if (!result.identityLink || result.identityLink.ok) {
+      throw new Error('expected LINK_FAILED outcome');
+    }
+    expect(result.identityLink.error).toContain('link store offline');
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ playFabId: PLAYFAB, discordId: DISCORD_ID }),
+      'Onboarding identity link failed',
+    );
+    const payload = warn.mock.calls[0]?.[0];
+    if (typeof payload !== 'object' || payload === null || !('err' in payload)) {
+      throw new Error('expected logger payload with err');
+    }
+    expect(payload.err).toBeInstanceOf(Error);
+    const roster = await rosterStore.findByServer('eu_1');
+    expect(roster).toHaveLength(1);
+    expect(roster[0]?.discordId).toBeUndefined();
+    expect(roster[0]?.discordUsername).toBeUndefined();
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
+  });
+
+  it('does not attempt a link when RCON rejects the addadmin command', async () => {
+    const { manager, rosterStore, linkService, service } = setup();
+    const eu = manager.getServer('eu_1');
+    if (!eu) throw new Error('missing test server');
+    eu.handler = () => 'Unknown command';
+    const bindSpy = vi.spyOn(linkService, 'bindAdmin');
+
+    const result = await service.addAdmin('eu_1', {
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.identityLink).toBeUndefined();
+    expect(bindSpy).not.toHaveBeenCalled();
+    expect(await rosterStore.findAll()).toEqual([]);
+    expect(await linkService.findByPlayFab(PLAYFAB)).toBeNull();
+    bindSpy.mockRestore();
+  });
+
+  it('reports the link outcome when roster persistence fails and RCON is rolled back', async () => {
+    const { manager, linkService } = setup();
+    const failingRoster: AdminRosterStore = {
+      upsert: () => Promise.reject(new Error('Mongo write failed')),
+      remove: () => Promise.resolve(false),
+      findByServer: () => Promise.resolve([]),
+      findAll: () => Promise.resolve([]),
+    };
+    const service = new AdminService({
+      manager,
+      rosterStore: failingRoster,
+      activityStore: createInMemoryAdminActivityStore(),
+      linkService,
+    });
+
+    const result = await service.addAdmin('eu_1', {
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.rolledBack).toBe(true);
+    expect(result.error).toContain('Mongo write failed');
+    expect(result.identityLink).toMatchObject({
+      ok: true,
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+    });
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+  });
+
+  it('binds global onboarding once and keeps identity claims off per-server results', async () => {
+    const { manager, rosterStore, linkService, service } = setup();
+    const eu = manager.getServer('eu_1');
+    if (!eu) throw new Error('missing test server');
+    eu.handler = () => 'Unknown command';
+    const bindSpy = vi.spyOn(linkService, 'bindAdmin');
+
+    const result = await service.addGlobalAdmin({
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+
+    expect(bindSpy).toHaveBeenCalledTimes(1);
+    expect(result.ok).toBe(false);
+    expect(result.succeeded.map((entry) => entry.serverId)).toEqual(['na_1']);
+    expect(result.failed.map((entry) => entry.serverId)).toEqual(['eu_1']);
+    expect(result.results.every((entry) => entry.identityLink === undefined)).toBe(true);
+    expect(result.identityLink).toEqual({
+      ok: true,
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+      created: true,
+    });
+    expect(await rosterStore.findAll()).toEqual([
+      expect.objectContaining({
+        serverId: 'na_1',
+        playFabId: PLAYFAB,
+        discordId: DISCORD_ID,
+        discordUsername: DISCORD_USERNAME,
+      }),
+    ]);
+    bindSpy.mockRestore();
+  });
+
+  it('reports a single global link conflict while preserving the existing mapping', async () => {
+    const { manager, rosterStore, linkService, service } = setup();
+    await linkService.bindAdmin({
+      playFabId: OTHER_PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: 'existing_admin',
+      linkedBy: 'onboarding',
+    });
+    const bindSpy = vi.spyOn(linkService, 'bindAdmin');
+
+    const result = await service.addGlobalAdmin({
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+
+    expect(bindSpy).toHaveBeenCalledTimes(1);
+    expect(result.ok).toBe(true);
+    expect(result.results.every((entry) => entry.identityLink === undefined)).toBe(true);
+    expect(result.identityLink).toMatchObject({
+      ok: false,
+      code: 'DISCORD_CONFLICT',
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+    });
+    const roster = await rosterStore.findAll();
+    expect(roster).toHaveLength(2);
+    expect(roster.every((entry) => entry.discordId === undefined)).toBe(true);
+    expect(roster.every((entry) => entry.discordUsername === undefined)).toBe(true);
+    expect(manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(true);
+    expect(manager.isLiveAdmin('na_1', PLAYFAB)).toBe(true);
+    expect(await linkService.findByPlayFab(OTHER_PLAYFAB)).toMatchObject({
+      playFabId: OTHER_PLAYFAB,
+      discordId: DISCORD_ID,
+    });
+    expect(await linkService.findByPlayFab(PLAYFAB)).toBeNull();
+    bindSpy.mockRestore();
+  });
+
+  it('never binds an identity on remove mutations even when a discordId is supplied', async () => {
+    const { linkService, service } = setup();
+    const bindSpy = vi.spyOn(linkService, 'bindAdmin');
+    await service.removeAdmin('eu_1', {
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+    await service.removeGlobalAdmin({
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+    expect(bindSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not bind a global identity when every server rejects the admin', async () => {
+    const { manager, linkService, service } = setup();
+    for (const server of manager.getAllServers()) {
+      server.handler = () => 'Unknown command';
+    }
+    const bindSpy = vi.spyOn(linkService, 'bindAdmin');
+
+    const result = await service.addGlobalAdmin({
+      playFabId: PLAYFAB,
+      discordId: DISCORD_ID,
+      discordUsername: DISCORD_USERNAME,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.identityLink).toBeUndefined();
+    expect(bindSpy).not.toHaveBeenCalled();
+    expect(await linkService.findByPlayFab(PLAYFAB)).toBeNull();
+    bindSpy.mockRestore();
+  });
+});
+
+describe('AdminService onboarding link deadline', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const onboarding = {
+    playFabId: PLAYFAB,
+    discordId: DISCORD_ID,
+    discordUsername: DISCORD_USERNAME,
+  };
+
+  it('bounds a hung link store so the add finishes and a later remove still runs', async () => {
+    vi.useFakeTimers();
+    const h = setup({ persistenceTimeoutMs: 25 });
+    h.linkStore.findLinkByPlayFab = () => new Promise(() => {});
+    let added: ServerAdminResult | undefined;
+    let removed: ServerAdminResult | undefined;
+    const adding = h.service.addAdmin('eu_1', onboarding).then((value) => {
+      added = value;
+    });
+    const removing = h.service.removeAdmin('eu_1', { playFabId: PLAYFAB }).then((value) => {
+      removed = value;
+    });
+
+    await vi.advanceTimersByTimeAsync(26);
+
+    expect(added).toMatchObject({
+      ok: true,
+      identityLink: { ok: false, code: 'LINK_TIMEOUT', playFabId: PLAYFAB, discordId: DISCORD_ID },
+    });
+    if (added?.identityLink?.ok !== false) throw new Error('expected LINK_TIMEOUT outcome');
+    expect(added.identityLink.error).toMatch(/timed out.*outcome.*unknown/i);
+    expect(removed).toMatchObject({ ok: true, action: 'remove' });
+    await Promise.all([adding, removing]);
+    expect(h.manager.events).toEqual([
+      `send:eu_1:addadmin ${PLAYFAB}`,
+      `cache:eu_1:${PLAYFAB}:true`,
+      `send:eu_1:removeadmin ${PLAYFAB}`,
+      `cache:eu_1:${PLAYFAB}:false`,
+    ]);
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+    expect(await h.rosterStore.findAll()).toEqual([]);
+  });
+
+  it('bounds a hung link store for a global add so a later global remove still runs', async () => {
+    vi.useFakeTimers();
+    const h = setup({ persistenceTimeoutMs: 25 });
+    h.linkStore.findLinkByPlayFab = () => new Promise(() => {});
+    let added: GlobalAdminResult | undefined;
+    let removed: GlobalAdminResult | undefined;
+    const adding = h.service.addGlobalAdmin(onboarding).then((value) => {
+      added = value;
+    });
+    const removing = h.service.removeGlobalAdmin({ playFabId: PLAYFAB }).then((value) => {
+      removed = value;
+    });
+
+    await vi.advanceTimersByTimeAsync(26);
+
+    expect(added).toMatchObject({
+      ok: true,
+      identityLink: { ok: false, code: 'LINK_TIMEOUT', playFabId: PLAYFAB, discordId: DISCORD_ID },
+    });
+    expect(added?.succeeded.map((entry) => entry.serverId)).toEqual(['eu_1', 'na_1']);
+    expect(removed).toMatchObject({ ok: true });
+    expect(removed?.succeeded.map((entry) => entry.serverId)).toEqual(['eu_1', 'na_1']);
+    await Promise.all([adding, removing]);
+    expect(h.manager.isLiveAdmin('eu_1', PLAYFAB)).toBe(false);
+    expect(h.manager.isLiveAdmin('na_1', PLAYFAB)).toBe(false);
+    expect(await h.rosterStore.findAll()).toEqual([]);
+  });
+
+  it('cancels a timed-out link before it writes, even when the stalled read returns later', async () => {
+    vi.useFakeTimers();
+    const warn = vi.fn<(payload: unknown, message: string) => void>();
+    const h = setup({ persistenceTimeoutMs: 25, logger: { warn } as unknown as Logger });
+    let finishRead!: () => void;
+    const read = new Promise<null>((resolve) => {
+      finishRead = () => resolve(null);
+    });
+    vi.spyOn(h.linkStore, 'findLinkByPlayFab').mockImplementationOnce(() => read);
+    const upsertLink = vi.spyOn(h.linkStore, 'upsertLink');
+
+    const adding = h.service.addAdmin('eu_1', onboarding);
+    await vi.advanceTimersByTimeAsync(26);
+    expect(await adding).toMatchObject({ ok: true, identityLink: { code: 'LINK_TIMEOUT' } });
+    finishRead();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(upsertLink).not.toHaveBeenCalled();
+    expect(await h.linkService.findByPlayFab(PLAYFAB)).toBeNull();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ playFabId: PLAYFAB, discordId: DISCORD_ID }),
+      'Onboarding identity link stopped after its deadline',
+    );
+    const roster = await h.rosterStore.findByServer('eu_1');
+    expect(roster).toHaveLength(1);
+    expect(roster[0]?.discordId).toBeUndefined();
+  });
+
+  it('reports LINK_FAILED and keeps no link when the bind transaction rolls back', async () => {
+    const h = setup();
+    h.linkStore.failNext('deleteUnusedCodesForPlayFab', new Error('code cleanup failed'));
+
+    const result = await h.service.addAdmin('eu_1', onboarding);
+
+    expect(result).toMatchObject({
+      ok: true,
+      identityLink: { ok: false, code: 'LINK_FAILED', playFabId: PLAYFAB, discordId: DISCORD_ID },
+    });
+    expect(await h.linkService.findByPlayFab(PLAYFAB)).toBeNull();
+    const roster = await h.rosterStore.findByServer('eu_1');
+    expect(roster).toHaveLength(1);
+    expect(roster[0]?.discordId).toBeUndefined();
+    expect(roster[0]?.discordUsername).toBeUndefined();
   });
 });
 

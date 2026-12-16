@@ -6,6 +6,7 @@ import {
   adminDeniedMessage,
   confirmAdminAction,
   discordIdentityNote,
+  formatDiscordUserHandle,
   formatGlobalAdminResult,
   getDefaultAdminService,
   readDiscordUserIdentity,
@@ -49,6 +50,11 @@ export function createGlobalAddAdminCommand(options: AdminCommandOptions = {}): 
       const result = await service.addGlobalAdmin({
         playFabId: target.playFabId,
         ...discord,
+        actor: {
+          source: 'discord',
+          name: formatDiscordUserHandle(ctx.interaction.user),
+          discordId: ctx.interaction.user.id,
+        },
       });
       await ctx.reply(formatGlobalAdminResult(result));
     },
