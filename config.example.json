@@ -181,8 +181,8 @@
         "cancelmapvote",
         "warn",
         "unwarn",
-        "resetwarnings",
-        "tp"
+        "tp",
+        "tpwith"
       ]
     },
     {

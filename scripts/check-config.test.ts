@@ -1,6 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { envSchema, rconPasswordEnvName } from '../src/config/env.js';
 import { configSchema } from '../src/config/schema.js';
@@ -73,6 +75,41 @@ describe('offline config check', () => {
     expect(t.output.join('')).toContain('JSON syntax');
     expect(t.output.join('')).not.toContain('synthetic-secret-never-print');
   });
+
+  it('runs validation when the CLI entry path goes through a directory junction', () => {
+    const t = setup();
+    writeFileSync(join(t.cwd, 'config.json'), '{}');
+    const linkedCheckout = join(t.cwd, 'checkout');
+    symlinkSync(
+      fileURLToPath(new URL('../', import.meta.url)),
+      linkedCheckout,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          import.meta.resolve('tsx'),
+          join(linkedCheckout, 'scripts', 'check-config.ts'),
+        ],
+        {
+          cwd: t.cwd,
+          env: { ...t.env, PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT },
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 15_000,
+        },
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain('Configuration check failed');
+      expect(result.stdout).not.toContain('synthetic-');
+    } finally {
+      // Remove only the link before the temporary directory's recursive cleanup.
+      unlinkSync(linkedCheckout);
+    }
+  }, 20_000);
 });
 
 describe('test-server examples', () => {

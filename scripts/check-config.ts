@@ -1,5 +1,6 @@
+import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { ConfigError, loadConfig, type LoadConfigOptions } from '../src/config/load.js';
 
 /** Validate files and env only. Never construct the application or any network client. */
@@ -33,6 +34,9 @@ export function checkConfig(
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (
+  process.argv[1] &&
+  realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]))
+) {
   process.exitCode = checkConfig();
 }
