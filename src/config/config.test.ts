@@ -46,6 +46,7 @@ describe('parseConfig', () => {
       password: 'eu-secret',
     });
     expect(server?.mapVote.enabled).toBe(false);
+    expect(server?.announcements).toBeUndefined();
     expect(server?.killstreaks).toEqual({ enabled: false, countBotKills: false });
     expect(server?.whitelist).toEqual({ enabled: false, kickOnlineOnEnable: true });
     expect(server?.logChannels).toEqual({});
@@ -411,6 +412,89 @@ describe('parseConfig', () => {
         'config.json banLimits.overrides[4]: must enable bypassBanLimits or at least one granular flag (durationCap, permanent, perTargetWindow, perAdminWindow)',
       ]),
     );
+  });
+
+  it('validates servers[].announcements options and rejects invalid intervals or over-length messages', () => {
+    const valid = minimalConfig();
+    valid.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        announcements: {
+          enabled: true,
+          intervalMinutes: 10,
+          order: 'random',
+          messages: ['Welcome to Fred Fights!', 'Type !votemap to change map.'],
+          onJoin: 'Welcome {player}!',
+          onMatchStart: 'Match started! Have fun.',
+          sendWhenEmpty: true,
+        },
+      },
+    ];
+    const parsed = parseConfig(valid, validEnv);
+    expect(parsed.servers[0]?.announcements).toEqual({
+      enabled: true,
+      intervalMinutes: 10,
+      order: 'random',
+      messages: ['Welcome to Fred Fights!', 'Type !votemap to change map.'],
+      onJoin: 'Welcome {player}!',
+      onMatchStart: 'Match started! Have fun.',
+      sendWhenEmpty: true,
+    });
+
+    const emptyBlock = minimalConfig();
+    emptyBlock.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        announcements: {},
+      },
+    ];
+    expect(parseConfig(emptyBlock, validEnv).servers[0]?.announcements).toEqual({
+      enabled: false,
+      intervalMinutes: 15,
+      order: 'sequential',
+      messages: [],
+      sendWhenEmpty: false,
+    });
+
+    const invalid = minimalConfig();
+    invalid.servers = [
+      {
+        id: 'eu_1',
+        name: 'EU 1',
+        rcon: { host: '127.0.0.1', port: 27020 },
+        announcements: {
+          enabled: true,
+          intervalMinutes: 0,
+          order: 'shuffle',
+          messages: ['a'.repeat(201), ';|"\\'],
+          onJoin: 'b'.repeat(201),
+          onMatchStart: '   ',
+        },
+      },
+    ];
+    const problems = problemsFor(invalid);
+    expect(
+      problems.some((p) => p.startsWith('config.json servers[0].announcements.intervalMinutes:')),
+    ).toBe(true);
+    expect(problems.some((p) => p.startsWith('config.json servers[0].announcements.order:'))).toBe(
+      true,
+    );
+    expect(
+      problems.some((p) => p.startsWith('config.json servers[0].announcements.messages[0]:')),
+    ).toBe(true);
+    expect(
+      problems.some((p) => p.startsWith('config.json servers[0].announcements.messages[1]:')),
+    ).toBe(true);
+    expect(problems.some((p) => p.startsWith('config.json servers[0].announcements.onJoin:'))).toBe(
+      true,
+    );
+    expect(
+      problems.some((p) => p.startsWith('config.json servers[0].announcements.onMatchStart:')),
+    ).toBe(true);
   });
 });
 

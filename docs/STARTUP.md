@@ -110,3 +110,32 @@ alerts include the server, source text, count and duration with Discord text esc
 RCON free-text paths share Unicode-aware control/delimiter removal and code-point length limits.
 Automated kick acknowledgments accept `succeeded` or `processed successfully`; timed
 punishments require `processed successfully`, matching in-game moderation.
+
+## Scheduled announcements and rotating MOTD
+
+Per-server `servers[].announcements` settings configure scheduled in-game broadcasts and a
+rotating MOTD:
+
+- `enabled` (default `false`): enables scheduled and event-triggered messages for that server.
+- `intervalMinutes` (default `15`): positive integer cadence for periodic `say` broadcasts.
+- `order` (`"sequential"` | `"random"`, default `"sequential"`): rotates in order (wrapping
+  around) or randomly (avoiding back-to-back repeats when more than one message exists).
+- `messages` (default `[]`): seed message list validated against the 200-character RCON limit.
+- `onJoin` (optional): welcome message sent via `say` when a player joins (`{player}` is
+  sanitized and replaced with the player's name). Mordhau RCON has no private-message transport,
+  so join welcomes broadcast via `say`.
+- `onMatchStart` (optional): message sent via `say` when `matchstate` transitions into
+  `in_progress`.
+- `sendWhenEmpty` (default `false`): skips scheduled and `onMatchStart` broadcasts when 0 players
+  are online unless set to `true`.
+
+Discord admins with role access run `/announcements` (`list`, `add`, `remove`, `reorder`) per
+server. Edits persist to the `server_announcements` MongoDB collection and update the live service
+immediately without a restart; messages that are empty or exceed 200 characters after
+`sanitizeRconFreeText` are rejected at add time.
+
+Timers start only while a server is connected, clear on disconnect, and schedule one fresh
+interval on reconnect with no catch-up burst. `AnnouncementService.stop({ timeoutMs })` clears
+all timer handles, detaches manager listeners, and awaits in-flight sends within `#129`'s
+bounded shutdown budget. Startup wiring in `src/bootstrap.ts` is queued separately on #131.
+
