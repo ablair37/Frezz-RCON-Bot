@@ -75,7 +75,11 @@ class MemoryStore implements EscalationStore {
     this.rows.set(row.id, structuredClone(row));
     return Promise.resolve();
   }
-  transition(id: string, from: EscalationStatus, patch: Partial<EscalationRequest>) {
+  transition(
+    id: string,
+    from: EscalationStatus,
+    patch: Partial<EscalationRequest>,
+  ): Promise<EscalationRequest | null> {
     const row = this.rows.get(id);
     if (!row || row.status !== from) return Promise.resolve(null);
     Object.assign(row, structuredClone(patch));
