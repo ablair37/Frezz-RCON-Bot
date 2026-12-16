@@ -303,13 +303,15 @@ describe('escalation moderation pipeline', () => {
       now: () => NOW,
     });
     const persisted: PersistedPunishment[] = [];
+    const pendingReports = new Set<string>();
     const moderationStore: ModerationStore = {
       persistPunishment: (record) => {
         persisted.push(record);
+        pendingReports.add(record.idempotencyKey);
         return Promise.resolve({ inserted: true, punishment: record });
       },
-      incrementAdminAction: async () => {},
-      deletePunishment: async () => {},
+      recordAdminAction: async () => {},
+      claimReport: (key) => Promise.resolve(pendingReports.delete(key)),
       queryPunishments: () => Promise.resolve({ items: [], total: 0 }),
     };
     const punishments = new PunishmentService({

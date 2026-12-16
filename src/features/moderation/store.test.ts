@@ -51,16 +51,43 @@ describe('MongoModerationStore', () => {
     const [filter, update, options] = updateSpy.mock.calls[0] as unknown[];
     expect(filter).toEqual({ idempotencyKey: 'event-1' });
     expect(update).toMatchObject({
-      $setOnInsert: { playFabId: PLAYER_ID, idempotencyKey: 'event-1' },
+      $setOnInsert: { playFabId: PLAYER_ID, idempotencyKey: 'event-1', adminActionPending: true },
     });
     expect(options).toEqual({ upsert: true });
+    expect(Object.keys(result.punishment)).not.toContain('adminActionPending');
   });
 
-  it('deletes a punishment by idempotency key for partial-write rollback', async () => {
-    const deleteSpy = vi.spyOn(PunishmentModel, 'deleteOne').mockResolvedValue({} as never);
+  it('claims only a committed count for reporting, atomically and only once', async () => {
+    const updateSpy = vi
+      .spyOn(PunishmentModel, 'updateOne')
+      .mockResolvedValueOnce({ modifiedCount: 1 } as never)
+      .mockResolvedValueOnce({ modifiedCount: 0 } as never);
     const store = new MongoModerationStore();
-    await store.deletePunishment('event-1');
-    expect(deleteSpy).toHaveBeenCalledWith({ idempotencyKey: 'event-1' });
+    await expect(store.claimReport('event-1')).resolves.toBe(true);
+    await expect(store.claimReport('event-1')).resolves.toBe(false);
+    expect(updateSpy).toHaveBeenCalledWith(
+      { idempotencyKey: 'event-1', adminActionPending: false },
+      { $unset: { adminActionPending: 1 } },
+    );
+  });
+
+  it('does not fabricate retry metadata when the saved punishment cannot be read', async () => {
+    vi.spyOn(PunishmentModel, 'updateOne').mockResolvedValue({ upsertedCount: 0 } as never);
+    vi.spyOn(PunishmentModel, 'findOne').mockReturnValue({
+      lean: vi.fn().mockResolvedValue(null),
+    } as never);
+    await expect(new MongoModerationStore().persistPunishment(persistInput())).rejects.toThrow(
+      'Persisted punishment is unavailable',
+    );
+  });
+
+  it('keeps the internal pending flag out of returned rows', async () => {
+    vi.spyOn(PunishmentModel, 'updateOne').mockResolvedValue({ upsertedCount: 0 } as never);
+    vi.spyOn(PunishmentModel, 'findOne').mockReturnValue({
+      lean: vi.fn().mockResolvedValue({ _id: 'x', ...persistInput(), adminActionPending: true }),
+    } as never);
+    const result = await new MongoModerationStore().persistPunishment(persistInput());
+    expect(Object.keys(result.punishment)).not.toContain('adminActionPending');
   });
 
   it('returns the existing row when the idempotency key already exists or races', async () => {
@@ -93,9 +120,16 @@ describe('MongoModerationStore', () => {
   });
 
   it('increments canonical AdminAction rows by server/adminKey/command/date with both IDs', async () => {
+    const session = {};
+    vi.spyOn(PunishmentModel.db, 'transaction').mockImplementation(async (operation) => {
+      return operation(session as never);
+    });
+    const claim = vi
+      .spyOn(PunishmentModel, 'updateOne')
+      .mockResolvedValue({ modifiedCount: 1 } as never);
     const updateSpy = vi.spyOn(AdminActionModel, 'updateOne').mockResolvedValue({} as never);
     const store = new MongoModerationStore();
-    await store.incrementAdminAction({
+    await store.recordAdminAction('event-1', {
       serverId: 'eu_1',
       adminKey: `playfab:${PLAYFAB_ADMIN}`,
       adminName: 'Alice',
@@ -120,7 +154,12 @@ describe('MongoModerationStore', () => {
           discordId: DISCORD_ADMIN,
         },
       },
-      { upsert: true },
+      { upsert: true, session },
+    );
+    expect(claim).toHaveBeenCalledWith(
+      { idempotencyKey: 'event-1', adminActionPending: true },
+      { $set: { adminActionPending: false } },
+      { session },
     );
   });
 

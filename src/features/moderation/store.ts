@@ -30,7 +30,9 @@ function idToString(value: unknown): string | undefined {
 }
 
 function toPersistedPunishment(doc: Punishment & { _id?: unknown }): PersistedPunishment {
+  // `adminActionPending` is internal bookkeeping, never part of history/report output.
   const { _id, ...rest } = doc;
+  delete rest.adminActionPending;
   const id = idToString(_id);
   return id !== undefined ? { ...rest, id } : rest;
 }
@@ -39,10 +41,11 @@ function toPersistedPunishment(doc: Punishment & { _id?: unknown }): PersistedPu
 export class MongoModerationStore implements ModerationStore {
   async persistPunishment(input: PersistPunishmentInput): Promise<PersistPunishmentResult> {
     const { idempotencyKey, ...record } = input;
+    delete record.adminActionPending;
     try {
       const result = await PunishmentModel.updateOne(
         { idempotencyKey },
-        { $setOnInsert: { ...record, idempotencyKey } },
+        { $setOnInsert: { ...record, idempotencyKey, adminActionPending: true } },
         { upsert: true },
       );
       if (result.upsertedCount > 0) {
@@ -61,30 +64,57 @@ export class MongoModerationStore implements ModerationStore {
     }
 
     const existing = await PunishmentModel.findOne({ idempotencyKey }).lean();
+    if (!existing) throw new Error('Persisted punishment is unavailable');
     return {
       inserted: false,
-      punishment: existing ? toPersistedPunishment(existing) : { ...record, idempotencyKey },
+      punishment: toPersistedPunishment(existing),
     };
   }
 
-  async deletePunishment(idempotencyKey: string): Promise<void> {
-    await PunishmentModel.deleteOne({ idempotencyKey });
+  async claimReport(idempotencyKey: string): Promise<boolean> {
+    const result = await PunishmentModel.updateOne(
+      { idempotencyKey, adminActionPending: false },
+      { $unset: { adminActionPending: 1 } },
+    );
+    return result.modifiedCount > 0;
   }
 
-  async incrementAdminAction(input: AdminActionIncrement): Promise<void> {
+  async recordAdminAction(idempotencyKey: string, input: AdminActionIncrement): Promise<void> {
     const set: Record<string, unknown> = { adminName: input.adminName };
     if (input.playFabId !== undefined) set.playFabId = input.playFabId;
     if (input.discordId !== undefined) set.discordId = input.discordId;
-    await AdminActionModel.updateOne(
-      {
-        serverId: input.serverId,
-        adminKey: input.adminKey,
-        command: input.command,
-        date: input.date,
-      },
-      { $inc: { count: input.count }, $set: set },
-      { upsert: true },
-    );
+    // Transactions serialize contenders on the punishment row. An abort leaves the true
+    // marker intact; a committed-but-unacknowledged attempt leaves false, so retry is safe.
+    // Retry a first-bucket upsert race once: Mongo does not label duplicate-key errors as
+    // transient transaction errors. All other retries belong to the driver's transaction API.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await PunishmentModel.db.transaction(
+          async (session) => {
+            const claimed = await PunishmentModel.updateOne(
+              { idempotencyKey, adminActionPending: true },
+              { $set: { adminActionPending: false } },
+              { session },
+            );
+            if (claimed.modifiedCount === 0) return;
+            await AdminActionModel.updateOne(
+              {
+                serverId: input.serverId,
+                adminKey: input.adminKey,
+                command: input.command,
+                date: input.date,
+              },
+              { $inc: { count: input.count }, $set: set },
+              { upsert: true, session },
+            );
+          },
+          { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } },
+        );
+        return;
+      } catch (error) {
+        if (attempt > 0 || !isDuplicateKeyError(error)) throw error;
+      }
+    }
   }
 
   async queryPunishments(query: HistoryStoreQuery): Promise<HistoryStoreResult> {

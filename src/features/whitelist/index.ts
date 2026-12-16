@@ -1,6 +1,8 @@
 export {
   createWhitelistCommand,
   createWhitelistCommands,
+  setDefaultWhitelistService,
+  whitelistCommand,
   WHITELIST_ACTION_OPTION,
   WHITELIST_COMMAND_NAME,
   WHITELIST_KICK_ONLINE_OPTION,

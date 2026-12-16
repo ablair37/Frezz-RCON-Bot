@@ -48,12 +48,21 @@ describe('escapeDiscordText', () => {
     expect(escaped).toContain('<#\u200b999>');
     expect(escaped).not.toMatch(/<@!?\d+>/);
   });
+
+  it('neutralizes masked links, headings and list markers in player-controlled text', () => {
+    const link = escapeDiscordText('[free nitro](https://evil.example)');
+    expect(link).not.toMatch(/(^|[^\\])\[[^\]]*\]\(/);
+    expect(link).toContain('\\[free nitro');
+    expect(link).toContain(']\\(');
+    expect(escapeDiscordText('# big')).toBe('\\# big');
+    expect(escapeDiscordText('- item')).toBe('\\- item');
+  });
 });
 
 describe('formatDuration', () => {
   it('labels permanent, timed, and untimed durations', () => {
     expect(formatDuration('ban', 0)).toBe('Permanent');
-    expect(formatDuration('ban', undefined)).toBe('Permanent');
+    expect(formatDuration('ban', undefined)).toBe('Unknown');
     expect(formatDuration('ban', 1)).toBe('1 minute');
     expect(formatDuration('ban', 60)).toBe('60 minutes');
     expect(formatDuration('kick', null)).toBe('Not applicable');
