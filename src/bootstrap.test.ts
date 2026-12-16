@@ -20,11 +20,18 @@ import { defaultAdminIdentityService } from './features/identity/index.js';
 import { MongoWordListStore, MongoInfractionStore } from './features/automod/index.js';
 import { MongoWarnStore } from './features/warns/index.js';
 import {
+  AppealModel,
+  AppealService,
+  MongoAppealStore,
+  type Appeal,
+} from './features/appeals/index.js';
+import {
   EscalationModel,
   MongoEscalationStore,
   type EscalationRequest,
 } from './features/moderation/escalation-store.js';
 import { MongoModerationStore, PunishmentService } from './features/moderation/index.js';
+import * as moderationServices from './features/moderation/index.js';
 import type { CommandContext } from './discord/commands/types.js';
 import { InGameCommandRouter } from './ingame/router.js';
 import {
@@ -1119,6 +1126,329 @@ describe('production composition with external I/O stubbed', () => {
       '1122334455667788',
       'AABBCCDDEEFF0011',
     ]);
+  });
+});
+
+describe('ban appeals startup', () => {
+  const panel = '100000000000000030';
+  const category = '100000000000000031';
+  const role = '100000000000000032';
+  const opener = '100000000000000033';
+  const reviewer = '100000000000000034';
+  const ticket = { channelId: '100000000000000035', messageId: '100000000000000036' };
+  const playerId = 'AABBCCDDEEFF0011';
+  const id = '11111111-1111-4111-8111-111111111111';
+  const banId = '123456789012345678901234';
+
+  function configure(enabled = true) {
+    const indexes = vi.spyOn(AppealModel, 'createIndexes').mockResolvedValue(undefined);
+    const get = vi
+      .fn()
+      .mockImplementation((route: string) =>
+        Promise.resolve(
+          route.includes('/pins')
+            ? { items: [] }
+            : route.includes('/messages/')
+              ? { embeds: [{}] }
+              : [],
+        ),
+      );
+    const post = vi.fn().mockResolvedValue({ id: '100000000000000037' });
+    const put = vi.fn().mockResolvedValue(undefined);
+    const patch = vi.fn().mockResolvedValue({});
+    const remove = vi.fn().mockResolvedValue(undefined);
+    const fetchMember = vi.fn().mockResolvedValue({ roles: { cache: new Map([[role, {}]]) } });
+    const appSetup = setup((runtime) => {
+      const client = runtime.discord.client;
+      Object.defineProperty(client, 'user', {
+        configurable: true,
+        value: { id: '100000000000000002' },
+      });
+      vi.spyOn(client.rest, 'get').mockImplementation(get);
+      vi.spyOn(client.rest, 'post').mockImplementation(post);
+      vi.spyOn(client.rest, 'put').mockImplementation(put);
+      vi.spyOn(client.rest, 'patch').mockImplementation(patch);
+      vi.spyOn(client.rest, 'delete').mockImplementation(remove);
+      vi.spyOn(client.guilds, 'fetch').mockResolvedValue({
+        members: { fetch: fetchMember },
+      } as never);
+    });
+    appSetup.config.appeals = { enabled, channel: panel, category, cooldownHours: 72 };
+    appSetup.config.discord.roles = [
+      { name: 'Appeals', ids: [role], commands: ['appeals', 'unban'], receiveMentions: false },
+    ];
+    appSetup.config.servers[0]!.rcon.punishmentActor = { name: 'Verified RCON' };
+    return { ...appSetup, indexes, get, post, put, patch, remove, fetchMember };
+  }
+
+  function handler() {
+    return vi.mocked(createDiscordBot).mock.calls.at(-1)![0].componentHandler!;
+  }
+
+  function button(customId = 'xapl:open') {
+    return {
+      guildId: '100000000000000001',
+      channelId: panel,
+      message: { id: ticket.messageId },
+      user: { id: reviewer, username: 'Reviewer' },
+      customId,
+      isButton: () => true,
+      isModalSubmit: () => false,
+      showModal: vi.fn().mockResolvedValue(undefined),
+      reply: vi.fn().mockResolvedValue(undefined),
+      deferReply: vi.fn().mockResolvedValue(undefined),
+      editReply: vi.fn().mockResolvedValue(undefined),
+    };
+  }
+
+  it('fails closed before Discord login when the appeals lock index cannot be built', async () => {
+    const { app, indexes, discordStart, deps } = configure();
+    indexes.mockRejectedValue(new Error('appeal index failed'));
+    await expect(app.start()).rejects.toThrow('appeal index failed');
+    expect(discordStart).not.toHaveBeenCalled();
+    expect(deps.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it('answers disabled appeal buttons and modals without index or Discord setup', async () => {
+    const { app, indexes, get, post } = configure(false);
+    await app.start();
+    for (const modal of [false, true]) {
+      const interaction = { ...button(), isButton: () => !modal, isModalSubmit: () => modal };
+      expect(await handler()(interaction as unknown as Interaction)).toBe(true);
+      expect(interaction.reply).toHaveBeenCalledWith(
+        expect.objectContaining({ content: 'Ban appeals are not available here.' }),
+      );
+    }
+    expect(indexes).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('builds indexes before login, pins the panel and reconciles tickets before admitting controls', async () => {
+    const { app, indexes, discordStart, post, put, get, remove } = configure();
+    let release!: (result: { id: string }) => void;
+    post.mockImplementationOnce(
+      () =>
+        new Promise<{ id: string }>((resolve) => {
+          release = resolve;
+        }),
+    );
+    get.mockImplementation((route: string) =>
+      Promise.resolve(
+        route.includes('/pins')
+          ? { items: [] }
+          : [{ id: ticket.channelId, parent_id: category, topic: `Ban appeal ${id}` }],
+      ),
+    );
+    vi.spyOn(MongoAppealStore.prototype, 'get').mockResolvedValue(null);
+    const starting = app.start();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+    const early = button();
+    await handler()(early as unknown as Interaction);
+    expect(early.showModal).not.toHaveBeenCalled();
+    expect(early.reply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining('starting or stopping') as unknown,
+      }),
+    );
+    release({ id: '100000000000000037' });
+    await starting;
+    expect(indexes).toHaveBeenCalledBefore(discordStart);
+    expect(discordStart).toHaveBeenCalledBefore(post);
+    expect(put).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledWith('/channels/' + ticket.channelId);
+    const ready = button();
+    await handler()(ready as unknown as Interaction);
+    expect(ready.showModal).toHaveBeenCalledOnce();
+    expect(
+      await handler()({
+        ...button('unrelated'),
+        isModalSubmit: () => false,
+      } as unknown as Interaction),
+    ).toBe(false);
+  });
+
+  it('continues startup and orphan reconciliation when panel delivery fails', async () => {
+    const { app, post, get } = configure();
+    post.mockRejectedValueOnce(new Error('panel denied'));
+    await app.start();
+    expect(post).toHaveBeenCalledOnce();
+    expect(get).toHaveBeenCalledWith('/guilds/100000000000000001/channels');
+  });
+
+  it('keeps controls usable after an orphan-reconciliation failure', async () => {
+    const { app } = configure();
+    vi.spyOn(AppealService.prototype, 'reconcileTickets').mockRejectedValue(
+      new Error('Discord unavailable'),
+    );
+    await app.start();
+    const interaction = button();
+    await handler()(interaction as unknown as Interaction);
+    expect(interaction.showModal).toHaveBeenCalledOnce();
+  });
+
+  it('routes the actor-bound appeal form to the constructed service', async () => {
+    const { app } = configure();
+    const open = vi.spyOn(AppealService.prototype, 'open').mockResolvedValue({ ticket } as Appeal);
+    await app.start();
+    const interaction = {
+      ...button('xapl:form:' + reviewer),
+      isButton: () => false,
+      isModalSubmit: () => true,
+      isFromMessage: () => true,
+      deferred: true,
+      fields: {
+        getTextInputValue: (name: string) =>
+          ({ player: playerId, ban: 'eu_1', reason: 'Please review' })[name],
+      },
+    };
+    await handler()(interaction as unknown as Interaction);
+    expect(open).toHaveBeenCalledWith(
+      { id: reviewer, name: 'Reviewer' },
+      { player: playerId, ban: 'eu_1', reason: 'Please review' },
+    );
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining(ticket.channelId) as unknown }),
+    );
+  });
+
+  it('uses fresh staff roles, the shared policy and verified echo for approval, then drains before RCON stops', async () => {
+    const createCheck = moderationServices.createPunishmentPolicyCheck;
+    const checkLimits = vi.fn<ReturnType<typeof createCheck>>();
+    vi.spyOn(moderationServices, 'createPunishmentPolicyCheck').mockImplementation((policy) => {
+      checkLimits.mockImplementation(createCheck(policy));
+      return checkLimits;
+    });
+    const { app, fetchMember, patch } = configure();
+    const date = new Date();
+    let saved: Appeal = {
+      id,
+      banId,
+      banServerId: 'eu_1',
+      banType: 'ban',
+      banDate: date,
+      playFabId: playerId,
+      playerName: 'Player',
+      openerId: opener,
+      openerName: 'Player',
+      openerLinked: false,
+      reason: 'Please review',
+      status: 'open',
+      active: true,
+      date,
+      ticket,
+      history: [],
+    };
+    const store = MongoAppealStore.prototype;
+    vi.spyOn(store, 'get').mockImplementation(() => Promise.resolve(saved));
+    vi.spyOn(store, 'transition').mockImplementation((_id, from, changes, entry) => {
+      if (saved.status !== from) return Promise.resolve(null);
+      saved = { ...saved, ...changes, history: [...saved.history, entry] };
+      return Promise.resolve(saved);
+    });
+    vi.spyOn(store, 'latestAction').mockResolvedValue({
+      id: banId,
+      type: 'ban',
+      playFabId: playerId,
+      playerName: 'Player',
+      platformIds: [],
+      serverId: 'eu_1',
+      durationMinutes: 0,
+      date,
+      admin: { source: 'console', name: 'Console' },
+    });
+    vi.spyOn(defaultAdminIdentityService, 'resolveIdentity').mockResolvedValue(null);
+    await app.start();
+    const { manager, punishments, playfab } = app.services!;
+    vi.spyOn(manager, 'getServerState').mockReturnValue({
+      connected: true,
+      serverName: 'EU 1',
+    } as never);
+    const send = vi.spyOn(manager, 'send');
+    const echo = vi.spyOn(punishments, 'registerExpectedEcho');
+    vi.spyOn(playfab, 'lookupPlayer').mockResolvedValue(null);
+    const record = vi
+      .spyOn(MongoModerationStore.prototype, 'persistPunishment')
+      .mockImplementation((input) =>
+        Promise.resolve({ inserted: true, punishment: { ...input, id: banId } }),
+      );
+    vi.spyOn(MongoModerationStore.prototype, 'recordAdminAction').mockResolvedValue();
+    vi.spyOn(MongoModerationStore.prototype, 'claimReport').mockResolvedValue(true);
+    vi.spyOn(MongoModerationStore.prototype, 'queryPunishments').mockResolvedValue({
+      items: [],
+      total: 0,
+    });
+    const approval = { ...button('xapl:yes:' + id), channelId: ticket.channelId, deferred: true };
+    fetchMember.mockResolvedValueOnce({ roles: { cache: new Map() } });
+    await handler()(approval as unknown as Interaction);
+    expect(send).not.toHaveBeenCalled();
+    expect(saved.status).toBe('open');
+    let release!: (value: string) => void;
+    send
+      .mockResolvedValueOnce(playerId + ', 0')
+      .mockResolvedValueOnce('Command processed successfully')
+      .mockImplementationOnce(
+        () =>
+          new Promise<string>((resolve) => {
+            release = resolve;
+          }),
+      );
+    const decision = handler()(approval as unknown as Interaction);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+    const stopping = app.stop();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(manager.stop).not.toHaveBeenCalled();
+    await handler()(approval as unknown as Interaction);
+    expect(send).toHaveBeenCalledTimes(3);
+    release('');
+    await Promise.all([decision, stopping]);
+    expect(saved.status).toBe('approved');
+    expect(fetchMember).toHaveBeenLastCalledWith({ user: reviewer, force: true });
+    expect(checkLimits).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'unban', idempotencyKey: id }),
+    );
+    expect(echo).toHaveBeenCalledWith(
+      expect.objectContaining({ admin: { source: 'console', name: 'Verified RCON' } }),
+    );
+    expect(record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'unban',
+        idempotencyKey: id,
+        admin: { source: 'discord', discordId: reviewer, name: 'Reviewer' },
+      }),
+    );
+    expect(patch).toHaveBeenCalledOnce();
+    expect(manager.stop).toHaveBeenCalledOnce();
+  });
+
+  it('bounds a held appeal handler with the existing command-drain deadline', async () => {
+    const { app, deps } = configure();
+    await app.start();
+    let release!: (value: string) => void;
+    const review = vi.spyOn(AppealService.prototype, 'review').mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const interaction = {
+      ...button('xapl:yes:' + id),
+      channelId: ticket.channelId,
+      deferred: true,
+    };
+    const decision = handler()(interaction as unknown as Interaction);
+    await vi.waitFor(() => expect(review).toHaveBeenCalledOnce());
+    vi.useFakeTimers();
+    const stopping = app.stop();
+    const rejected = expect(stopping).rejects.toThrow('Application cleanup failed');
+    await vi.advanceTimersByTimeAsync(4001);
+    await rejected;
+    expect(app.services!.manager.stop).toHaveBeenCalledOnce();
+    expect(deps.disconnect).toHaveBeenCalledOnce();
+    await handler()(interaction as unknown as Interaction);
+    expect(review).toHaveBeenCalledOnce();
+    release('Decision completed');
+    await decision;
   });
 });
 
