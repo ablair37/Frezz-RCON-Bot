@@ -685,6 +685,66 @@ describe('review findings on #161 (service)', () => {
     expect([...h.store.rows.values()][0]).toMatchObject({ status: 'failed', active: false });
   });
 
+  it.each(['open', 'processing'] as const)(
+    '[P2] keeps a committed %s ticket when its save acknowledgement is lost',
+    async (state) => {
+      vi.useFakeTimers();
+      try {
+        const h = harness();
+        const transition = h.store.transition.bind(h.store);
+        vi.spyOn(h.store, 'transition').mockImplementation(
+          async (id, from, patch, entry): Promise<Appeal | null> => {
+            const saved = await transition(id, from, patch, entry);
+            if (patch.ticket) {
+              if (state === 'processing')
+                await transition(
+                  id,
+                  'open',
+                  { status: 'processing', claimedAt: new Date(NOW) },
+                  { at: new Date(NOW), status: 'processing', actorId: STAFF.id },
+                );
+              await new Promise(() => undefined); // committed, acknowledgement never arrives
+            }
+            return saved;
+          },
+        );
+        const opening = h.open().catch((error: Error) => error);
+        await vi.advanceTimersByTimeAsync(5001);
+        const result = await opening;
+        expect([...h.store.rows.values()][0]).toMatchObject({
+          status: state,
+          active: true,
+          ticket: TICKET,
+        });
+        expect(h.deleteTicket).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ status: state, ticket: TICKET });
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('[P2] deletes the ticket only after retiring a row that is still opening', async () => {
+    const h = harness();
+    const transition = h.store.transition.bind(h.store);
+    const get = vi.spyOn(h.store, 'get');
+    vi.spyOn(h.store, 'transition').mockImplementation(
+      (id, from, patch, entry): Promise<Appeal | null> =>
+        patch.ticket ? Promise.reject(new Error('lost')) : transition(id, from, patch, entry),
+    );
+    // The read-back fails too: nothing proves the save did not happen, so nothing is deleted.
+    get.mockRejectedValueOnce(new Error('db down'));
+    await expect(h.open()).rejects.toThrow('may have been opened');
+    expect(h.deleteTicket).not.toHaveBeenCalled();
+    expect([...h.store.rows.values()][0]!.status).toBe('opening');
+    // Read-back shows the save never happened: retire first, then delete.
+    get.mockRestore();
+    h.advance(LONG_AFTER);
+    await expect(h.open()).rejects.toThrow('Could not create your appeal ticket');
+    expect(h.deleteTicket).toHaveBeenCalledTimes(1);
+    expect([...h.store.rows.values()].map((row) => row.status)).toEqual(['failed', 'failed']);
+  });
+
   it('[N2][C5] deletes a ticket whose creation finishes after the service gave up', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {

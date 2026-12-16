@@ -403,16 +403,56 @@ export class AppealService {
       await this.retire(appeal.id, 'Ticket creation failed.');
       throw new AppealError(TICKET_FAILED);
     }
-    const opened = await appealBound(
-      store.transition(appeal.id, 'opening', { status: 'open', ticket }, this.entry('open')),
-    ).catch(() => null);
-    if (!opened) {
-      // The row never stored this ticket, so its buttons could not work: remove it.
-      await this.removeTicket(ticket.channelId);
-      await this.retire(appeal.id, 'Ticket could not be saved.');
-      throw new AppealError(TICKET_FAILED);
+    let opened: Appeal | null = null;
+    try {
+      opened = await appealBound(
+        store.transition(appeal.id, 'opening', { status: 'open', ticket }, this.entry('open')),
+      );
+    } catch {
+      // A timeout or lost acknowledgement does not mean the save failed: settle it below.
     }
-    return opened;
+    return opened ?? this.settleUnsavedTicket(appeal.id, ticket);
+  }
+
+  /**
+   * The `opening -> open` save returned nothing or failed, possibly after committing. Only the
+   * stored row decides: a ticket it owns (open, or already claimed by a reviewer) is kept and
+   * returned. The channel is deleted only once the row is known not to own it, and a row still
+   * `opening` is retired first, so a late save cannot attach a deleted ticket.
+   */
+  private async settleUnsavedTicket(id: string, ticket: MessageLocation): Promise<Appeal> {
+    const unsure = new AppealError(
+      `Your appeal may have been opened. Check <#${ticket.channelId}>; if it is not there, try again in a few minutes.`,
+    );
+    const outcome = 'Ticket could not be saved.';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let saved: Appeal | null;
+      let retired: Appeal | null = null;
+      try {
+        saved = await appealBound(this.options.store.get(id));
+        if (saved?.ticket?.channelId === ticket.channelId) return saved;
+        if (saved?.status === 'opening')
+          retired = await appealBound(
+            this.options.store.transition(
+              id,
+              'opening',
+              { status: 'failed', active: false, locks: [], outcome },
+              this.entry('failed', undefined, outcome),
+            ),
+          );
+      } catch {
+        // Unknown state: never delete a ticket the saved row might own. Startup reconcile
+        // removes the channel later if no row owns it.
+        throw unsure;
+      }
+      // Missing, retired just now, or decided without this ticket: nothing owns the channel.
+      if (saved?.status !== 'opening' || retired) {
+        await this.removeTicket(ticket.channelId);
+        throw new AppealError(TICKET_FAILED);
+      }
+      // Changed between the read and the retire: read it again.
+    }
+    throw unsure;
   }
 
   private async publishOutcome(appeal: Appeal): Promise<string> {
