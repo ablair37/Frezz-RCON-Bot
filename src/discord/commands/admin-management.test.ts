@@ -229,6 +229,7 @@ describe('admin management slash command registration', () => {
       'resetwarnings',
       'say',
       'server',
+      'stats',
       'teleportadd',
       'teleportedit',
       'teleportlocations',

@@ -1,4 +1,5 @@
 import { EventEmitter, once } from 'node:events';
+import type { Logger } from 'pino';
 import { describe, expect, it } from 'vitest';
 import type { ServerConfig } from '../../config/index.js';
 import type { OnlinePlayer, ServerLiveState, TimerScheduler } from '../../servers/index.js';
@@ -20,6 +21,7 @@ interface ServerOverrides {
   updateIntervalSeconds?: number;
   showPlayerList?: boolean;
   hideIpPort?: boolean;
+  country?: string;
 }
 
 function makeServer(overrides: ServerOverrides = {}): ServerConfig {
@@ -40,6 +42,7 @@ function makeServer(overrides: ServerOverrides = {}): ServerConfig {
       updateIntervalSeconds: overrides.updateIntervalSeconds ?? 60,
       showPlayerList: overrides.showPlayerList ?? true,
       hideIpPort: overrides.hideIpPort ?? false,
+      ...(overrides.country !== undefined ? { country: overrides.country } : {}),
     },
     mapVote: {
       enabled: false,
@@ -242,6 +245,69 @@ function fieldValue(payload: StatusMessagePayload, name: string): string | undef
 }
 
 describe('StatusUpdater', () => {
+  it('logs a configuration warning for an invalid status.country and omits its flag', async () => {
+    const server = makeServer({ country: 'ZZ' });
+    const timers = new FakeTimers();
+    const discord = new FakeDiscord();
+    const store = new FakeStore();
+    const manager = new FakeManager();
+    manager.states.set('eu_1', makeState());
+    const warnings: { context: unknown; message: string | undefined }[] = [];
+    const logger = {
+      warn: (context: unknown, message?: string) => {
+        warnings.push({ context, message });
+      },
+    } as unknown as Logger;
+
+    const updater = new StatusUpdater({
+      servers: [server],
+      manager,
+      discord,
+      store,
+      timers,
+      logger,
+    });
+    await updater.start();
+
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]!.context).toEqual({ serverId: 'eu_1', country: 'ZZ' });
+    expect(warnings[0]!.message).toMatch(/status\.country/);
+    const embed = embedOf(discord.sent[0]!.payload);
+    expect(embed.fields?.some((field) => field.name === 'Country')).toBe(false);
+
+    await updater.stop();
+  });
+
+  it('does not warn for a valid status.country and shows its flag', async () => {
+    const server = makeServer({ country: 'US' });
+    const timers = new FakeTimers();
+    const discord = new FakeDiscord();
+    const store = new FakeStore();
+    const manager = new FakeManager();
+    manager.states.set('eu_1', makeState());
+    const warnings: unknown[] = [];
+    const logger = {
+      warn: (...args: unknown[]) => {
+        warnings.push(args);
+      },
+    } as unknown as Logger;
+
+    const updater = new StatusUpdater({
+      servers: [server],
+      manager,
+      discord,
+      store,
+      timers,
+      logger,
+    });
+    await updater.start();
+
+    expect(warnings).toHaveLength(0);
+    expect(fieldValue(discord.sent[0]!.payload, 'Country')).toBe('🇺🇸 US');
+
+    await updater.stop();
+  });
+
   it('posts initially, persists the message id, and edits in place on later ticks', async () => {
     const server = makeServer({
       id: 'eu_1',
