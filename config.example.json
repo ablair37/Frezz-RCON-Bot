@@ -102,6 +102,12 @@
       "ttlHours": 24
     }
   },
+  "appeals": {
+    "enabled": false,
+    "channel": "100000000000000030",
+    "category": "100000000000000031",
+    "cooldownHours": 72
+  },
   "servers": [
     {
       "id": "eu_1",

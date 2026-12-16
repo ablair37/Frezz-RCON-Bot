@@ -447,6 +447,22 @@ export const configSchema = z
       .prefault({}),
     banLimits: banLimitsSchema,
     globalPunishments: globalPunishmentsSchema,
+    /** Ban appeals (#146): a panel message in `channel`, one private ticket channel per appeal. */
+    appeals: z
+      .strictObject({
+        enabled: z.boolean().default(false),
+        /** Text channel holding the pinned "Appeal a ban" message. */
+        channel: snowflake.optional(),
+        /** Category the private ticket channels are created in. */
+        category: snowflake.optional(),
+        /** Hours a denied ban must wait before it can be appealed again. */
+        cooldownHours: z.number().int().nonnegative().max(8760).default(72),
+      })
+      .prefault({})
+      .refine((appeals) => !appeals.enabled || (appeals.channel && appeals.category), {
+        message: 'channel and category are required when appeals are enabled',
+        path: ['channel'],
+      }),
     servers: z.array(serverSchema).min(1, 'must list at least one server'),
   })
   .superRefine((config, ctx) => {

@@ -1,8 +1,10 @@
+import { MongoAppealStore } from '../../../features/appeals/store.js';
 import { getDefaultInfoServerManager } from '../info/shared.js';
 import { createHistoryCommands } from './commands.js';
 
 /** Use the same live manager as the info commands, resolving it only when invoked. */
 export const historyCommands = createHistoryCommands({
+  appeals: new MongoAppealStore(),
   players(serverId) {
     const manager = getDefaultInfoServerManager();
     const players = manager?.getOnlinePlayers?.(serverId) ?? [
