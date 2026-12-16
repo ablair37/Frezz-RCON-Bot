@@ -6,6 +6,7 @@ import {
   adminDeniedMessage,
   confirmAdminAction,
   discordIdentityNote,
+  formatDiscordUserHandle,
   formatServerAdminResult,
   getDefaultAdminService,
   readDiscordUserIdentity,
@@ -57,6 +58,11 @@ export function createAddAdminCommand(options: AdminCommandOptions = {}): SlashC
       const result = await service.addAdmin(server.id, {
         playFabId: target.playFabId,
         ...discord,
+        actor: {
+          source: 'discord',
+          name: formatDiscordUserHandle(ctx.interaction.user),
+          discordId: ctx.interaction.user.id,
+        },
       });
       await ctx.reply(formatServerAdminResult(result));
     },

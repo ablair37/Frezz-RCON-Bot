@@ -20,6 +20,15 @@ result. Staff must reconcile the durable roster with the game's admin list after
 failure, even when the RCON rollback was confirmed. This does not automatically retry a
 mutation with an uncertain outcome.
 
-The limit applies to roster writes. RCON retains its transport command deadline, and activity
+The same `persistenceTimeoutMs` deadline bounds the optional onboarding identity link
+(`discord_user` on `/addadmin` and `/globaladdadmin`), which runs inside the same mutation turn.
+A link that times out is cancelled before it starts writing, but a write already in flight may
+still commit, so the result reports `LINK_TIMEOUT` ("Identity link not confirmed") with an
+unknown outcome and the roster row is written without Discord fields. Staff should check the
+player's link before retrying. An add with `discord_user` can therefore hold its turn for up to
+two deadlines: one for the link and one for the roster write. A global add binds once and every
+server's turn waits on that single bounded link.
+
+The limit applies to roster writes and the onboarding link. RCON retains its transport command deadline, and activity
 tracking retains its existing persistence behavior. Run this follow-up together with #136's
 serialization to preserve the ordering of overlapping admin requests.
