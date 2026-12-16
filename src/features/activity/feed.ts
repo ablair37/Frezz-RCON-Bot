@@ -28,7 +28,8 @@ import type {
 
 export const DEFAULT_WANTED_THRESHOLD = 3;
 export const DEFAULT_MAP_CHANGE_GRACE_MS = 120_000;
-const SHUTDOWN_FLUSH_TIMEOUT_MS = 5000;
+// Leave headroom after the application's initial four-second command drain.
+const SHUTDOWN_FLUSH_TIMEOUT_MS = 3000;
 
 const DEFAULT_TIMERS: ActivityTimers = {
   now: () => Date.now(),
@@ -146,7 +147,7 @@ export class ActivityFeed {
   }
 
   /**
-   * Detaches listeners and drains for at most five seconds. A timeout abandons queued
+   * Detaches listeners and drains for at most three seconds. A timeout abandons queued
    * work; a sink call already in flight cannot be cancelled by this interface.
    */
   stop(): Promise<void> {
@@ -188,6 +189,7 @@ export class ActivityFeed {
       this.generation += 1;
       for (const state of this.servers.values()) {
         state.chain = Promise.resolve();
+        // Events missed while stopped make the previous presence snapshot unreliable.
         state.present.clear();
         state.transitionUntil = 0;
       }
