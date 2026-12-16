@@ -70,5 +70,13 @@ shared command hooks, close Discord, and finally disconnect
 MongoDB. Partial startup follows the same cleanup path. A failed cleanup is logged and does
 not prevent later services from closing; the process handler still enforces its overall timeout.
 
-Tests substitute external I/O. No live database, Discord guild, PlayFab account or game server
-was contacted to validate this wiring. Deployment still needs a live smoke test.
+## Startup smoke test
+
+Run `npm run smoke` (also executed in CI on every PR) to boot the real `createApplication` /
+`createRuntimeServices` graph end-to-end with zero secrets, live servers, or real Discord access:
+
+- **Fake RCON:** two local TCP `FakeMordhauRconServer` instances (`src/__tests__/smoke/fake-rcon-server.ts`) speaking the real RCON wire protocol (`Auth`, `listen`, `info`, `playerlist`, `adminlist`, `getmatchduration`, `say`, `kick` with broadcast echo).
+- **MongoDB:** an in-memory `MongoMemoryReplSet` replica set via `mongodb-memory-server` (supporting transactions).
+- **Fake Discord:** `FakeDiscordBoundary` (`src/__tests__/smoke/fake-discord.ts`) intercepting gateway login, REST command registration/posts, webhooks, and PlayFab HTTP calls while rejecting any unexpected external network requests.
+
+The smoke test verifies startup/listener attachment, Discord + in-game command registration, activity-feed joins, chat relay + AutoMod infraction handling, `!timeleft` round-trip, `/kick` round-trip with echo deduplication, and clean `SIGTERM` shutdown within the 10 s deadline with zero unhandled rejections or leftover listeners. Unit tests continue to substitute external I/O; deployment still needs a live check against real servers.
