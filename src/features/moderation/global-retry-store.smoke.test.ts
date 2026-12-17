@@ -1,18 +1,24 @@
+import { EventEmitter } from 'node:events';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PunishmentModel, type PunishmentType } from '../../db/models/index.js';
+import { GlobalPunishmentService } from './global.js';
+import { startGlobalPunishmentRetry, type RetryNotice } from './global-retry.js';
 import {
   GlobalRetryModel,
   MongoGlobalRetryStore,
   type GlobalRetryEntry,
   type NewRetryEntry,
 } from './global-retry-store.js';
+import type { AdminInput } from './types.js';
 
 const NOW = new Date('2026-12-16T12:00:00Z');
 const PLAYER = 'AABBCCDDEEFF0011';
 const KEY = '6f1c2a52-8d0e-4c1b-9a43-0b7d2f9e5a10';
+const OK = 'Command processed successfully';
 const LEASE = 60_000;
+const ADMIN: AdminInput = { source: 'discord', discordId: '123456789012345678', name: 'Mod' };
 
 function queued(patch: Partial<NewRetryEntry> = {}): NewRetryEntry {
   return {
@@ -59,7 +65,9 @@ describe('MongoGlobalRetryStore', () => {
   beforeEach(async () => {
     await GlobalRetryModel.deleteMany({});
     await PunishmentModel.deleteMany({});
+    await mongoose.model('PunishmentDestination').deleteMany({});
   });
+  afterEach(() => vi.restoreAllMocks());
   afterAll(async () => {
     await mongoose.disconnect();
     await database?.stop();
@@ -98,14 +106,32 @@ describe('MongoGlobalRetryStore', () => {
     const current = await store.claimDue(['eu2'], later, LEASE);
     expect(current?.leaseId).not.toBe(stale.leaseId);
     const done = { resolvedAt: later, purgeAt: later };
-    await store.resolve(stale, { resolution: 'applied', ...done });
+    expect(await store.resolve(stale, { resolution: 'applied', ...done })).toBe(false);
     expect(await GlobalRetryModel.findOne().lean()).toMatchObject({ status: 'pending' });
-    await store.resolve(current!, { resolution: 'refused', ...done });
+    expect(await store.resolve(current!, { resolution: 'refused', ...done })).toBe(true);
     expect(await GlobalRetryModel.findOne().lean()).toMatchObject({
       status: 'resolved',
       resolution: 'refused',
     });
     expect(await store.claimDue(['eu2'], later, LEASE)).toBeNull();
+  });
+
+  it('stores a dispatch marker only for the lease holder, once, and clears it only on request', async () => {
+    await store.enqueue([queued()]);
+    const stale = (await store.claimDue(['eu2'], NOW, LEASE))!;
+    const later = new Date(NOW.getTime() + LEASE);
+    const current = (await store.claimDue(['eu2'], later, LEASE))!;
+    expect(await store.markDispatching(stale, later)).toBe(false);
+    expect(await store.markDispatching(current, later)).toBe(true);
+    expect(await store.markDispatching(current, later)).toBe(false);
+    const next = { attempts: 1, nextAttemptAt: later };
+    expect(await store.defer(stale, { ...next, clearDispatch: true })).toBe(false);
+    // Without clearDispatch the marker survives the defer, and the next claim carries it.
+    expect(await store.defer(current, next)).toBe(true);
+    const reclaimed = (await store.claimDue(['eu2'], later, LEASE))!;
+    expect(reclaimed.dispatchingAt).toEqual(later);
+    expect(await store.defer(reclaimed, { ...next, clearDispatch: true })).toBe(true);
+    expect((await GlobalRetryModel.findOne().lean())?.dispatchingAt).toBeUndefined();
   });
 
   it('claims only due entries for connected servers; reconnect and expiry override that', async () => {
@@ -169,5 +195,157 @@ describe('MongoGlobalRetryStore', () => {
         eventAt: new Date(NOW.getTime() + 1),
       }),
     ).toBe(false);
+  });
+
+  describe('redelivery through GlobalPunishmentService (receipts and queue in Mongo)', () => {
+    const BACKOFF = 1000;
+
+    /** One bot process: its own service, worker and RCON fake over the shared database. */
+    function botProcess(reply: (serverId: string) => Promise<string> = () => Promise.resolve(OK)) {
+      const clock = { now: NOW.getTime() };
+      const sent: string[] = [];
+      const notices: RetryNotice[] = [];
+      const disconnected = new Set(['eu2']);
+      const config = {
+        servers: [
+          { id: 'eu1', name: 'EU 1' },
+          { id: 'eu2', name: 'EU 2' },
+        ],
+        globalPunishments: {
+          perServerTimeoutMs: 30_000,
+          retryQueue: { maxAttempts: 3, backoffMs: BACKOFF, ttlHours: 24 },
+        },
+      };
+      const manager = Object.assign(new EventEmitter(), {
+        send: (serverId: string, command: string, options?: { onDispatched?: () => void }) => {
+          options?.onDispatched?.();
+          sent.push(`${serverId}: ${command}`);
+          return reply(serverId);
+        },
+        getServerState: (serverId: string) => ({ connected: !disconnected.has(serverId) }),
+      });
+      const service = new GlobalPunishmentService({
+        config,
+        manager,
+        recorder: {
+          recordPunishment: async (input) => {
+            await PunishmentModel.collection.insertOne({
+              playFabId: input.playerId,
+              serverId: input.serverId,
+              type: input.type,
+              admin: input.admin,
+              date: input.date,
+              idempotencyKey: input.idempotencyKey,
+              appliedServerIds: [...(input.appliedServerIds ?? [])],
+            });
+            return { duplicate: false, adminActionRecorded: true, punishment: {} as never };
+          },
+          registerExpectedEcho: () => undefined,
+        },
+        now: () => clock.now,
+        retryQueue: store,
+      });
+      return {
+        clock,
+        sent,
+        notices,
+        service,
+        connect(serverId: string) {
+          disconnected.delete(serverId);
+          manager.emit('stateChange', { serverId, connected: true });
+        },
+        start: () =>
+          startGlobalPunishmentRetry({
+            config,
+            manager,
+            service,
+            store,
+            notify: (notice) => void notices.push(notice),
+            now: () => clock.now,
+            leaseMs: LEASE,
+            intervalMs: 0,
+          }),
+      };
+    }
+
+    const actions = [{ type: 'globalban', durationMinutes: 60 }, { type: 'globalunban' }] as const;
+
+    it.each(actions)(
+      '$type: a redelivery whose resolve failed is reconciled on reclaim, not sent again',
+      async ({ type, ...duration }) => {
+        const bot = botProcess();
+        await bot.service.apply({
+          type,
+          idempotencyKey: KEY,
+          playFabId: PLAYER,
+          admin: ADMIN,
+          ...duration,
+        });
+        vi.spyOn(store, 'resolve').mockRejectedValueOnce(new Error('mongo hiccup'));
+        const worker = bot.start();
+        bot.clock.now += BACKOFF;
+        bot.connect('eu2');
+        await worker.sweep();
+        expect(await GlobalRetryModel.findOne().lean()).toMatchObject({ status: 'pending' });
+
+        bot.clock.now += LEASE;
+        await worker.sweep();
+        await worker.stop();
+        expect(bot.sent.filter((line) => line.startsWith('eu2:'))).toHaveLength(1);
+        expect(await GlobalRetryModel.findOne().lean()).toMatchObject({
+          status: 'resolved',
+          resolution: 'applied',
+        });
+        expect(bot.notices).toMatchObject([{ resolution: 'applied', recorded: true }]);
+        const row = await PunishmentModel.findOne({ idempotencyKey: KEY }).lean();
+        expect([...(row?.appliedServerIds ?? [])].sort()).toEqual(['eu1', 'eu2']);
+      },
+    );
+
+    it.each(actions)(
+      '$type: a crash after the socket write, before any receipt, is never resent',
+      async ({ type, ...duration }) => {
+        let hang: ((error: Error) => void) | undefined;
+        const crashed = botProcess((serverId) =>
+          serverId === 'eu2'
+            ? new Promise<string>((_resolve, reject) => {
+                hang = reject;
+              })
+            : Promise.resolve(OK),
+        );
+        await crashed.service.apply({
+          type,
+          idempotencyKey: KEY,
+          playFabId: PLAYER,
+          admin: ADMIN,
+          ...duration,
+        });
+        crashed.clock.now += BACKOFF;
+        crashed.connect('eu2');
+        const claimed = await store.claimDue(['eu2'], new Date(crashed.clock.now), LEASE);
+        const inFlight = crashed.service.redeliver(claimed!);
+        await vi.waitFor(() => expect(hang).toBeTypeOf('function'));
+        expect((await GlobalRetryModel.findOne().lean())?.dispatchingAt).toEqual(
+          new Date(crashed.clock.now),
+        );
+
+        // That process dies here; a restarted one claims the entry once the lease ends.
+        const restarted = botProcess();
+        restarted.clock.now = crashed.clock.now + LEASE;
+        restarted.connect('eu2');
+        const worker = restarted.start();
+        await worker.sweep();
+        await worker.stop();
+        expect(restarted.sent).toEqual([]);
+        expect(await GlobalRetryModel.findOne().lean()).toMatchObject({
+          status: 'resolved',
+          resolution: 'uncertain',
+        });
+        expect(restarted.notices).toMatchObject([{ resolution: 'uncertain' }]);
+
+        hang?.(new Error('connection lost'));
+        await inFlight;
+      },
+    );
   });
 });

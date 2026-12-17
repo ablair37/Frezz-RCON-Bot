@@ -2,6 +2,7 @@ import { destinationState, type DestinationReceipt } from './destination-state.j
 import {
   DEFAULT_RETRY_BACKOFF_MS,
   DEFAULT_RETRY_TTL_HOURS,
+  type ClaimedRetryEntry,
   type GlobalRetryEntry,
   type GlobalRetryStore,
   type NewRetryEntry,
@@ -149,12 +150,15 @@ export interface GlobalResult {
 
 /**
  * What one redelivery of a queued destination did. Only `retry` and `waiting` keep the entry
- * pending; `waiting` (server not connected) is not counted as an attempt.
+ * pending, and both mean this attempt sent nothing; `waiting` (server not connected) is not
+ * counted as an attempt.
  */
 export type RedeliveryOutcome =
-  | { status: 'applied'; result: ServerResult; recorded: boolean }
-  | { status: 'refused' | 'uncertain'; result: ServerResult }
-  | { status: 'superseded' | 'expired' | 'waiting' | 'retry'; detail: string };
+  | { status: 'applied'; recorded: boolean }
+  | {
+      status: 'refused' | 'uncertain' | 'superseded' | 'expired' | 'waiting' | 'retry';
+      detail: string;
+    };
 
 export interface GlobalPunishmentInput {
   type: GlobalPunishmentType;
@@ -210,7 +214,7 @@ export interface GlobalPunishmentServiceOptions {
    * reached are queued here (unless `globalPunishments.retryQueue.enabled` is false), and
    * `redeliver` needs it. Without it nothing is queued.
    */
-  retryQueue?: Pick<GlobalRetryStore, 'enqueue' | 'isSuperseded'>;
+  retryQueue?: Pick<GlobalRetryStore, 'enqueue' | 'isSuperseded' | 'markDispatching'>;
 }
 
 export const DEFAULT_PER_SERVER_TIMEOUT_MS = 5000;
@@ -744,24 +748,65 @@ export class GlobalPunishmentService {
   }
 
   /**
-   * Redelivers one queued destination under its original operation key: no new policy
+   * Redelivers one claimed queued destination under its original operation key: no new policy
    * admission, admin slot or punishment row. It runs in the player's queue with the same checks
    * as a live operation, and is dropped when a newer decision exists for that player on that
    * server. A temporary ban/mute is sent with only the time left until its original end (never
    * `0`, which is permanent), so a resend can never extend it.
+   *
+   * Sent at most once per destination: delivery evidence for this operation and server is
+   * reconciled first (see `reconcileDelivery`), and `dispatchingAt` is stored under the lease
+   * before the socket write, so a crash or a failed resolve after sending never sends again.
    */
-  async redeliver(entry: GlobalRetryEntry): Promise<RedeliveryOutcome> {
+  async redeliver(entry: ClaimedRetryEntry): Promise<RedeliveryOutcome> {
     const queue = this.retryQueue;
     if (!queue) throw new Error('redeliver needs the retryQueue option');
     const playFabId = normalizePlayFabId(entry.playFabId, 'playFabId');
     return await this.serialize(playFabId, () => this.redeliverOperation(entry, playFabId, queue));
   }
 
-  private async redeliverOperation(
-    entry: GlobalRetryEntry,
+  /**
+   * What is durably known about this operation on this server, before anything is sent again.
+   * A confirmed receipt means it applied: resolve without sending. An uncertain receipt, or a
+   * dispatch marker with no confirmed receipt, means it may have applied: never resend it
+   * automatically. Applies to releases as much as to bans and mutes.
+   */
+  private async reconcileDelivery(
+    entry: ClaimedRetryEntry,
     playFabId: string,
-    queue: Pick<GlobalRetryStore, 'isSuperseded'>,
+  ): Promise<RedeliveryOutcome | undefined> {
+    const evidence = await boundedWrite(
+      destinationState.deliveryEvidence(entry.operationId, entry.serverId),
+      this.persistenceTimeoutMs,
+      'Destination evidence read',
+    );
+    if (evidence !== 'confirmed' && evidence !== 'uncertain' && !entry.dispatchingAt) return;
+    this.logger.warn(
+      {
+        event: 'global_redelivery_reconciled',
+        operationId: entry.operationId,
+        serverId: entry.serverId,
+        evidence: evidence ?? 'dispatch_marker',
+      },
+      'Queued destination was already dispatched; not sending it again',
+    );
+    if (evidence === 'confirmed') {
+      const recorded =
+        entry.origin === 'global'
+          ? await this.recordRedelivery(entry, playFabId, entry.serverId)
+          : true;
+      return { status: 'applied', recorded };
+    }
+    return { status: 'uncertain', detail: 'an earlier attempt may have sent it' };
+  }
+
+  private async redeliverOperation(
+    entry: ClaimedRetryEntry,
+    playFabId: string,
+    queue: Pick<GlobalRetryStore, 'isSuperseded' | 'markDispatching'>,
   ): Promise<RedeliveryOutcome> {
+    const reconciled = await this.reconcileDelivery(entry, playFabId);
+    if (reconciled) return reconciled;
     const server = this.config.servers.find((candidate) => candidate.id === entry.serverId);
     if (!server || server.ignoreGlobalPunishments)
       return { status: 'superseded', detail: 'the server no longer takes global punishments' };
@@ -808,6 +853,10 @@ export class GlobalPunishmentService {
         },
         onResult: settlement.onResult,
         targets: [server],
+        beforeDispatch: async () => {
+          if (!(await queue.markDispatching(entry, new Date(this.now()))))
+            throw new Error('the retry lease was lost before sending');
+        },
       });
       if (!delivered) throw new Error('redelivery produced no result');
       const summary = summarize(entry.origin, entry.type, playFabId, [delivered]);
@@ -820,7 +869,7 @@ export class GlobalPunishmentService {
       );
       if (delivered.outcome === 'ok') {
         const recorded = global ? await this.recordRedelivery(entry, playFabId, server.id) : true;
-        return { status: 'applied', result: delivered, recorded };
+        return { status: 'applied', recorded };
       }
       if (delivered.outcome === 'skipped')
         return delivered.skipReason === 'disconnected'
@@ -828,7 +877,10 @@ export class GlobalPunishmentService {
           : { status: 'superseded', detail: delivered.skipReason ?? 'skipped' };
       if (this.neverSent.has(delivered))
         return { status: 'retry', detail: delivered.detail ?? delivered.outcome };
-      return { status: delivered.uncertain ? 'uncertain' : 'refused', result: delivered };
+      return {
+        status: delivered.uncertain ? 'uncertain' : 'refused',
+        detail: delivered.detail ?? delivered.outcome,
+      };
     } finally {
       settlement.complete();
     }
@@ -1005,6 +1057,8 @@ export class GlobalPunishmentService {
     onResult: (result: ServerResult) => void;
     /** Defaults to every configured server. */
     targets?: readonly GlobalServerConfig[];
+    /** Durable step right before the socket write; a throw means nothing is sent. */
+    beforeDispatch?: () => Promise<void>;
   }): Promise<ServerResult[]> {
     const command = buildServerCommand(job.action, job.playFabId, job.durationMinutes, job.reason);
     const newEnd: ActiveUntil =
@@ -1067,6 +1121,7 @@ export class GlobalPunishmentService {
       eventAt: Date;
       order?: { key: string; time: number; sequence: number };
       onResult: (result: ServerResult) => void;
+      beforeDispatch?: () => Promise<void>;
     },
     command: string,
     newEnd: ActiveUntil,
@@ -1098,6 +1153,10 @@ export class GlobalPunishmentService {
     }
     // The caller already reported a timeout for this server: never send a late, unaudited command.
     if (attempt.expired) throw new TimeoutError(this.perServerTimeoutMs);
+    if (job.beforeDispatch) {
+      await job.beforeDispatch();
+      if (attempt.expired) throw new TimeoutError(this.perServerTimeoutMs);
+    }
     let cancelEcho: (() => void) | undefined;
     const onDispatched = () => {
       const dispatchKey = `${job.playFabId}:${server.id}`;
@@ -1150,7 +1209,15 @@ export class GlobalPunishmentService {
     }
     const text = typeof reply === 'string' ? reply : '';
     if (!attempt.broadcastConfirmed && isPunishmentFailureResponse(text)) {
-      cancelEcho?.();
+      // This command reached the server: a throw here must not turn it into "never sent".
+      try {
+        cancelEcho?.();
+      } catch (error) {
+        this.logger.warn(
+          { event: 'global_echo_cancel_failed', serverId: server.id, errorName: nameOf(error) },
+          'Could not cancel the expected echo of a refused command',
+        );
+      }
       return {
         ...base,
         outcome: 'failed',

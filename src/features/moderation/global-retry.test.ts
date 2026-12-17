@@ -28,19 +28,21 @@ import type {
   RetryResolution,
 } from './global-retry-store.js';
 import {
+  DEFAULT_RETRY_LEASE_MS,
   formatRetryNotice,
   startGlobalPunishmentRetry,
   type GlobalRetryManagerLike,
   type GlobalRetryWorker,
   type RetryNotice,
 } from './global-retry.js';
-import type { AdminInput, RecordPunishmentInput } from './types.js';
+import type { AdminInput, ModerationLogger, RecordPunishmentInput } from './types.js';
 
 const PLAYER = 'aabbccddeeff0011';
 const ID = PLAYER.toUpperCase();
 const T0 = Date.parse('2026-12-16T12:00:00Z');
 const OK = 'Command processed successfully';
 const KEY = '6f1c2a52-8d0e-4c1b-9a43-0b7d2f9e5a10';
+const OTHER_KEY = 'a3c5e7f9-0b1d-4f2a-8c4e-6a8b0c2d4e6f';
 const ADMIN: AdminInput = { source: 'discord', discordId: '123456789012345678', name: 'Mod' };
 const MINUTE = 60_000;
 
@@ -68,6 +70,12 @@ beforeEach(() => {
         .sort((a, b) => b.getTime() - a.getTime())[0] ?? null,
     ),
   );
+  vi.spyOn(destinationState, 'deliveryEvidence').mockImplementation((operationId, serverId) => {
+    const own = receipts.filter((r) => r.operationId === operationId && r.serverId === serverId);
+    return Promise.resolve(
+      own.some((r) => !r.uncertain) ? 'confirmed' : own.length ? 'uncertain' : null,
+    );
+  });
   vi.spyOn(destinationState, 'confirmedServerIds').mockImplementation((operationId) =>
     Promise.resolve(
       receipts.filter((r) => r.operationId === operationId && !r.uncertain).map((r) => r.serverId),
@@ -126,22 +134,38 @@ class MemoryRetryStore implements GlobalRetryStore {
         r.nextAttemptAt = now;
     return Promise.resolve();
   }
+  markDispatching(entry: ClaimedRetryEntry, at: Date): Promise<boolean> {
+    const row = this.owned(entry);
+    if (!row || row.dispatchingAt) return Promise.resolve(false);
+    row.dispatchingAt = at;
+    return Promise.resolve(true);
+  }
   defer(
     entry: ClaimedRetryEntry,
-    update: { attempts: number; nextAttemptAt: Date; lastError?: string },
-  ): Promise<void> {
+    update: { attempts: number; nextAttemptAt: Date; lastError?: string; clearDispatch?: boolean },
+  ): Promise<boolean> {
     const row = this.owned(entry);
-    if (row) Object.assign(row, update, { leaseId: undefined, leaseUntil: undefined });
-    return Promise.resolve();
+    if (!row) return Promise.resolve(false);
+    const { clearDispatch, ...fields } = update;
+    Object.assign(row, fields, { leaseId: undefined, leaseUntil: undefined });
+    if (clearDispatch) delete row.dispatchingAt;
+    return Promise.resolve(true);
   }
   resolve(
     entry: ClaimedRetryEntry,
     update: { resolution: RetryResolution; resolvedAt: Date; purgeAt: Date; lastError?: string },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const row = this.owned(entry);
-    if (row)
-      Object.assign(row, update, { status: 'resolved', leaseId: undefined, leaseUntil: undefined });
-    return Promise.resolve();
+    if (!row) return Promise.resolve(false);
+    Object.assign(row, update, { status: 'resolved', leaseId: undefined, leaseUntil: undefined });
+    return Promise.resolve(true);
+  }
+  /** Leases a row as a claim would, storing it first if needed. */
+  lease(row: GlobalRetryEntry): ClaimedRetryEntry {
+    if (!this.rows.includes(row)) this.rows.push(row);
+    row.leaseId = `lease-${++this.leases}`;
+    row.leaseUntil = new Date(T0 + DEFAULT_RETRY_LEASE_MS);
+    return { ...row, leaseId: row.leaseId };
   }
   private find(entry: { operationId: string; serverId: string }) {
     return this.rows.find(
@@ -184,6 +208,11 @@ function harness(
     neverDispatched?: string[];
     lookupFails?: string[];
     retryQueue?: RetryQueueSettings;
+    /** A queue shared with another harness: the same database after a restart. */
+    store?: MemoryRetryStore;
+    perServerTimeoutMs?: number;
+    /** The expected echo's cancel function throws. */
+    cancelEchoThrows?: boolean;
   } = {},
 ) {
   const clock = { now: T0 };
@@ -192,12 +221,12 @@ function harness(
   const records: RecordPunishmentInput[] = [];
   const echoes: { serverId: string; type: string }[] = [];
   const notices: RetryNotice[] = [];
-  const store = new MemoryRetryStore();
+  const store = opts.store ?? new MemoryRetryStore();
   const config: GlobalPunishmentConfig = {
     servers: opts.servers ?? SERVERS.slice(0, 2).concat(SERVERS[4]!),
     syncServerPunishments: true,
     globalPunishments: {
-      perServerTimeoutMs: 50,
+      perServerTimeoutMs: opts.perServerTimeoutMs ?? 50,
       maxConcurrency: 4,
       retryQueue: { maxAttempts: 3, backoffMs: MINUTE, ttlHours: 24, ...opts.retryQueue },
     },
@@ -227,6 +256,10 @@ function harness(
       },
       registerExpectedEcho: (input) => {
         echoes.push({ serverId: input.serverId, type: input.type });
+        if (opts.cancelEchoThrows)
+          return () => {
+            throw new Error('echo registry gone');
+          };
       },
     },
     activeLookup: {
@@ -379,7 +412,7 @@ describe('queueing undelivered destinations', () => {
     });
     expect(result?.queued).toBe(1);
     h.connect('eu2');
-    const outcome = await h.service.redeliver(h.store.rows[0]!);
+    const outcome = await h.service.redeliver(h.store.lease(h.store.rows[0]!));
     expect(outcome).toMatchObject({ status: 'applied', recorded: true });
     expect(h.sent.at(-1)).toEqual({ serverId: 'eu2', command: `unban ${ID}` });
     expect(h.records).toEqual([]);
@@ -399,6 +432,143 @@ describe('queueing undelivered destinations', () => {
     h.start();
     expect(h.manager.listenerCount('stateChange')).toBe(0);
   });
+
+  it('never queues a refused command, even if cancelling its expected echo throws', async () => {
+    const h = harness({
+      cancelEchoThrows: true,
+      reply: (serverId) => Promise.resolve(serverId === 'eu2' ? 'Player not found' : OK),
+    });
+    const result = await h.service.apply({
+      type: 'globalban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      durationMinutes: 60,
+      admin: ADMIN,
+    });
+    expect(result.results.find((r) => r.serverId === 'eu2')).toMatchObject({
+      outcome: 'failed',
+      detail: 'Player not found',
+    });
+    expect(result.queued).toBeUndefined();
+    expect(h.store.rows).toEqual([]);
+  });
+
+  it('a ban and a later unban queued for one disconnected server: only the unban reaches it', async () => {
+    const h = harness({ disconnected: ['eu2'] });
+    await h.service.apply({
+      type: 'globalban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      durationMinutes: 60,
+      admin: ADMIN,
+    });
+    h.clock.now += MINUTE;
+    await h.service.apply({
+      type: 'globalunban',
+      idempotencyKey: OTHER_KEY,
+      playFabId: PLAYER,
+      admin: ADMIN,
+    });
+    expect(h.store.rows.map((r) => r.action)).toEqual(['ban', 'unban']);
+
+    h.clock.now += MINUTE;
+    const worker = h.start();
+    h.connect('eu2');
+    await worker.sweep();
+    expect(h.sent.filter((s) => s.serverId === 'eu2')).toEqual([
+      { serverId: 'eu2', command: `unban ${ID}` },
+    ]);
+    expect(h.store.rows.map((r) => [r.action, r.resolution])).toEqual([
+      ['ban', 'superseded'],
+      ['unban', 'applied'],
+    ]);
+    expect(h.notices).toMatchObject([{ resolution: 'applied', entry: { action: 'unban' } }]);
+    await h.stop();
+  });
+});
+
+describe('a reclaimed entry is never sent twice', () => {
+  const actions = [{ type: 'globalban', durationMinutes: 60 }, { type: 'globalunban' }] as const;
+
+  it.each(actions)(
+    '$type: confirmed but not resolved (resolve failed), it resolves on reclaim without a resend',
+    async ({ type, ...duration }) => {
+      const h = harness({ disconnected: ['eu2'] });
+      await h.service.apply({
+        type,
+        idempotencyKey: KEY,
+        playFabId: PLAYER,
+        admin: ADMIN,
+        ...duration,
+      });
+      const resolve = vi.spyOn(h.store, 'resolve').mockRejectedValueOnce(new Error('mongo hiccup'));
+      const worker = h.start();
+      h.connect('eu2');
+      await worker.sweep();
+      expect(h.sent.filter((s) => s.serverId === 'eu2')).toHaveLength(1);
+      expect(h.store.rows[0]).toMatchObject({ status: 'pending' });
+      expect(h.notices).toEqual([]);
+
+      // The lease runs out and the next sweep claims the same destination again.
+      h.clock.now += DEFAULT_RETRY_LEASE_MS;
+      await worker.sweep();
+      expect(resolve).toHaveBeenCalledTimes(2);
+      expect(h.sent.filter((s) => s.serverId === 'eu2')).toHaveLength(1);
+      expect(h.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'applied' });
+      expect(h.notices).toMatchObject([{ resolution: 'applied', recorded: true }]);
+      expect(h.records).toHaveLength(1);
+      expect(globalRows.get(KEY)).toEqual(new Set(['eu1', 'eu2']));
+      await h.stop();
+    },
+  );
+
+  it.each(actions)(
+    '$type: a crash after the socket write, before any receipt, is never resent',
+    async ({ type, ...duration }) => {
+      const store = new MemoryRetryStore();
+      let markedAtSend: Date | undefined;
+      let hang: ((error: Error) => void) | undefined;
+      const crashed = harness({
+        store,
+        disconnected: ['eu2'],
+        perServerTimeoutMs: 60_000,
+        reply: (serverId) => {
+          if (serverId !== 'eu2') return Promise.resolve(OK);
+          markedAtSend = store.rows[0]?.dispatchingAt;
+          return new Promise<string>((_resolve, reject) => {
+            hang = reject;
+          });
+        },
+      });
+      await crashed.service.apply({
+        type,
+        idempotencyKey: KEY,
+        playFabId: PLAYER,
+        admin: ADMIN,
+        ...duration,
+      });
+      crashed.clock.now = T0 + MINUTE;
+      crashed.connect('eu2');
+      const claimed = await store.claimDue(['eu2'], new Date(T0 + MINUTE), DEFAULT_RETRY_LEASE_MS);
+      const inFlight = crashed.service.redeliver(claimed!);
+      await vi.waitFor(() => expect(hang).toBeTypeOf('function'));
+      // The marker was durable before the socket write.
+      expect(markedAtSend).toEqual(new Date(T0 + MINUTE));
+
+      // The process dies here. A restarted one shares the queue and receipts; the lease ends.
+      const restarted = harness({ store });
+      restarted.clock.now = T0 + MINUTE + DEFAULT_RETRY_LEASE_MS;
+      await restarted.start().sweep();
+      expect(restarted.sent).toEqual([]);
+      expect(store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'uncertain' });
+      expect(restarted.notices).toMatchObject([{ resolution: 'uncertain' }]);
+      expect(formatRetryNotice(restarted.notices[0]!)).toContain('will not be resent');
+      await restarted.stop();
+
+      hang?.(new Error('connection lost'));
+      await inFlight;
+    },
+  );
 });
 
 describe('GlobalPunishmentService.redeliver', () => {
@@ -420,11 +590,13 @@ describe('GlobalPunishmentService.redeliver', () => {
     const h = harness();
     h.clock.now = T0 + elapsed;
     const outcome = await h.service.redeliver(
-      entry({
-        durationMinutes: duration,
-        ...(duration ? {} : { endsAt: undefined }),
-        expiresAt: new Date(T0 + elapsed + MINUTE),
-      }),
+      h.store.lease(
+        entry({
+          durationMinutes: duration,
+          ...(duration ? {} : { endsAt: undefined }),
+          expiresAt: new Date(T0 + elapsed + MINUTE),
+        }),
+      ),
     );
     expect(outcome.status).toBe('applied');
     expect(h.sent).toEqual([{ serverId: 'eu1', command: sends }]);
@@ -433,7 +605,7 @@ describe('GlobalPunishmentService.redeliver', () => {
   it('drops a temporary ban that already ended instead of sending 0 (permanent)', async () => {
     const h = harness();
     h.clock.now = T0 + 60 * MINUTE;
-    expect(await h.service.redeliver(entry())).toMatchObject({ status: 'expired' });
+    expect(await h.service.redeliver(h.store.lease(entry()))).toMatchObject({ status: 'expired' });
     expect(h.sent).toEqual([]);
   });
 
@@ -446,12 +618,12 @@ describe('GlobalPunishmentService.redeliver', () => {
       durationMinutes: 60,
       admin: ADMIN,
     });
-    const queued = { ...h.store.rows[0]! };
+    const queued = h.store.lease(h.store.rows[0]!);
     h.clock.now += MINUTE;
     h.connect('eu2');
     await h.service.apply({
       type: 'globalunban',
-      idempotencyKey: 'a3c5e7f9-0b1d-4f2a-8c4e-6a8b0c2d4e6f',
+      idempotencyKey: OTHER_KEY,
       playFabId: PLAYER,
       admin: ADMIN,
     });
@@ -466,7 +638,9 @@ describe('GlobalPunishmentService.redeliver', () => {
   it('never redelivers when the store reports a newer decision for that server', async () => {
     const h = harness();
     h.store.newerDecision = true;
-    expect(await h.service.redeliver(entry())).toMatchObject({ status: 'superseded' });
+    expect(await h.service.redeliver(h.store.lease(entry()))).toMatchObject({
+      status: 'superseded',
+    });
     expect(h.sent).toEqual([]);
   });
 
@@ -508,6 +682,7 @@ describe('startGlobalPunishmentRetry', () => {
     outcomes: RedeliveryOutcome[],
     seed: Partial<GlobalRetryEntry> = {},
     notify?: (notice: RetryNotice) => Promise<void>,
+    logger?: ModerationLogger,
   ) {
     const clock = { now: T0 };
     const store = new MemoryRetryStore();
@@ -528,6 +703,7 @@ describe('startGlobalPunishmentRetry', () => {
       service: { redeliver },
       store,
       notify: notify ?? ((notice) => void notices.push(notice)),
+      ...(logger ? { logger } : {}),
       now: () => clock.now,
       intervalMs: 0,
     });
@@ -570,7 +746,7 @@ describe('startGlobalPunishmentRetry', () => {
     w.redeliver.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          release = () => resolve({ status: 'applied', result: {} as never, recorded: true });
+          release = () => resolve({ status: 'applied', recorded: true });
         }),
     );
     w.manager.emit('stateChange', { serverId: 'eu1', connected: true });
@@ -590,6 +766,44 @@ describe('startGlobalPunishmentRetry', () => {
     expect(notify).toHaveBeenCalledWith(expect.objectContaining({ resolution: 'expired' }));
     expect(w.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'expired' });
     await w.worker.stop();
+  });
+
+  it('a worker that lost its lease neither logs nor announces a resolution it did not persist', async () => {
+    const logger = { warn: vi.fn(), error: vi.fn() };
+    const w = workerHarness([], {}, undefined, logger);
+    w.redeliver.mockImplementationOnce(() => {
+      // It ran past its lease, and another worker claimed the destination meanwhile.
+      w.store.rows[0]!.leaseId = 'another-worker';
+      return Promise.resolve<RedeliveryOutcome>({ status: 'applied', recorded: true });
+    });
+    await w.worker.sweep();
+    expect(w.notices).toEqual([]);
+    expect(w.store.rows[0]).toMatchObject({ status: 'pending', leaseId: 'another-worker' });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'global_retry_lease_lost' }),
+      expect.any(String),
+    );
+    expect(logger.warn).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'global_retry_resolved' }),
+      expect.anything(),
+    );
+  });
+
+  it('refuses to start an enabled worker without notify', () => {
+    const manager = Object.assign(new EventEmitter(), {
+      getServerState: () => ({ connected: true }),
+    });
+    const start = () =>
+      // @ts-expect-error notify is required: dead letters must reach staff.
+      startGlobalPunishmentRetry({
+        config: { servers: SERVERS },
+        manager,
+        service: { redeliver: vi.fn() },
+        store: new MemoryRetryStore(),
+        intervalMs: 0,
+      });
+    expect(start).toThrow(/notify/);
+    expect(manager.listenerCount('stateChange')).toBe(0);
   });
 
   it('formats notices with escaped player, server and detail text', () => {

@@ -191,7 +191,16 @@ as a live operation, and is dropped as superseded when a newer ban/unban (or mut
 for that player on that server or GLOBAL, a newer queued destination exists, or a newer receipt
 was persisted. A temporary ban/mute is sent with only the time left until its original end,
 rounded up to a minute (never `0`, which is permanent); if it already ended, the entry expires.
-So a resend after a crash cannot extend a punishment.
+So a redelivery can never extend a punishment.
+
+A destination is redelivered at most once. Before anything is sent, `redeliver` reconciles the
+delivery evidence for the same `(operationId, serverId)`: a confirmed receipt resolves the entry
+`applied` without sending (adding the server to the GLOBAL row), and an uncertain receipt
+resolves it `uncertain`. Right before the socket write, the entry's `dispatchingAt` marker is
+stored under the lease; if that write fails or the lease is gone, nothing is sent. An entry that
+carries the marker without a confirmed receipt (a crash after sending, a lost receipt, a failed
+resolve) is resolved `uncertain`, with a notice, and never resent; only an attempt that provably
+sent nothing clears the marker. This applies to unban/unmute exactly as to ban/mute.
 
 `startGlobalPunishmentRetry` (`global-retry.ts`) drives it. A server's `stateChange` to connected
 makes its entries due at once; a bounded sweep every `retryQueue.backoffMs` retries due entries for
@@ -199,11 +208,14 @@ connected servers; one sweep runs at start. Each entry is leased while it runs, 
 triggers never redeliver it twice. `retryQueue` maps as follows: `enabled: false` queues nothing
 and starts nothing; `maxAttempts` counts attempts on a connected server (waiting for a
 disconnected one is free); `backoffMs · 2^(attempts − 1)` between attempts; `ttlHours` is the
-retry deadline, after which the entry resolves `expired`. Resolved entries stay for audit and a
-TTL index removes them `ttlHours` after resolution. Every resolution is logged; `applied`,
-`exhausted`, `refused`, `uncertain` and `expired` also go to the `notify` hook
-(`formatRetryNotice` builds escaped text). A notification lost to a crash right after resolution
-is not resent.
+retry deadline, after which the entry resolves `expired` (or `uncertain` if it carries a dispatch
+marker). Resolved entries stay for audit and a TTL index removes them `ttlHours` after
+resolution. `defer` and `resolve` land only for the lease holder and report whether they did; a
+worker that lost its lease logs that and neither logs nor announces a resolution. Every
+resolution is logged; `applied`, `exhausted`, `refused`, `uncertain` and `expired` also go to the
+`notify` hook (`formatRetryNotice` builds escaped text), which an enabled worker requires (it
+throws at start without one). A notification lost to a crash right after resolution is not
+resent.
 
 Composition (not wired in `src/bootstrap.ts` yet; that goes through the bootstrap queue): call
 `store.initialize()`, pass the store as `retryQueue` to the one `GlobalPunishmentService`, start

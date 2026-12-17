@@ -44,8 +44,12 @@ export interface GlobalRetryWorkerOptions {
   /** The same service instance the commands and sync handler use (one per-player queue). */
   service: Pick<GlobalPunishmentService, 'redeliver'>;
   store: GlobalRetryStore;
-  /** Audit hook, e.g. a webhook post of `formatRetryNotice(notice)`. Bounded; failures are logged. */
-  notify?: (notice: RetryNotice) => Promise<void> | void;
+  /**
+   * Required: dead-lettered destinations (`exhausted`, `refused`, `uncertain`, `expired`) must
+   * reach staff, e.g. a punishments-channel post of `formatRetryNotice(notice)`. Bounded;
+   * failures are logged.
+   */
+  notify: (notice: RetryNotice) => Promise<void> | void;
   logger?: ModerationLogger;
   now?: () => number;
   /** Entries handled per sweep before yielding to the next one. Default 25. */
@@ -84,8 +88,13 @@ const noopLogger: ModerationLogger = { warn: () => undefined, error: () => undef
  * resolved `exhausted`; between attempts it waits `backoffMs · 2^(attempts − 1)`. Every
  * resolution is logged; all but `superseded` also go to `notify`.
  *
+ * Store writes only land for the lease holder. A worker whose lease was lost (it ran past
+ * `leaseMs` and another claim took over) logs that and neither records, logs nor announces a
+ * resolution; the current holder reconciles the destination instead.
+ *
  * Composition root: call `store.initialize()` first and `stop()` on shutdown, before the
- * manager stops. Returns an inert worker when `retryQueue.enabled` is false.
+ * manager stops. Returns an inert worker when `retryQueue.enabled` is false; an enabled worker
+ * without `notify` throws.
  */
 export function startGlobalPunishmentRetry(options: GlobalRetryWorkerOptions): GlobalRetryWorker {
   const settings = options.config.globalPunishments?.retryQueue;
@@ -93,6 +102,8 @@ export function startGlobalPunishmentRetry(options: GlobalRetryWorkerOptions): G
     return { sweep: () => Promise.resolve(), stop: () => Promise.resolve() };
   }
   const { manager, service, store, notify } = options;
+  if (typeof notify !== 'function')
+    throw new TypeError('startGlobalPunishmentRetry needs notify so dead letters reach staff');
   const logger = options.logger ?? noopLogger;
   const now = options.now ?? (() => Date.now());
   const maxAttempts = settings?.maxAttempts ?? DEFAULT_RETRY_MAX_ATTEMPTS;
@@ -105,6 +116,25 @@ export function startGlobalPunishmentRetry(options: GlobalRetryWorkerOptions): G
   let stopped = false;
   let chain = Promise.resolve();
 
+  const leaseLost = (entry: ClaimedRetryEntry, step: string): void => {
+    logger.warn(
+      {
+        event: 'global_retry_lease_lost',
+        step,
+        operationId: entry.operationId,
+        serverId: entry.serverId,
+      },
+      'Lost the retry lease; another claim owns this destination now',
+    );
+  };
+
+  const defer = async (
+    entry: ClaimedRetryEntry,
+    update: Parameters<GlobalRetryStore['defer']>[1],
+  ): Promise<void> => {
+    if (!(await store.defer(entry, update))) leaseLost(entry, 'defer');
+  };
+
   const finish = async (
     entry: ClaimedRetryEntry,
     resolution: RetryResolution,
@@ -113,12 +143,16 @@ export function startGlobalPunishmentRetry(options: GlobalRetryWorkerOptions): G
   ): Promise<void> => {
     const at = now();
     const lastError = detail ? detail.slice(0, MAX_ERROR_LENGTH) : undefined;
-    await store.resolve(entry, {
+    const persisted = await store.resolve(entry, {
       resolution,
       resolvedAt: new Date(at),
       purgeAt: new Date(at + ttlMs),
       ...(lastError ? { lastError } : {}),
     });
+    if (!persisted) {
+      leaseLost(entry, resolution);
+      return;
+    }
     logger.warn(
       {
         event: 'global_retry_resolved',
@@ -129,7 +163,7 @@ export function startGlobalPunishmentRetry(options: GlobalRetryWorkerOptions): G
       },
       'Queued global punishment destination resolved',
     );
-    if (resolution === 'superseded' || !notify) return;
+    if (resolution === 'superseded') return;
     const notice: RetryNotice = {
       resolution,
       entry,
@@ -157,42 +191,48 @@ export function startGlobalPunishmentRetry(options: GlobalRetryWorkerOptions): G
 
   const redeliverEntry = async (entry: ClaimedRetryEntry): Promise<void> => {
     let outcome: RedeliveryOutcome;
+    // `retry` and `waiting` outcomes mean this attempt sent nothing, so its dispatch marker may go.
+    let clearDispatch = true;
     try {
       outcome = await service.redeliver(entry);
     } catch (error) {
-      // Nothing was sent (validation, a blocked player or a storage failure before dispatch).
+      // Thrown before any dispatch (validation, a blocked player, a storage read). Keep any
+      // marker anyway: an unexpected failure must never make a sent command look unsent.
       outcome = { status: 'retry', detail: error instanceof Error ? error.message : String(error) };
+      clearDispatch = false;
     }
     switch (outcome.status) {
       case 'waiting':
-        await store.defer(entry, {
+        await defer(entry, {
           attempts: entry.attempts,
           nextAttemptAt: new Date(now() + backoffMs),
           lastError: outcome.detail,
+          clearDispatch,
         });
         return;
       case 'retry': {
         const attempts = entry.attempts + 1;
         if (attempts >= maxAttempts) {
-          await finish({ ...entry, attempts }, 'exhausted', outcome.detail);
+          // A marked dispatch may have applied: never tell staff to apply it again by hand.
+          await finish(
+            { ...entry, attempts },
+            entry.dispatchingAt ? 'uncertain' : 'exhausted',
+            outcome.detail,
+          );
           return;
         }
-        await store.defer(entry, {
+        await defer(entry, {
           attempts,
           nextAttemptAt: new Date(now() + backoffMs * 2 ** (attempts - 1)),
           lastError: outcome.detail.slice(0, MAX_ERROR_LENGTH),
+          clearDispatch,
         });
         return;
       }
       case 'applied':
         await finish(entry, 'applied', undefined, outcome.recorded);
         return;
-      case 'refused':
-      case 'uncertain':
-        await finish(entry, outcome.status, outcome.result.detail);
-        return;
-      case 'superseded':
-      case 'expired':
+      default:
         await finish(entry, outcome.status, outcome.detail);
     }
   };
@@ -205,7 +245,14 @@ export function startGlobalPunishmentRetry(options: GlobalRetryWorkerOptions): G
       const entry = await store.claimExpired(at, leaseMs);
       if (!entry) break;
       budget--;
-      await finish(entry, 'expired', 'the retry deadline passed before the server took it');
+      // A marked dispatch may have reached the server before the deadline.
+      if (entry.dispatchingAt)
+        await finish(
+          entry,
+          'uncertain',
+          'the retry deadline passed after an attempt that may have sent it',
+        );
+      else await finish(entry, 'expired', 'the retry deadline passed before the server took it');
     }
     const connected = options.config.servers
       .filter((server) => !serverId || server.id === serverId)
@@ -273,7 +320,7 @@ export function formatRetryNotice(notice: RetryNotice): string {
     case 'refused':
       return `${server} rejected the queued ${what}${detail}. It will not be retried.`;
     case 'uncertain':
-      return `The queued ${what} was sent to ${server} but no reply arrived; it may have applied. Check that server.`;
+      return `The queued ${what} may have reached ${server} but was never confirmed${detail}. It will not be resent automatically; check that server.`;
     case 'expired':
       return `Dropped the queued ${what} for ${server}: ${notice.detail ? escapeDiscordText(notice.detail) : 'expired'}.`;
   }

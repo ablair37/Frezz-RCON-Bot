@@ -60,6 +60,12 @@ export interface GlobalRetryEntry {
   purgeAt: Date;
   leaseId?: string;
   leaseUntil?: Date;
+  /**
+   * Set under the lease just before a redelivery writes to the socket. While it is set the
+   * destination may already have the command, so it is never sent again automatically; only a
+   * redelivery that provably sent nothing clears it (`defer` with `clearDispatch`).
+   */
+  dispatchingAt?: Date;
   lastError?: string;
   resolution?: RetryResolution;
   resolvedAt?: Date;
@@ -68,7 +74,14 @@ export interface GlobalRetryEntry {
 /** What `GlobalPunishmentService` writes when it queues a destination. */
 export type NewRetryEntry = Omit<
   GlobalRetryEntry,
-  'status' | 'attempts' | 'leaseId' | 'leaseUntil' | 'lastError' | 'resolution' | 'resolvedAt'
+  | 'status'
+  | 'attempts'
+  | 'leaseId'
+  | 'leaseUntil'
+  | 'dispatchingAt'
+  | 'lastError'
+  | 'resolution'
+  | 'resolvedAt'
 >;
 
 /** A claimed entry: only the claim's lease holder can defer or resolve it. */
@@ -92,14 +105,24 @@ export interface GlobalRetryStore {
   claimExpired(now: Date, leaseMs: number): Promise<ClaimedRetryEntry | null>;
   /** On reconnect: makes every pending entry for the server due now. */
   makeDue(serverId: string, now: Date): Promise<void>;
+  /**
+   * Durably sets `dispatchingAt` before a redelivery's socket write. False when this claim no
+   * longer holds the lease or the entry is already marked: the caller must not send.
+   */
+  markDispatching(entry: ClaimedRetryEntry, at: Date): Promise<boolean>;
+  /**
+   * Releases the lease and schedules the next attempt. `clearDispatch` only when this attempt
+   * provably sent nothing. False when this claim no longer held the lease (nothing written).
+   */
   defer(
     entry: ClaimedRetryEntry,
-    update: { attempts: number; nextAttemptAt: Date; lastError?: string },
-  ): Promise<void>;
+    update: { attempts: number; nextAttemptAt: Date; lastError?: string; clearDispatch?: boolean },
+  ): Promise<boolean>;
+  /** Resolves the entry. False when this claim no longer held the lease (nothing written). */
   resolve(
     entry: ClaimedRetryEntry,
     update: { resolution: RetryResolution; resolvedAt: Date; purgeAt: Date; lastError?: string },
-  ): Promise<void>;
+  ): Promise<boolean>;
 }
 
 const schema = new Schema<GlobalRetryEntry>(
@@ -125,6 +148,7 @@ const schema = new Schema<GlobalRetryEntry>(
     purgeAt: { type: Date, required: true },
     leaseId: String,
     leaseUntil: Date,
+    dispatchingAt: Date,
     lastError: String,
     resolution: String,
     resolvedAt: Date,
@@ -224,24 +248,35 @@ export class MongoGlobalRetryStore implements GlobalRetryStore {
     ).exec();
   }
 
+  async markDispatching(entry: ClaimedRetryEntry, at: Date): Promise<boolean> {
+    const { matchedCount } = await GlobalRetryModel.updateOne(
+      { ...this.owned(entry), dispatchingAt: { $exists: false } },
+      { $set: { dispatchingAt: at } },
+    ).exec();
+    return matchedCount > 0;
+  }
+
   async defer(
     entry: ClaimedRetryEntry,
-    update: { attempts: number; nextAttemptAt: Date; lastError?: string },
-  ): Promise<void> {
-    await GlobalRetryModel.updateOne(this.owned(entry), {
-      $set: update,
-      $unset: { leaseId: 1, leaseUntil: 1 },
+    update: { attempts: number; nextAttemptAt: Date; lastError?: string; clearDispatch?: boolean },
+  ): Promise<boolean> {
+    const { clearDispatch, ...fields } = update;
+    const { matchedCount } = await GlobalRetryModel.updateOne(this.owned(entry), {
+      $set: fields,
+      $unset: { leaseId: 1, leaseUntil: 1, ...(clearDispatch ? { dispatchingAt: 1 } : {}) },
     }).exec();
+    return matchedCount > 0;
   }
 
   async resolve(
     entry: ClaimedRetryEntry,
     update: { resolution: RetryResolution; resolvedAt: Date; purgeAt: Date; lastError?: string },
-  ): Promise<void> {
-    await GlobalRetryModel.updateOne(this.owned(entry), {
+  ): Promise<boolean> {
+    const { matchedCount } = await GlobalRetryModel.updateOne(this.owned(entry), {
       $set: { ...update, status: 'resolved' },
       $unset: { leaseId: 1, leaseUntil: 1 },
     }).exec();
+    return matchedCount > 0;
   }
 
   /** Writes only land while this claim still holds the lease. */

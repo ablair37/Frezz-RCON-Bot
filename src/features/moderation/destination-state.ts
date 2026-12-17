@@ -65,6 +65,19 @@ export const destinationState = {
       })
       .exec();
   },
+  /** What is known about one destination of one operation: a confirmed receipt wins. */
+  async deliveryEvidence(
+    this: void,
+    operationId: string,
+    serverId: string,
+  ): Promise<'confirmed' | 'uncertain' | null> {
+    const rows = await model
+      .find({ operationId, serverId }, { uncertain: 1, _id: 0 })
+      .lean()
+      .exec();
+    if (rows.some((row) => !row.uncertain)) return 'confirmed';
+    return rows.length ? 'uncertain' : null;
+  },
   /** Servers where this operation was confirmed. */
   async confirmedServerIds(this: void, operationId: string): Promise<string[]> {
     return model.distinct('serverId', { operationId, uncertain: false }).exec();
