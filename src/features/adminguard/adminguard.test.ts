@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { configSchema } from '../../config/index.js';
+import type { ExpectedEchoInput } from '../moderation/index.js';
 import type { PunishmentAction } from '../../rcon/index.js';
 import {
   normalizePlayerId,
@@ -13,6 +14,7 @@ import {
 import {
   AdminGuard,
   buildRoleMentions,
+  createGuardedEchoRegistrar,
   escapeDiscordText,
   formatAdminGuardAlert,
   type AdminGuardAlert,
@@ -2054,6 +2056,114 @@ describe('AdminGuard reconnect reconciliation', () => {
     h.manager.emit('adminListDiff', makeDiff({ previous: [ADMIN_1, ADMIN_2], added: [ADMIN_3] }));
     await flush();
     expect(h.manager.sent.map((entry) => entry.command)).toEqual([`removeadmin ${ADMIN_3}`]);
+    h.guard.stop();
+  });
+});
+
+describe('bot punishment note cancellation (#149)', () => {
+  const ECHO_ADMIN = 'Verified RCON (RCON)';
+
+  function punishmentSetup(options: { pendingTtlMs?: number } = {}) {
+    const h = setup({
+      servers: [
+        makeServer({ id: 'eu_1', adminGuard: { punishmentGraceMs: 0, punishmentDebounceMs: 0 } }),
+      ],
+      ...options,
+    });
+    h.manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    h.guard.start();
+    const serviceCancels: Array<ReturnType<typeof vi.fn>> = [];
+    const registerExpectedEcho = vi.fn<(input: ExpectedEchoInput) => () => void>(() => {
+      const cancel = vi.fn();
+      serviceCancels.push(cancel);
+      return cancel;
+    });
+    const registerEcho = createGuardedEchoRegistrar({
+      registerExpectedEcho,
+      guard: h.guard,
+      getEchoAdmin: () => ECHO_ADMIN,
+    });
+    return { ...h, registerExpectedEcho, registerEcho, serviceCancels };
+  }
+
+  const ban = { serverId: 'eu_1', type: 'ban', targetId: TARGET, admin: 'ignored' } as const;
+  const independentBan = () => makePunishment({ adminId: NON_ADMIN, targetId: TARGET });
+
+  it('gives each guard note an idempotent handle that removes only that note', async () => {
+    const h = punishmentSetup();
+    const first = h.guard.noteBotPunishment('eu_1', { action: 'ban', targetId: TARGET });
+    h.guard.noteBotPunishment('eu_1', { action: 'ban', targetId: TARGET });
+    first();
+    first();
+    h.manager.emit('punishment', independentBan());
+    await flush();
+    expect(h.alerts).toEqual([]);
+    h.manager.emit('punishment', independentBan());
+    await flush();
+    expect(h.alerts).toHaveLength(1);
+    h.guard.stop();
+  });
+
+  it('alerts on an independent same-target ban after a rejected bot ban', async () => {
+    const h = punishmentSetup();
+    const cancel = h.registerEcho(ban);
+    expect(h.registerExpectedEcho).toHaveBeenCalledWith({ ...ban, admin: ECHO_ADMIN });
+    cancel();
+    cancel();
+    expect(h.serviceCancels[0]).toHaveBeenCalled();
+    h.manager.emit('punishment', independentBan());
+    await flush();
+    expect(h.alerts).toHaveLength(1);
+    expect(h.alerts[0]).toMatchObject({
+      kind: 'unauthorized_punishment',
+      adminId: NON_ADMIN,
+      targetId: TARGET,
+    });
+    h.guard.stop();
+  });
+
+  it('keeps a concurrent bot ban note when another one for the same target is cancelled', async () => {
+    const h = punishmentSetup();
+    const rejected = h.registerEcho(ban);
+    h.registerEcho(ban);
+    rejected();
+    expect(h.serviceCancels[0]).toHaveBeenCalledOnce();
+    expect(h.serviceCancels[1]).not.toHaveBeenCalled();
+    // The surviving bot ban's broadcast is still recognised as bot-issued...
+    h.manager.emit('punishment', independentBan());
+    await flush();
+    expect(h.alerts).toEqual([]);
+    // ...and nothing is left over to hide a later independent ban.
+    h.manager.emit('punishment', independentBan());
+    await flush();
+    expect(h.alerts).toHaveLength(1);
+    h.guard.stop();
+  });
+
+  it('retains the note for an uncertain dispatch until its normal expiry', async () => {
+    const h = punishmentSetup({ pendingTtlMs: 5_000 });
+    h.registerEcho(ban); // Send outcome unknown: the caller does not cancel.
+    h.registerEcho(ban);
+    h.manager.emit('punishment', independentBan());
+    await flush();
+    expect(h.alerts).toEqual([]);
+    expect(h.serviceCancels[0]).not.toHaveBeenCalled();
+    h.advance(5_001);
+    h.manager.emit('punishment', independentBan());
+    await flush();
+    expect(h.alerts).toHaveLength(1);
+    h.guard.stop();
+  });
+
+  it('does not leave a guard note when the punishment service rejects the expectation', async () => {
+    const h = punishmentSetup();
+    h.registerExpectedEcho.mockImplementationOnce(() => {
+      throw new Error('invalid echo');
+    });
+    expect(() => h.registerEcho(ban)).toThrow('invalid echo');
+    h.manager.emit('punishment', independentBan());
+    await flush();
+    expect(h.alerts).toHaveLength(1);
     h.guard.stop();
   });
 });

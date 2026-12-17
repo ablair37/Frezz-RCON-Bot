@@ -1,34 +1,83 @@
-# Admin roster persistence failures
+# Admin mutation failures and deadlines
 
-`AdminService` waits up to five seconds for each roster upsert or deletion. Tests and service
-integrations can set the positive `persistenceTimeoutMs` constructor option. A timeout enters
-the same failure/compensation path as a rejected database write, so a stalled roster request
-does not indefinitely hold the per-target mutation queue introduced by #136.
+Single-server and global mutations share a queue per server and normalized PlayFab ID.
+`persistenceTimeoutMs` (default five seconds) bounds each roster write, optional onboarding
+identity link, and activity update. RCON retains its transport command deadline. Different
+targets proceed independently. A deadline releases the caller; it does not cancel an arbitrary
+database promise or prove that the write failed to commit.
 
-A confirmed `removeadmin` immediately revokes the live cached permission. Only a confirmed
-inverse `addadmin` restores it if persistence fails. Rejected or uncertain rollback replies,
-including `Command not processed successfully`, leave cached access revoked.
+## Compensation and cache
 
-The staff command receives a failed result describing the persistence failure and possible
-database/game mismatch. The existing single-server and global Discord formatters include that
-error in their replies. Structured logs also emit `admin_roster_persistence_failed` with the
-server, player, action, and rollback outcome.
+The service snapshots known live membership before dispatch. If persistence fails after a
+confirmed command, it sends an inverse only when the command changed that known membership.
+A redundant add must not remove an existing admin, and a redundant remove must not grant admin.
+If prior membership was unknown, the result explicitly says that rollback was skipped.
 
-The deadline bounds the wait; it cannot cancel an arbitrary store promise. A timed-out write
-may still commit later. Its completion cannot grant cached permissions or change the failed
-result. Staff must reconcile the durable roster with the game's admin list after such a
-failure, even when the RCON rollback was confirmed. This does not automatically retry a
-mutation with an uncertain outcome.
+A confirmed removal revokes cached permission before any database wait. Both directions of
+confirmed compensation synchronize the cache with the inverse command. A rejected or uncertain
+inverse add (including `Command not processed successfully`) cannot restore revoked access.
+`rolledBack` is only present when an inverse was actually attempted.
 
-The same `persistenceTimeoutMs` deadline bounds the optional onboarding identity link
-(`discord_user` on `/addadmin` and `/globaladdadmin`), which runs inside the same mutation turn.
-A link that times out is cancelled before it starts writing, but a write already in flight may
-still commit, so the result reports `LINK_TIMEOUT` ("Identity link not confirmed") with an
-unknown outcome and the roster row is written without Discord fields. Staff should check the
-player's link before retrying. An add with `discord_user` can therefore hold its turn for up to
-two deadlines: one for the link and one for the roster write. A global add binds once and every
-server's turn waits on that single bounded link.
+The pre-dispatch snapshot is the bot's known live list, not a lock against administrators making
+out-of-band game changes. A stale false snapshot can still mistake an existing game admin for a
+new addition and attempt inverse removal on failure. Persistence failures still require staff attention. Replies distinguish
+a reported write error from a timeout with unknown outcome; both warn that database and game may
+disagree. Logs include `admin_roster_persistence_failed`. Long Discord replies retain that warning
+and the global success/failure counts before shortening details to fit 2,000 characters.
 
-The limit applies to roster writes and the onboarding link. RCON retains its transport command deadline, and activity
-tracking retains its existing persistence behavior. Run this follow-up together with #136's
-serialization to preserve the ordering of overlapping admin requests.
+## Late roster writes
+
+An old upsert can resurrect a row after a newer removal; an old delete can erase a newer addition.
+While any write is unresolved, the service retains the latest confirmed desired roster operation
+for that target. A timed-out write's eventual settlement emits `admin_roster_late_settlement`
+and queues a bounded roster repair behind current mutations. It uses the latest decision at
+execution time, never the old command. It does not send RCON, alter permission cache, or change
+the already-returned failure result.
+
+A repair that itself lands late is reconciled again if a newer decision intervened. Failed
+repairs are not retried indefinitely. A subsequent uncertain game response invalidates the
+repair target: the service logs `admin_roster_reconciliation_failed` and requires manual
+reconciliation rather than guessing game membership. The same event reports a repair error or
+deadline. Repaired membership uses the most recent command's available roster metadata; it
+cannot recover metadata already erased by a late delete.
+
+This is in-process reconciliation, not a durable transaction across Mongo and RCON. An unresolved
+write can remain pending forever, a process can exit before repair, and a repair can fail. A late
+write can temporarily overwrite a newer decision before repair runs. Staff must inspect the game
+and roster after a reported mismatch, particularly after a restart. No automatic RCON retry is
+performed. Retained state is released once writes and queued work settle.
+
+## Activity and onboarding
+
+Activity errors/timeouts are logged and non-fatal to a confirmed admin change. A close detaches
+its active session before awaiting an opening write, allowing a newer add/login to start its own
+session. When the old opening settles, its close writes only the old session's segments and
+cannot delete the replacement session. An unresolved or failed activity write may still need
+reporting/recovery attention; it cannot indefinitely prevent later admin commands.
+
+An onboarding link (`discord_user`) shares the deadline. On timeout, a not-yet-started bind is
+cancelled; an in-flight write can still commit. `LINK_TIMEOUT` reports an unknown outcome and the
+roster is written without Discord fields. Staff should verify the link before retrying. A global
+add binds once, and every server's turn waits on that same bounded result. A successful add can
+wait up to three persistence deadlines: identity, roster, then activity.
+
+## Unconfirmed removal policy
+
+A transport timeout may mean removal applied or did not apply. In either case this service
+preserves the last confirmed cache and guard baseline, reports **removal is unconfirmed**, and
+asks staff to verify the game admin list before retrying. Explicit rejections preserve the prior
+state too. Confirmed commands and authoritative polling remain the sources of membership truth.
+
+This policy does not fail closed during that uncertainty window: previously granted cached
+permission may remain until reconciliation. Calling the current `setLiveAdmin(false)` as a
+temporary permission hold would also change AdminGuard's trusted baseline through its bootstrap
+wrapper, and could misclassify a legitimate admin as an unauthorized addition. A future fail-closed
+policy needs a separate temporary permission hold, distinct alert wording, and the bootstrap
+owner's queue slot to integrate it. This change deliberately does not edit `src/bootstrap.ts`.
+
+The separate permission-hold design is tracked in [#181](https://github.com/ablair37/Frezz-RCON-Bot/issues/181).
+
+The existing bootstrap wrapper can cancel an authorization reservation after a transport
+timeout, causing AdminGuard to mistake the applied change for an unauthorized one and reverse
+it. [#184](https://github.com/ablair37/Frezz-RCON-Bot/issues/184) tracks that separate composition
+bug and its bootstrap queue slot. Preserving the last confirmed cache here does not fix it.
