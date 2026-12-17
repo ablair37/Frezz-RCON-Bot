@@ -437,18 +437,26 @@ export class AdminGuard {
     };
   }
 
-  /** Records a bot-issued punishment broadcast so it is not mistaken for a non-admin action. */
-  noteBotPunishment(serverId: string, punishment: BotPunishment): void {
+  /**
+   * Records a bot-issued punishment broadcast so it is not mistaken for a non-admin action.
+   * Returns an idempotent handle that removes only this note, for a rejected or failed dispatch.
+   */
+  noteBotPunishment(serverId: string, punishment: BotPunishment): () => void {
     const state = this.servers.get(serverId);
-    if (!state || !state.resolved.enabled) return;
+    if (!state || !state.resolved.enabled) return () => undefined;
     const now = this.now();
     this.prunePending(state, now);
-    state.pendingPunishments.push({
+    const note: PendingPunishment = {
       action: punishment.action,
       targetId: normalizePlayerId(punishment.targetId),
       expiresAt: now + this.pendingTtlMs,
       seq: ++this.eventSeq,
-    });
+    };
+    state.pendingPunishments.push(note);
+    // A rejected command must not leave a note that could hide a later independent punishment.
+    return () => {
+      state.pendingPunishments = state.pendingPunishments.filter((entry) => entry !== note);
+    };
   }
 
   /** Explicitly replaces the expected admin-list snapshot (for approved state changes). */
