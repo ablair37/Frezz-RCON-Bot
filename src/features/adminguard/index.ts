@@ -3,6 +3,7 @@ export {
   isAdminGuardCommandFailureResponse,
   isValidAdminGuardId,
 } from './admin-guard.js';
+export { createGuardedEchoRegistrar, type GuardedEchoRegistrarOptions } from './bot-echo.js';
 export { buildRoleMentions, escapeDiscordText, formatAdminGuardAlert } from './format.js';
 export type {
   AdminGuardAlert,
