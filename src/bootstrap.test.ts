@@ -152,6 +152,202 @@ function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) =
   return { app, config, deps, order, discordStart };
 }
 
+function killstreakEvent(serverId = 'eu_1', reverse = false) {
+  return {
+    serverId,
+    serverName: serverId,
+    event: {
+      type: 'killfeed' as const,
+      suicide: false,
+      killerId: reverse ? '7443E1C34D59DDEC' : '8DB047B901A3A6D0',
+      killerName: reverse ? 'Bob' : 'Alice',
+      victimId: reverse ? '8DB047B901A3A6D0' : '7443E1C34D59DDEC',
+      victimName: reverse ? 'Alice' : 'Bob',
+      timestamp: null,
+      raw: 'Killfeed: synthetic',
+    },
+  };
+}
+const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+async function killstreakRuntime(configure?: (config: ReturnType<typeof parseConfig>) => void) {
+  const h = setup((runtime) => {
+    vi.spyOn(runtime.manager, 'send').mockResolvedValue('OK');
+  });
+  h.config.servers[0]!.killstreaks.enabled = true;
+  h.config.servers[0]!.logChannels.killstreak = '100000000000000088';
+  h.config.killstreaks.messages = { '3': 'Rampage {player}: {streak}' };
+  configure?.(h.config);
+  await h.app.start();
+  const runtime = h.app.services!;
+  const send = vi
+    .fn<(payload: { content: string; allowedMentions: { parse: [] } }) => Promise<void>>()
+    .mockResolvedValue(undefined);
+  const fetch = vi.spyOn(runtime.discord.client.channels, 'fetch').mockResolvedValue({
+    isSendable: () => true,
+    send,
+  } as never);
+  return { ...h, runtime, send, fetch, rcon: vi.mocked(runtime.manager.send) };
+}
+
+describe('killstreak Discord runtime reports', () => {
+  it('routes first blood, custom milestones and ended streaks only to an enabled configured channel', async () => {
+    const h = await killstreakRuntime((config) => {
+      const source = config.servers[0]!;
+      config.servers.push(
+        {
+          ...structuredClone(source),
+          id: 'na_1',
+          name: 'NA 1',
+          logChannels: { killstreak: '100000000000000089' },
+        },
+        {
+          ...structuredClone(source),
+          id: 'disabled',
+          killstreaks: { ...source.killstreaks, enabled: false },
+        },
+        { ...structuredClone(source), id: 'unconfigured', logChannels: {} },
+      );
+    });
+    for (let i = 0; i < 5; i++) {
+      h.runtime.manager.emit('killfeed', killstreakEvent());
+      await nextTurn();
+      await h.runtime.drain();
+    }
+    h.runtime.manager.emit('killfeed', killstreakEvent('eu_1', true));
+    h.runtime.manager.emit('killfeed', killstreakEvent('disabled'));
+    h.runtime.manager.emit('killfeed', killstreakEvent('unconfigured'));
+    await nextTurn();
+    await h.runtime.drain();
+    h.runtime.manager.emit('killfeed', killstreakEvent('na_1'));
+    await nextTurn();
+    await h.runtime.drain();
+    expect(h.send.mock.calls.map(([payload]) => payload.content)).toEqual([
+      'EU 1: First blood: Alice!',
+      'EU 1: Rampage Alice: 3',
+      "EU 1: Bob ended Alice's 5 kill streak!",
+      'NA 1: First blood: Alice!',
+    ]);
+    expect(h.fetch.mock.calls.map(([id]) => id)).toEqual([
+      ...Array<string>(3).fill('100000000000000088'),
+      '100000000000000089',
+    ]);
+    for (const [payload] of h.send.mock.calls)
+      expect(payload.allowedMentions).toEqual({ parse: [] });
+    expect(
+      h.rcon.mock.calls.filter(([id, command]) => id === 'eu_1' && command.startsWith('say ')),
+    ).toHaveLength(3);
+  });
+
+  it.each(['Discord', 'RCON'])(
+    'keeps the other announcement path when %s fails',
+    async (failed) => {
+      const h = await killstreakRuntime();
+      if (failed === 'Discord') h.send.mockRejectedValue(new Error('Discord unavailable'));
+      else h.rcon.mockRejectedValue(new Error('RCON unavailable'));
+      h.runtime.manager.emit('killfeed', killstreakEvent());
+      await nextTurn();
+      await h.runtime.drain();
+      expect(h.send).toHaveBeenCalledOnce();
+      expect(h.rcon).toHaveBeenCalledWith('eu_1', 'say First blood: Alice!');
+      await expect(h.app.stop()).resolves.toBeUndefined();
+    },
+  );
+
+  it('drains an accepted report before stopping Discord and stops new killfeed intake', async () => {
+    const h = await killstreakRuntime((config) => {
+      config.killstreaks.messages = { '2': 'Double {player}' };
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.send.mockReturnValue(held);
+    try {
+      h.runtime.manager.emit('killfeed', killstreakEvent());
+      await nextTurn();
+      expect(h.send).toHaveBeenCalledOnce();
+      const stopping = h.app.stop();
+      await nextTurn();
+      h.runtime.manager.emit('killfeed', killstreakEvent());
+      expect(h.runtime.manager.stop).not.toHaveBeenCalled();
+      expect(h.runtime.killstreaks.findPlayer('eu_1', 'Alice')?.streak).toBe(1);
+      release();
+      await stopping;
+      expect(h.send).toHaveBeenCalledOnce();
+      expect(h.order.indexOf('discord:stop')).toBeGreaterThan(h.order.indexOf('rcon:stop'));
+    } finally {
+      release();
+    }
+  });
+
+  it('does not start a later report when an accepted event resumes during shutdown', async () => {
+    const h = await killstreakRuntime((config) => {
+      config.killstreaks.messages = { '1': 'Kill {player}' };
+    });
+    for (let i = 0; i < 5; i++) {
+      h.runtime.manager.emit('killfeed', killstreakEvent());
+      await nextTurn();
+      await h.runtime.drain();
+    }
+    expect(h.send).toHaveBeenCalledOnce();
+    let release!: () => void;
+    h.send.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    try {
+      // This event has a milestone, then an ended-streak announcement after it settles.
+      h.runtime.manager.emit('killfeed', killstreakEvent('eu_1', true));
+      await nextTurn();
+      expect(h.send).toHaveBeenCalledTimes(2);
+      const stopping = h.app.stop();
+      await nextTurn();
+      release();
+      await stopping;
+      await nextTurn();
+      expect(h.send.mock.calls.map(([payload]) => payload.content)).toEqual([
+        'EU 1: Kill Alice',
+        'EU 1: Kill Bob',
+      ]);
+    } finally {
+      release();
+    }
+  });
+
+  it('honors the shutdown deadline for a hung report and rejects later killfeed work', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const h = await killstreakRuntime((config) => {
+      config.killstreaks.messages = { '2': 'Double {player}' };
+    });
+    let release!: () => void;
+    h.send.mockReturnValue(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    try {
+      h.runtime.manager.emit('killfeed', killstreakEvent());
+      await nextTurn();
+      expect(h.send).toHaveBeenCalledOnce();
+      const stopped = h.app.stop().then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(8001);
+      expect(await stopped).toBeInstanceOf(AggregateError);
+      expect(h.order).toContain('discord:stop');
+      expect(h.order).toContain('db:stop');
+      h.runtime.manager.emit('killfeed', killstreakEvent());
+      release();
+      await nextTurn();
+      expect(h.send).toHaveBeenCalledOnce();
+    } finally {
+      release();
+    }
+  });
+});
+
 describe('production composition with external I/O stubbed', () => {
   function setupAnnouncements() {
     let connected = false;

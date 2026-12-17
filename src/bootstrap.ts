@@ -63,7 +63,7 @@ import { AdminService, isAdminCommandRejectedResponse } from './features/admins/
 import { createPolicyNotifications } from './policy-notifications.js';
 import { ChatRelay } from './features/chatlog/index.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
-import { KillstreakTracker } from './features/killstreaks/index.js';
+import { createKillstreakChannelSender, KillstreakTracker } from './features/killstreaks/index.js';
 import {
   createEscalationExecutor,
   EscalationService,
@@ -111,6 +111,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
   let acceptingCommands = false;
   let teleportReady = false;
   let intakeStopped = false;
+  let detachKillstreaks: (() => void) | undefined;
   for (const server of config.servers) {
     if (
       !server.rcon.punishmentActor &&
@@ -324,10 +325,24 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     servers: config.servers,
     logger,
   });
+  const reportKillstreak = createKillstreakChannelSender(
+    config.servers,
+    async (channelId, payload) => {
+      await sendChannelMessage(discord.client, channelId, payload);
+    },
+  );
   const killstreaks = new KillstreakTracker({
     servers: config.servers,
     messages: config.killstreaks.messages,
     manager,
+    report: (serverId, message) => {
+      // Also gates continuations of an event whose earlier announcement was still pending.
+      if (!acceptingCommands) return;
+      const task = Promise.resolve(reportKillstreak(serverId, message));
+      // The tracker logs transport failures independently of the in-game sender.
+      track(task, 'killstreak report', false, false);
+      return task;
+    },
     logger,
   });
   const feedServers = config.servers.filter(
@@ -631,6 +646,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     stopCommandIntake() {
       acceptingCommands = false;
+      detachKillstreaks?.();
       acceptingAppeals = false;
       mapvote.stop();
       if (!intakeStopped) {
@@ -683,7 +699,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       const detachTeleport = teleportReady ? teleport.attach(manager) : () => undefined;
       mapvote.attach(manager);
       manager.on('chat', onChatCommand);
-      const detachKillstreaks = killstreaks.attach(manager);
+      detachKillstreaks = killstreaks.attach(manager);
       manager.on('punishment', onPunishment);
       manager.on('serverDown', onDown);
       manager.on('serverUp', onUp);
@@ -691,7 +707,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         detachTeleport();
         mapvote.stop();
         manager.off('chat', onChatCommand);
-        detachKillstreaks();
+        detachKillstreaks?.();
         manager.off('punishment', onPunishment);
         manager.off('serverDown', onDown);
         manager.off('serverUp', onUp);

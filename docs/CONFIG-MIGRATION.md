@@ -10,11 +10,13 @@ Remove these previously ignored settings before starting an updated bot. Config 
 
 `logChannels.permanent` and `killstreaks.messages` are already connected in the runtime: permanent ban reports use the extra channel, and killstreak templates are passed to the tracker. Keep these settings when used.
 
-## Killstreak Discord reports: pending runtime connection
+## Killstreak Discord reports
 
 The feature now exposes `createKillstreakChannelSender(servers, post)` and the tracker accepts an independent `report` sink. It reads `logChannels.killstreak`, skips disabled or unconfigured servers, escapes names/messages, disables mentions, and bounds posts to one Discord message. A failed Discord post does not suppress the in-game announcement; a failed in-game announcement does not suppress the report.
 
-**This PR does not enable those Discord reports by itself.** Runtime wiring is tracked in [#152](https://github.com/ablair37/Frezz-RCON-Bot/issues/152). The bootstrap queue owner must inject the authenticated runtime transport into `report`, track pending reports for shutdown, and cover the real composition with fake Discord/RCON tests. `src/bootstrap.ts` is deliberately unchanged. Avoid constructing an extra client or reading tokens in the feature.
+The runtime supplies this report sender using its existing authenticated Discord client. First blood, configured milestones and ended streaks reach each enabled server's `logChannels.killstreak` alongside its in-game announcements. No extra client or feature-specific token is needed.
+
+Shutdown stops killfeed intake and new reports immediately, then drains accepted reports within the existing four-second command-drain limit and eight-second overall cleanup budget. A stalled Discord request cannot block shutdown indefinitely; an already-started request may still settle after that deadline. Runtime composition tests use mocked Discord and RCON transports.
 
 ## Other fixes
 
