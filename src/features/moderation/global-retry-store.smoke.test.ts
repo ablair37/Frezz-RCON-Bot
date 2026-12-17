@@ -130,8 +130,11 @@ describe('MongoGlobalRetryStore', () => {
     expect(await store.defer(current, next)).toBe(true);
     const reclaimed = (await store.claimDue(['eu2'], later, LEASE))!;
     expect(reclaimed.dispatchingAt).toEqual(later);
+    expect(await store.isDispatchMarked(stale)).toBe(true);
     expect(await store.defer(reclaimed, { ...next, clearDispatch: true })).toBe(true);
     expect((await GlobalRetryModel.findOne().lean())?.dispatchingAt).toBeUndefined();
+    // It reads what is stored now, not the snapshot a claim carries.
+    expect(await store.isDispatchMarked(reclaimed)).toBe(false);
   });
 
   it('claims only due entries for connected servers; reconnect and expiry override that', async () => {

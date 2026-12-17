@@ -208,8 +208,13 @@ connected servers; one sweep runs at start. Each entry is leased while it runs, 
 triggers never redeliver it twice. `retryQueue` maps as follows: `enabled: false` queues nothing
 and starts nothing; `maxAttempts` counts attempts on a connected server (waiting for a
 disconnected one is free); `backoffMs · 2^(attempts − 1)` between attempts; `ttlHours` is the
-retry deadline, after which the entry resolves `expired` (or `uncertain` if it carries a dispatch
-marker). Resolved entries stay for audit and a TTL index removes them `ttlHours` after
+retry deadline. An entry past it is never sent: `reconcileExpired` reads the same delivery evidence
+`redeliver` reconciles first, so a confirmed receipt resolves it `applied`, an uncertain receipt or
+a dispatch marker without confirmation `uncertain`, and no evidence `expired`; if that read fails,
+the entry stays leased and is reconciled again after the lease. An attempt that ends in an
+unexpected error may have set the marker itself, so at `maxAttempts` the worker reads the stored
+marker again rather than trusting the claim's copy, and resolves `uncertain` if it is set or
+cannot be read. Resolved entries stay for audit and a TTL index removes them `ttlHours` after
 resolution. `defer` and `resolve` land only for the lease holder and report whether they did; a
 worker that lost its lease logs that and neither logs nor announces a resolution. Every
 resolution is logged; `applied`, `exhausted`, `refused`, `uncertain` and `expired` also go to the

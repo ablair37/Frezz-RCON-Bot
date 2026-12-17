@@ -7,7 +7,12 @@ import {
   type GlobalRetryStore,
   type RetryResolution,
 } from './global-retry-store.js';
-import type { GlobalPunishmentService, RedeliveryOutcome, RetryQueueSettings } from './global.js';
+import type {
+  ExpiryOutcome,
+  GlobalPunishmentService,
+  RedeliveryOutcome,
+  RetryQueueSettings,
+} from './global.js';
 import { escapeDiscordText } from './report.js';
 import type { ModerationLogger } from './types.js';
 
@@ -42,7 +47,7 @@ export interface GlobalRetryWorkerOptions {
   };
   manager: GlobalRetryManagerLike;
   /** The same service instance the commands and sync handler use (one per-player queue). */
-  service: Pick<GlobalPunishmentService, 'redeliver'>;
+  service: Pick<GlobalPunishmentService, 'redeliver' | 'reconcileExpired'>;
   store: GlobalRetryStore;
   /**
    * Required: dead-lettered destinations (`exhausted`, `refused`, `uncertain`, `expired`) must
@@ -81,8 +86,10 @@ const noopLogger: ModerationLogger = { warn: () => undefined, error: () => undef
  *
  * Triggers: a server's `stateChange` to connected (reconnect or re-auth) makes its entries due
  * at once; a periodic sweep (every `backoffMs`) retries due entries for connected servers and
- * resolves entries past their `ttlHours` deadline; one sweep runs at start. Sweeps run one at a
- * time and each entry is leased, so the same destination is never redelivered twice at once.
+ * resolves entries past their `ttlHours` deadline from their durable delivery evidence
+ * (`GlobalPunishmentService.reconcileExpired`, which never sends); one sweep runs at start.
+ * Sweeps run one at a time and each entry is leased, so the same destination is never
+ * redelivered twice at once.
  *
  * An attempt counts only when the server was connected. After `maxAttempts` the entry is
  * resolved `exhausted`; between attempts it waits `backoffMs · 2^(attempts − 1)`. Every
@@ -189,6 +196,49 @@ export function startGlobalPunishmentRetry(options: GlobalRetryWorkerOptions): G
     }
   };
 
+  /**
+   * Whether an attempt that ended in an unexpected error left a dispatch marker. The claim-time
+   * snapshot can't say (the attempt may have set one), so read it again; if that read fails
+   * too, the attempt may have sent it.
+   */
+  const dispatchMarked = async (entry: ClaimedRetryEntry): Promise<boolean> => {
+    try {
+      return await store.isDispatchMarked(entry);
+    } catch (error) {
+      logger.error(
+        {
+          event: 'global_retry_marker_read_failed',
+          operationId: entry.operationId,
+          serverId: entry.serverId,
+          err: error,
+        },
+        'Could not read the dispatch marker; treating the attempt as possibly sent',
+      );
+      return true;
+    }
+  };
+
+  const expireEntry = async (entry: ClaimedRetryEntry): Promise<void> => {
+    let outcome: ExpiryOutcome;
+    try {
+      outcome = await service.reconcileExpired(entry);
+    } catch (error) {
+      // Nothing can be said without the evidence: keep the lease, so a claim after it tries again.
+      logger.error(
+        {
+          event: 'global_retry_expiry_reconcile_failed',
+          operationId: entry.operationId,
+          serverId: entry.serverId,
+          err: error,
+        },
+        'Could not reconcile an expired retry entry; it is retried after its lease',
+      );
+      return;
+    }
+    if (outcome.status === 'applied') await finish(entry, 'applied', undefined, outcome.recorded);
+    else await finish(entry, outcome.status, outcome.detail);
+  };
+
   const redeliverEntry = async (entry: ClaimedRetryEntry): Promise<void> => {
     let outcome: RedeliveryOutcome;
     // `retry` and `waiting` outcomes mean this attempt sent nothing, so its dispatch marker may go.
@@ -214,11 +264,10 @@ export function startGlobalPunishmentRetry(options: GlobalRetryWorkerOptions): G
         const attempts = entry.attempts + 1;
         if (attempts >= maxAttempts) {
           // A marked dispatch may have applied: never tell staff to apply it again by hand.
-          await finish(
-            { ...entry, attempts },
-            entry.dispatchingAt ? 'uncertain' : 'exhausted',
-            outcome.detail,
-          );
+          const marked = clearDispatch
+            ? entry.dispatchingAt !== undefined
+            : await dispatchMarked(entry);
+          await finish({ ...entry, attempts }, marked ? 'uncertain' : 'exhausted', outcome.detail);
           return;
         }
         await defer(entry, {
@@ -245,14 +294,7 @@ export function startGlobalPunishmentRetry(options: GlobalRetryWorkerOptions): G
       const entry = await store.claimExpired(at, leaseMs);
       if (!entry) break;
       budget--;
-      // A marked dispatch may have reached the server before the deadline.
-      if (entry.dispatchingAt)
-        await finish(
-          entry,
-          'uncertain',
-          'the retry deadline passed after an attempt that may have sent it',
-        );
-      else await finish(entry, 'expired', 'the retry deadline passed before the server took it');
+      await expireEntry(entry);
     }
     const connected = options.config.servers
       .filter((server) => !serverId || server.id === serverId)

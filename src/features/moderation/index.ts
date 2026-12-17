@@ -116,6 +116,7 @@ export {
   outlasts,
   type ActivePunishmentLookup,
   type ActiveUntil,
+  type ExpiryOutcome,
   type GlobalPunishmentConfig,
   type GlobalPunishmentInput,
   type GlobalPunishmentRecorder,

@@ -111,6 +111,11 @@ export interface GlobalRetryStore {
    */
   markDispatching(entry: ClaimedRetryEntry, at: Date): Promise<boolean>;
   /**
+   * Reads the stored dispatch marker (not a claim's snapshot): true when this destination is
+   * marked now. Used after an attempt whose outcome is unknown, since it may have set one.
+   */
+  isDispatchMarked(entry: GlobalRetryEntry): Promise<boolean>;
+  /**
    * Releases the lease and schedules the next attempt. `clearDispatch` only when this attempt
    * provably sent nothing. False when this claim no longer held the lease (nothing written).
    */
@@ -254,6 +259,15 @@ export class MongoGlobalRetryStore implements GlobalRetryStore {
       { $set: { dispatchingAt: at } },
     ).exec();
     return matchedCount > 0;
+  }
+
+  async isDispatchMarked(entry: GlobalRetryEntry): Promise<boolean> {
+    const marked = await GlobalRetryModel.exists({
+      operationId: entry.operationId,
+      serverId: entry.serverId,
+      dispatchingAt: { $exists: true },
+    }).exec();
+    return marked !== null;
   }
 
   async defer(

@@ -134,6 +134,9 @@ class MemoryRetryStore implements GlobalRetryStore {
         r.nextAttemptAt = now;
     return Promise.resolve();
   }
+  isDispatchMarked(entry: GlobalRetryEntry): Promise<boolean> {
+    return Promise.resolve(this.find(entry)?.dispatchingAt !== undefined);
+  }
   markDispatching(entry: ClaimedRetryEntry, at: Date): Promise<boolean> {
     const row = this.owned(entry);
     if (!row || row.dispatchingAt) return Promise.resolve(false);
@@ -286,13 +289,14 @@ function harness(
       disconnected.delete(serverId);
       events.emit('stateChange', { serverId, connected: true });
     },
-    start(overrides: { notify?: (notice: RetryNotice) => void } = {}) {
+    start(overrides: { notify?: (notice: RetryNotice) => void; logger?: ModerationLogger } = {}) {
       worker = startGlobalPunishmentRetry({
         config,
         manager,
         service,
         store,
         notify: overrides.notify ?? ((notice) => void notices.push(notice)),
+        ...(overrides.logger ? { logger: overrides.logger } : {}),
         now: () => clock.now,
         intervalMs: 0,
       });
@@ -602,6 +606,140 @@ describe('the dispatch marker', () => {
   });
 });
 
+describe('an entry past its retry deadline is settled from durable evidence, never sent', () => {
+  const actions = [
+    { type: 'globalban', action: 'ban', durationMinutes: 60 },
+    { type: 'globalunban', action: 'unban', durationMinutes: undefined },
+  ] as const;
+  const DEADLINE = T0 + 24 * 60 * MINUTE;
+
+  /** Queues `eu2` (disconnected) for this action; it stays disconnected unless reconnected. */
+  async function queuedFor(type: (typeof actions)[number]['type'], durationMinutes?: number) {
+    const h = harness({ disconnected: ['eu2'] });
+    await h.service.apply({
+      type,
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      admin: ADMIN,
+      ...(durationMinutes !== undefined ? { durationMinutes } : {}),
+    });
+    expect(h.store.rows).toMatchObject([{ serverId: 'eu2', status: 'pending' }]);
+    return h;
+  }
+
+  it.each(actions)(
+    '$type: confirmed by an attempt that never resolved, it expires as "applied"',
+    async ({ type, durationMinutes }) => {
+      const h = await queuedFor(type, durationMinutes);
+      vi.spyOn(h.store, 'resolve').mockRejectedValueOnce(new Error('mongo hiccup'));
+      const worker = h.start();
+      h.connect('eu2');
+      await worker.sweep();
+      // Sent, confirmed and receipted, but the entry is still pending (and marked).
+      expect(h.sent.filter((s) => s.serverId === 'eu2')).toHaveLength(1);
+      expect(h.store.rows[0]).toMatchObject({ status: 'pending' });
+      expect(h.store.rows[0]!.dispatchingAt).toBeDefined();
+
+      h.clock.now = DEADLINE;
+      await worker.sweep();
+      expect(h.sent.filter((s) => s.serverId === 'eu2')).toHaveLength(1);
+      expect(h.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'applied' });
+      expect(h.notices).toMatchObject([{ resolution: 'applied', recorded: true }]);
+      expect(globalRows.get(KEY)).toEqual(new Set(['eu1', 'eu2']));
+      await h.stop();
+    },
+  );
+
+  it.each(actions)(
+    '$type: a dispatch marker with no confirmed receipt expires as "uncertain"',
+    async ({ type, durationMinutes }) => {
+      const h = await queuedFor(type, durationMinutes);
+      // An attempt marked it, then the process died before any receipt was written.
+      h.store.rows[0]!.dispatchingAt = new Date(T0 + MINUTE);
+      h.clock.now = DEADLINE;
+      await h.start().sweep();
+      expect(h.sent.filter((s) => s.serverId === 'eu2')).toEqual([]);
+      expect(h.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'uncertain' });
+      expect(h.notices).toMatchObject([{ resolution: 'uncertain' }]);
+      await h.stop();
+    },
+  );
+
+  it.each(actions)(
+    '$type: an uncertain receipt expires as "uncertain" even without a marker',
+    async ({ type, action, durationMinutes }) => {
+      const h = await queuedFor(type, durationMinutes);
+      receipts.push({
+        operationId: KEY,
+        serverId: 'eu2',
+        playFabId: ID,
+        kind: 'ban',
+        action,
+        date: new Date(T0 + MINUTE),
+        uncertain: true,
+      });
+      h.clock.now = DEADLINE;
+      await h.start().sweep();
+      expect(h.sent.filter((s) => s.serverId === 'eu2')).toEqual([]);
+      expect(h.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'uncertain' });
+      expect(h.notices).toMatchObject([{ resolution: 'uncertain' }]);
+      await h.stop();
+    },
+  );
+
+  it.each(actions)(
+    '$type: with no delivery evidence at all it expires as "expired"',
+    async ({ type, durationMinutes }) => {
+      const h = await queuedFor(type, durationMinutes);
+      h.clock.now = DEADLINE;
+      await h.start().sweep();
+      expect(h.sent.filter((s) => s.serverId === 'eu2')).toEqual([]);
+      expect(h.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'expired' });
+      expect(h.notices).toMatchObject([{ resolution: 'expired' }]);
+      await h.stop();
+    },
+  );
+
+  it('a worker that lost its lease while reconciling neither logs nor announces the outcome', async () => {
+    const h = await queuedFor('globalban', 60);
+    h.clock.now = DEADLINE;
+    vi.spyOn(destinationState, 'deliveryEvidence').mockImplementationOnce(() => {
+      // It ran past its lease, and another worker claimed the destination meanwhile.
+      h.store.rows[0]!.leaseId = 'another-worker';
+      return Promise.resolve('confirmed');
+    });
+    const logger = { warn: vi.fn(), error: vi.fn() };
+    await h.start({ logger }).sweep();
+    expect(h.notices).toEqual([]);
+    expect(h.store.rows[0]).toMatchObject({ status: 'pending', leaseId: 'another-worker' });
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'global_retry_lease_lost' }),
+      expect.any(String),
+    );
+    expect(logger.warn).not.toHaveBeenCalledWith(
+      expect.objectContaining({ event: 'global_retry_resolved' }),
+      expect.anything(),
+    );
+    await h.stop();
+  });
+
+  it('keeps the entry leased when the evidence cannot be read, and settles it on a later claim', async () => {
+    const h = await queuedFor('globalban', 60);
+    h.clock.now = DEADLINE;
+    vi.spyOn(destinationState, 'deliveryEvidence').mockRejectedValueOnce(new Error('mongo down'));
+    const worker = h.start();
+    await worker.sweep();
+    expect(h.store.rows[0]).toMatchObject({ status: 'pending' });
+    expect(h.notices).toEqual([]);
+
+    h.clock.now += DEFAULT_RETRY_LEASE_MS;
+    await worker.sweep();
+    expect(h.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'expired' });
+    expect(h.notices).toMatchObject([{ resolution: 'expired' }]);
+    await h.stop();
+  });
+});
+
 describe('GlobalPunishmentService.redeliver', () => {
   it.each([
     { label: '45 minutes in', elapsed: 45 * MINUTE, duration: 60, sends: `ban ${ID} 15 cheating` },
@@ -719,8 +857,11 @@ describe('startGlobalPunishmentRetry', () => {
     const store = new MemoryRetryStore();
     store.rows.push(entry(seed));
     const notices: RetryNotice[] = [];
-    const redeliver = vi.fn(() =>
-      Promise.resolve(outcomes.shift() ?? { status: 'retry' as const, detail: 'again' }),
+    const redeliver = vi.fn<(claimed: ClaimedRetryEntry) => Promise<RedeliveryOutcome>>(() =>
+      Promise.resolve(outcomes.shift() ?? { status: 'retry', detail: 'again' }),
+    );
+    const reconcileExpired = vi.fn(() =>
+      Promise.resolve({ status: 'expired' as const, detail: 'the retry deadline passed' }),
     );
     const manager = Object.assign(new EventEmitter(), {
       getServerState: () => ({ connected: true }),
@@ -731,14 +872,14 @@ describe('startGlobalPunishmentRetry', () => {
         globalPunishments: { retryQueue: { maxAttempts: 3, backoffMs: 1000, ttlHours: 1 } },
       },
       manager,
-      service: { redeliver },
+      service: { redeliver, reconcileExpired },
       store,
       notify: notify ?? ((notice) => void notices.push(notice)),
       ...(logger ? { logger } : {}),
       now: () => clock.now,
       intervalMs: 0,
     });
-    return { clock, store, notices, redeliver, worker, manager };
+    return { clock, store, notices, redeliver, reconcileExpired, worker, manager };
   }
 
   it('backs off exponentially and gives up after maxAttempts', async () => {
@@ -794,6 +935,7 @@ describe('startGlobalPunishmentRetry', () => {
     const w = workerHarness([], { expiresAt: new Date(T0 - 1) }, notify);
     await w.worker.sweep();
     expect(w.redeliver).not.toHaveBeenCalled();
+    expect(w.reconcileExpired).toHaveBeenCalledTimes(1);
     expect(notify).toHaveBeenCalledWith(expect.objectContaining({ resolution: 'expired' }));
     expect(w.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'expired' });
     await w.worker.stop();
@@ -816,15 +958,31 @@ describe('startGlobalPunishmentRetry', () => {
     expect(w.notices).toMatchObject([{ resolution: 'uncertain' }]);
   });
 
-  it('resolves an expired entry that may have been sent as "uncertain", not "expired"', async () => {
-    const w = workerHarness([], {
-      expiresAt: new Date(T0 - 1),
-      dispatchingAt: new Date(T0 - MINUTE),
+  it('exhaustion after an unexpected error that set the marker means "uncertain", not "exhausted"', async () => {
+    // The claim-time snapshot has no marker; the failed attempt stored one before it threw.
+    const w = workerHarness([], { attempts: 2 });
+    w.redeliver.mockImplementationOnce(async (claimed) => {
+      expect(await w.store.markDispatching(claimed, new Date(T0))).toBe(true);
+      throw new Error('receipt write timed out');
     });
     await w.worker.sweep();
-    expect(w.redeliver).not.toHaveBeenCalled();
     expect(w.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'uncertain' });
-    expect(w.notices).toMatchObject([{ resolution: 'uncertain' }]);
+    expect(w.notices).toMatchObject([{ resolution: 'uncertain', entry: { attempts: 3 } }]);
+  });
+
+  it('exhaustion after an unexpected error before any marker still means "exhausted"', async () => {
+    const w = workerHarness([], { attempts: 2 });
+    w.redeliver.mockRejectedValueOnce(new Error('evidence read failed'));
+    await w.worker.sweep();
+    expect(w.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'exhausted' });
+  });
+
+  it('exhaustion after an unexpected error means "uncertain" when the marker cannot be read', async () => {
+    const w = workerHarness([], { attempts: 2 });
+    w.redeliver.mockRejectedValueOnce(new Error('send path failed'));
+    vi.spyOn(w.store, 'isDispatchMarked').mockRejectedValueOnce(new Error('mongo down'));
+    await w.worker.sweep();
+    expect(w.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'uncertain' });
   });
 
   it('a worker that lost its lease neither logs nor announces a resolution it did not persist', async () => {
@@ -857,7 +1015,7 @@ describe('startGlobalPunishmentRetry', () => {
       startGlobalPunishmentRetry({
         config: { servers: SERVERS },
         manager,
-        service: { redeliver: vi.fn() },
+        service: { redeliver: vi.fn(), reconcileExpired: vi.fn() },
         store: new MemoryRetryStore(),
         intervalMs: 0,
       });

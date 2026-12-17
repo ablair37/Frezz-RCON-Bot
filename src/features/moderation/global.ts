@@ -160,6 +160,13 @@ export type RedeliveryOutcome =
       detail: string;
     };
 
+/**
+ * How `reconcileExpired` settles a destination past its retry deadline. Nothing is sent: it is
+ * decided by the durable delivery evidence alone.
+ */
+export type ExpiryOutcome =
+  { status: 'applied'; recorded: boolean } | { status: 'uncertain' | 'expired'; detail: string };
+
 export interface GlobalPunishmentInput {
   type: GlobalPunishmentType;
   playFabId: string;
@@ -766,15 +773,35 @@ export class GlobalPunishmentService {
   }
 
   /**
+   * Settles a claimed destination whose retry deadline passed, without entering the send path.
+   * It reconciles the same delivery evidence `redeliver` checks before sending (see
+   * `reconcileDelivery`): a confirmed receipt is `applied` (adding the server to the GLOBAL row),
+   * an uncertain receipt or a dispatch marker is `uncertain`, and no evidence at all is
+   * `expired`. Runs in the player's queue, after any attempt for that player still in flight.
+   */
+  async reconcileExpired(entry: ClaimedRetryEntry): Promise<ExpiryOutcome> {
+    const playFabId = normalizePlayFabId(entry.playFabId, 'playFabId');
+    return await this.serialize(
+      playFabId,
+      async () =>
+        (await this.reconcileDelivery(entry, playFabId)) ?? {
+          status: 'expired',
+          detail: 'the retry deadline passed before the server took it',
+        },
+    );
+  }
+
+  /**
    * What is durably known about this operation on this server, before anything is sent again.
    * A confirmed receipt means it applied: resolve without sending. An uncertain receipt, or a
    * dispatch marker with no confirmed receipt, means it may have applied: never resend it
-   * automatically. Applies to releases as much as to bans and mutes.
+   * automatically. Applies to releases as much as to bans and mutes. Shared by `redeliver` and
+   * `reconcileExpired`; undefined means nothing durable says it was ever dispatched.
    */
   private async reconcileDelivery(
     entry: ClaimedRetryEntry,
     playFabId: string,
-  ): Promise<RedeliveryOutcome | undefined> {
+  ): Promise<ExpiryOutcome | undefined> {
     const evidence = await boundedWrite(
       destinationState.deliveryEvidence(entry.operationId, entry.serverId),
       this.persistenceTimeoutMs,
