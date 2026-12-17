@@ -272,11 +272,24 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         const action = mutation[1]!.toLowerCase() === 'addadmin' ? 'add' : 'remove';
         const adminId = mutation[2]!.toUpperCase();
         const cancel = guard.authorizeAdminChange(serverId, { action, adminId });
-        // Withdraw the approval only when the game explicitly rejected the command. A thrown
-        // send (timeout, dropped socket) or an empty/unrecognized reply leaves the outcome
-        // unknown: the change may have applied, and cancelling would make AdminGuard treat
-        // it as unauthorized and roll it back (#184). An unused approval expires on its TTL.
-        const response = await manager.send(serverId, command);
+        // Keep the approval only while the outcome is unknown: the packet reached the socket
+        // but the reply was lost (throw after dispatch) or is empty/unrecognized. The change
+        // may have applied, and cancelling would make AdminGuard roll it back (#184). A send
+        // that never dispatched (not started, queue full, timed out or aborted while queued)
+        // or an explicit game rejection cannot have applied, so the approval is withdrawn and
+        // cannot authorize a later unrelated change. An unused approval expires on its TTL.
+        let dispatched = false;
+        let response: string;
+        try {
+          response = await manager.send(serverId, command, {
+            onDispatched: () => {
+              dispatched = true;
+            },
+          });
+        } catch (error) {
+          if (!dispatched) cancel();
+          throw error;
+        }
         if (isAdminCommandRejectedResponse(response)) cancel();
         return response;
       },
