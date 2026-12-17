@@ -62,11 +62,14 @@ Recovery is persisted, not dependent on the original process:
 
 A late Discord message is saved and its controls are cleared when its response arrives.
 If the process died or Discord lost that response, the message UUID still identifies the saved
-request: clicking its stale control in the configured escalation channel retires any eligible
-orphan, records that location, and clears its controls without sending a punishment. Owners can
+request: an authorized reviewer clicking its stale control in the configured escalation channel
+retires any eligible orphan, records that location, and clears its controls without sending a
+punishment. Owners can
 also inspect the UUID and remove such a stale Discord message manually. Recovery does not scan
-all channel history or replay message creation. The original punishment report stays usable
-when delivery fails, so a fresh request can be submitted.
+all channel history or replay message creation. Button-driven retirement, queued cleanup and
+expiry require a current review override grant; an owner without that grant can use the owner
+recovery command. The original punishment report stays usable when delivery fails, so a fresh
+request can be submitted.
 
 The public component handler also binds an opening modal to its original channel/message and
 the punishment ID on that report's escalation button (N1). Expiry of delivered requests still

@@ -32,6 +32,7 @@ import {
   setDefaultKillstreaksSource,
   setDefaultModerationDeps,
   setDefaultModerationAuditSink,
+  setDefaultLookupPlayerService,
   createDiscordModerationAuditSink,
 } from './discord/commands/index.js';
 import {
@@ -48,7 +49,11 @@ import {
   setDefaultWarnCommandOptions,
 } from './features/warns/index.js';
 import { ActivityFeed, createMongoBanHistoryProvider } from './features/activity/index.js';
-import { AdminGuard, formatAdminGuardAlert } from './features/adminguard/index.js';
+import {
+  AdminGuard,
+  createGuardedEchoRegistrar,
+  formatAdminGuardAlert,
+} from './features/adminguard/index.js';
 import { AdminService, isAdminCommandSuccessResponse } from './features/admins/index.js';
 import { createPolicyNotifications } from './policy-notifications.js';
 import { ChatRelay } from './features/chatlog/index.js';
@@ -64,7 +69,6 @@ import {
   MongoModerationPolicyStore,
   createPunishmentPolicyCheck,
   createPolicyWebhookPoster,
-  toBroadcastAction,
 } from './features/moderation/index.js';
 import {
   createDiscordStatusApi,
@@ -365,17 +369,12 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
   };
   const commandPunishments: DefaultInGameCommandOptions['moderation']['punishments'] = {
     recordPunishment: punishments.recordPunishment.bind(punishments),
-    registerExpectedEcho(input) {
-      const cancel = punishments.registerExpectedEcho({
-        ...input,
-        admin: getEchoAdmin(input.serverId),
-      });
-      guard.noteBotPunishment(input.serverId, {
-        action: toBroadcastAction(input.type),
-        targetId: input.targetId,
-      });
-      return cancel;
-    },
+    // Cancelling a rejected dispatch must clear the guard's note too (#149).
+    registerExpectedEcho: createGuardedEchoRegistrar({
+      registerExpectedEcho: (input) => punishments.registerExpectedEcho(input),
+      guard,
+      getEchoAdmin,
+    }),
   };
   if (escalationConfig.servers.length) {
     const store = new MongoEscalationStore();
@@ -626,6 +625,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       setDefaultAdminService(admins);
       setDefaultKillstreaksSource(killstreaks);
       setDefaultWhitelistService(whitelist);
+      setDefaultLookupPlayerService(playfab);
       setDefaultWarnCommandOptions(warnOptions);
       setDefaultAutoModService(automod);
       setDefaultModerationDeps({
@@ -643,6 +643,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         setDefaultModerationDeps({});
         setDefaultModerationAuditSink(undefined);
         setDefaultWhitelistService(undefined);
+        setDefaultLookupPlayerService(undefined);
         setDefaultKillstreaksSource(undefined);
         setDefaultAdminService(undefined);
         setDefaultRconAuditSink(undefined);

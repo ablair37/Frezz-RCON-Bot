@@ -783,6 +783,88 @@ describe('escalation moderation pipeline', () => {
 });
 
 describe('durable escalation delivery', () => {
+  it('requires a current grant for Deny cleanup and accepts a duration-only reviewer', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.cfg.banLimits.overrides[0]!.permanent = false;
+    Object.assign(h.store.rows.get(row.id)!, {
+      status: 'failed',
+      active: false,
+      requestedMinutes: 0,
+      deliveryFailed: true,
+      deliveryNeedsUpdate: true,
+    });
+    const before = await h.store.get(row.id);
+    await expect(h.service.prepareReview(row.id, MOD, NOTICE, false)).rejects.toThrow(
+      'override grant is required',
+    );
+    await expect(h.service.prepareReview(row.id, HEAD, NOTICE, true)).rejects.toThrow(
+      'override grant is required',
+    );
+    expect(await h.store.get(row.id)).toEqual(before);
+    expect(h.update).not.toHaveBeenCalled();
+    await h.service.prepareReview(row.id, HEAD, NOTICE, false);
+    expect(await h.store.get(row.id)).toMatchObject({
+      status: 'failed',
+      active: false,
+      deliveryNeedsUpdate: false,
+    });
+    expect(h.update).toHaveBeenCalledOnce();
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
+  it('requires a current grant before a button expires a pending request', async () => {
+    const h = harness();
+    const row = await h.submit();
+    h.advance(24 * 60 * 60 * 1000);
+    await expect(h.service.review(row.id, MOD, NOTICE, true)).rejects.toThrow(
+      'override grant is required',
+    );
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'pending', active: true });
+    expect(h.update).not.toHaveBeenCalled();
+    await h.service.review(row.id, HEAD, NOTICE, true);
+    expect(await h.store.get(row.id)).toMatchObject({ status: 'expired', active: false });
+    expect(h.apply).not.toHaveBeenCalled();
+  });
+
+  it.each(['orphan', 'queued'] as const)(
+    'requires a current review grant before %s button cleanup',
+    async (kind) => {
+      const h = harness();
+      const row = await h.submit();
+      Object.assign(
+        h.store.rows.get(row.id)!,
+        kind === 'orphan'
+          ? {
+              status: 'delivering',
+              notification: undefined,
+            }
+          : {
+              status: 'failed',
+              active: false,
+              deliveryFailed: true,
+              deliveryNeedsUpdate: true,
+            },
+      );
+      h.advance(31_000);
+      const before = await h.store.get(row.id);
+      await expect(h.service.review(row.id, MOD, NOTICE, true)).rejects.toThrow(
+        'override grant is required',
+      );
+      expect(await h.store.get(row.id)).toEqual(before);
+      expect(h.update).not.toHaveBeenCalled();
+      expect(h.apply).not.toHaveBeenCalled();
+      await h.service.review(row.id, HEAD, NOTICE, true);
+      expect(await h.store.get(row.id)).toMatchObject({
+        status: 'failed',
+        active: false,
+        deliveryNeedsUpdate: false,
+      });
+      expect(h.update).toHaveBeenCalledTimes(1);
+      expect(h.apply).not.toHaveBeenCalled();
+    },
+  );
+
   it('retries queued cleanup when the saved failed notification is clicked', async () => {
     const h = harness();
     const row = await h.submit();

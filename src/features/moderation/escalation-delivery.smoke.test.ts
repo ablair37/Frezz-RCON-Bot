@@ -1,4 +1,4 @@
-import { MongoMemoryServer } from 'mongodb-memory-server';
+import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 import { EscalationDelivery } from './escalation-delivery.js';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -32,10 +32,13 @@ function row(id: string, patch: Partial<EscalationRequest> = {}): EscalationRequ
   };
 }
 describe('escalation delivery Mongo compare-and-set', () => {
-  let database: MongoMemoryServer | undefined;
+  let database: MongoMemoryReplSet | undefined;
   const store = new MongoEscalationStore();
   beforeAll(async () => {
-    database = await MongoMemoryServer.create({ binary: { version: '7.0.14' } });
+    database = await MongoMemoryReplSet.create({
+      binary: { version: '7.0.14' },
+      replSet: { count: 1 },
+    });
     await mongoose.connect(database.getUri('escalation_delivery_test'));
     await EscalationModel.createIndexes();
   });
@@ -67,6 +70,35 @@ describe('escalation delivery Mongo compare-and-set', () => {
     ]);
     expect(cleanup).toBeNull();
     expect(claimed?.status).toBe('processing');
+  });
+  it('has exactly one winner in 300 concurrent notification-save versus retirement races', async () => {
+    for (let batch = 0; batch < 10; batch++) {
+      await Promise.all(
+        Array.from({ length: 30 }, async (_, index) => {
+          const id = `race-${batch}-${index}`;
+          await store.create(row(id));
+          const save = () =>
+            store.transition(id, 'delivering', { status: 'pending', notification: NOTICE });
+          const retire = () => store.failDelivery(id, NOW);
+          const [saved, retired] =
+            index % 2 === 0
+              ? await Promise.all([save(), retire()])
+              : await Promise.all([retire(), save()]).then(
+                  ([retired, saved]) => [saved, retired] as const,
+                );
+          expect(Number(saved !== null) + Number(retired !== null)).toBe(1);
+          expect(await store.get(id)).toMatchObject(
+            saved
+              ? {
+                  status: 'pending',
+                  active: true,
+                  notification: NOTICE,
+                }
+              : { status: 'failed', active: false, deliveryFailed: true },
+          );
+        }),
+      );
+    }
   });
   it('protects fresh deliveries and finds legacy pending orphans after restart', async () => {
     await store.create(row('fresh', { deliveryDeadline: new Date(NOW.getTime() + 10_000) }));
