@@ -10,6 +10,7 @@ import {
   PunishmentValidationError,
   type GlobalPunishmentService,
   type GlobalResult,
+  type PersistedPunishment,
   type RecordPunishmentInput,
   type ServerResult,
 } from './features/moderation/index.js';
@@ -71,9 +72,15 @@ export function createAppealGlobalUnban(
     } catch {
       return failed('Could not check the moderation policy; no unban was sent.', true);
     }
-    const latest = await appealBound(
-      options.store.latestAction(appeal.playFabId, [GLOBAL_SCOPE], ['globalban', 'globalunban']),
-    ).catch(() => null);
+    let latest: PersistedPunishment | null;
+    try {
+      latest = await appealBound(
+        options.store.latestAction(appeal.playFabId, [GLOBAL_SCOPE], ['globalban', 'globalunban']),
+      );
+    } catch {
+      // A failed read says nothing about the ban; nothing was sent, so staff can approve again.
+      return failed('Could not verify the global ban; no unban was sent.', true);
+    }
     if (latest?.id !== appeal.banId)
       return failed('The global ban changed before dispatch; no unban was sent.');
 

@@ -582,7 +582,9 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     tasks.add(task);
   }
   // One key per broadcast: a re-delivered broadcast reuses it, so it is recorded once and the
-  // sync handler sees `record.duplicate` instead of copying it again.
+  // sync handler sees `record.duplicate` instead of copying it again. Keyed by the event object:
+  // the RCON client emits each broadcast packet once and never replays, and a punishment line
+  // carries no id or timestamp, so a second identical line is a new punishment, not a re-delivery.
   const broadcastKeys = new WeakMap<ServerPunishmentEvent['event'], string>();
   const onPunishment = (event: ServerPunishmentEvent): void => {
     const idempotencyKey = broadcastKeys.get(event.event) ?? randomUUID();

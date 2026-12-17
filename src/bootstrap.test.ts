@@ -2176,27 +2176,9 @@ describe('ban appeals startup', () => {
   });
 
   describe('global ban approval through the shared global unban path (#117 slice c)', () => {
-    const lost = () => Promise.reject(new Error('connection closed'));
-    it.each([
-      {
-        name: 'approves once every server confirms',
-        eu2: () => Promise.resolve('Command processed successfully'),
-        status: 'approved',
-        outcome: 'eu_1, eu_2',
-      },
-      {
-        name: 'keeps a partial outcome unknown when one server refuses',
-        eu2: () => Promise.resolve('Command not processed'),
-        status: 'unknown',
-        outcome: 'not confirmed: eu_2',
-      },
-      {
-        name: 'keeps an uncertain send unknown when its reply is lost after dispatch',
-        eu2: lost,
-        status: 'unknown',
-        outcome: 'not confirmed: eu_2',
-      },
-    ])('$name', async ({ eu2, status, outcome }) => {
+    const ok = () => Promise.resolve('Command processed successfully');
+    /** Starts the runtime with a GLOBAL ban appeal; eu_2's reply (or offline state) varies. */
+    async function startGlobal(eu2: () => Promise<string>, eu2Connected = true) {
       stubGlobalStorage();
       const createCheck = moderationServices.createPunishmentPolicyCheck;
       const checkLimits = vi.fn<ReturnType<typeof createCheck>>();
@@ -2240,30 +2222,32 @@ describe('ban appeals startup', () => {
         saved = { ...saved, ...changes, history: [...saved.history, entry] };
         return Promise.resolve(saved);
       });
-      vi.spyOn(store, 'latestAction').mockResolvedValue({
+      const ban = {
         id: banId,
-        type: 'globalban',
+        type: 'globalban' as const,
         playFabId: playerId,
         playerName: 'Player',
         platformIds: [],
         serverId: 'GLOBAL',
         durationMinutes: 0,
         date,
-        admin: { source: 'console', name: 'Console' },
-      });
+        admin: { source: 'console' as const, name: 'Console' },
+      };
+      const latestAction = vi.spyOn(store, 'latestAction').mockResolvedValue(ban);
       vi.spyOn(defaultAdminIdentityService, 'resolveIdentity').mockResolvedValue(null);
+      const enqueue = vi.spyOn(MongoGlobalRetryStore.prototype, 'enqueue').mockResolvedValue();
       await app.start();
       const { manager, punishments, playfab } = app.services!;
       const state = manager.getServerState('eu_1')!;
       vi.spyOn(manager, 'getServerState').mockImplementation((serverId) => ({
         ...state,
         serverId,
-        connected: true,
+        connected: serverId !== 'eu_2' || eu2Connected,
       }));
       // Like the real manager, a reply only follows the socket write.
       const send = vi.spyOn(manager, 'send').mockImplementation((serverId, _command, options) => {
         options?.onDispatched?.();
-        return serverId === 'eu_2' ? eu2() : Promise.resolve('Command processed successfully');
+        return serverId === 'eu_2' ? eu2() : ok();
       });
       const echo = vi.spyOn(punishments, 'registerExpectedEcho');
       vi.spyOn(playfab, 'lookupPlayer').mockResolvedValue(null);
@@ -2274,30 +2258,80 @@ describe('ban appeals startup', () => {
         );
       vi.spyOn(MongoModerationStore.prototype, 'recordAdminAction').mockResolvedValue();
       vi.spyOn(MongoModerationStore.prototype, 'claimReport').mockResolvedValue(false);
-      const approval = {
-        ...button('xapl:yes:' + id),
-        channelId: ticket.channelId,
-        deferred: true,
+      const approve = () =>
+        handler()({
+          ...button('xapl:yes:' + id),
+          channelId: ticket.channelId,
+          deferred: true,
+        } as unknown as Interaction);
+      return {
+        approve,
+        appeal: () => saved,
+        ban,
+        latestAction,
+        enqueue,
+        send,
+        checkLimits,
+        echo,
+        record,
+        patch,
       };
-      await handler()(approval as unknown as Interaction);
-      expect(saved.status).toBe(status);
-      expect(saved.outcome).toContain(outcome);
-      expect(send.mock.calls.map(([serverId, command]) => [serverId, command]).sort()).toEqual([
-        ['eu_1', 'unban ' + playerId],
-        ['eu_2', 'unban ' + playerId],
-      ]);
-      expect(checkLimits).toHaveBeenCalledWith(
+    }
+
+    it.each([
+      {
+        name: 'approves once every server confirms',
+        eu2: ok,
+        connected: true,
+        status: 'approved',
+        outcome: 'eu_1, eu_2',
+        sent: ['eu_1', 'eu_2'],
+      },
+      {
+        name: 'keeps a partial outcome unknown when one server refuses',
+        eu2: () => Promise.resolve('Command not processed'),
+        connected: true,
+        status: 'unknown',
+        outcome: 'not confirmed: eu_2)',
+        sent: ['eu_1', 'eu_2'],
+      },
+      {
+        name: 'keeps an uncertain send unknown when its reply is lost after dispatch',
+        eu2: () => Promise.reject(new Error('connection closed')),
+        connected: true,
+        status: 'unknown',
+        outcome: 'not confirmed: eu_2)',
+        sent: ['eu_1', 'eu_2'],
+      },
+      {
+        name: 'keeps a partly queued unban unknown until the queued server takes it',
+        eu2: ok,
+        connected: false,
+        status: 'unknown',
+        outcome: 'not confirmed: eu_2; 1 queued for redelivery',
+        sent: ['eu_1'],
+      },
+    ])('$name', async ({ eu2, connected, status, outcome, sent }) => {
+      const run = await startGlobal(eu2, connected);
+      await run.approve();
+      expect(run.appeal().status).toBe(status);
+      expect(run.appeal().outcome).toContain(outcome);
+      expect(run.send.mock.calls.map(([serverId, command]) => [serverId, command]).sort()).toEqual(
+        sent.map((serverId) => [serverId, 'unban ' + playerId]),
+      );
+      expect(run.enqueue).toHaveBeenCalledTimes(connected ? 0 : 1);
+      expect(run.checkLimits).toHaveBeenCalledWith(
         expect.objectContaining({ type: 'globalunban', serverId: 'GLOBAL', idempotencyKey: id }),
       );
-      expect(echo).toHaveBeenCalledWith(
+      expect(run.echo).toHaveBeenCalledWith(
         expect.objectContaining({
           serverId: 'eu_1',
           type: 'globalunban',
           admin: { source: 'console', name: 'Verified RCON' },
         }),
       );
-      expect(record).toHaveBeenCalledOnce();
-      expect(record).toHaveBeenCalledWith(
+      expect(run.record).toHaveBeenCalledOnce();
+      expect(run.record).toHaveBeenCalledWith(
         expect.objectContaining({
           type: 'globalunban',
           serverId: 'GLOBAL',
@@ -2305,7 +2339,21 @@ describe('ban appeals startup', () => {
           admin: { source: 'discord', discordId: reviewer, name: 'Reviewer' },
         }),
       );
-      expect(patch).toHaveBeenCalledOnce();
+      expect(run.patch).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the appeal open without sending when the ban cannot be re-read before dispatch', async () => {
+      const run = await startGlobal(ok);
+      // The service's own ban check reads it; the adapter's pre-dispatch re-read fails.
+      run.latestAction
+        .mockResolvedValueOnce(run.ban)
+        .mockRejectedValueOnce(new Error('MongoServerSelectionError'));
+      await run.approve();
+      expect(run.latestAction).toHaveBeenCalledTimes(2);
+      expect(run.appeal().status).toBe('open');
+      expect(run.appeal().outcome).toBe('Could not verify the global ban; no unban was sent.');
+      expect(run.send).not.toHaveBeenCalled();
+      expect(run.record).not.toHaveBeenCalled();
     });
   });
 });
