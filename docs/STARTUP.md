@@ -199,7 +199,10 @@ rotating MOTD:
 - `enabled` (default `false`): enables scheduled and event-triggered messages for that server.
 - `intervalMinutes` (default `15`, `1`–`1440`): positive integer cadence in minutes for periodic `say` broadcasts.
 - `order` (`"sequential"` | `"random"`, default `"sequential"`): rotates in order (wrapping
-  around) or randomly (avoiding back-to-back repeats when more than one message exists).
+  around) or randomly (avoiding back-to-back repeats when more than one message exists). The
+  sequential position is saved per server in MongoDB (`server_announcement_rotations`), so a
+  restart resumes at the next message instead of message 1. If that position can't be loaded or
+  saved, the bot logs a warning and keeps rotating in memory (a failed load starts at message 1).
 - `messages` (default `[]`, up to `50` entries): seed message list validated against the
   200-character RCON limit. Once a server's list is edited via `/announcements`, the saved MongoDB
   record (`server_announcements`) replaces `config.json`'s `messages` across restarts (later
@@ -207,7 +210,9 @@ rotating MOTD:
 - `onJoin` (optional): welcome message sent via `say` when a player joins (`{player}` substitutes
   up to 32 sanitized characters, and the rendered line is capped to 200 characters at send time —
   keep templates under ~170 characters if you use `{player}` to avoid trailing truncation). Uses a
-  60-second per-player cooldown so join/leave flaps do not spam chat. Mordhau RCON has no
+  60-second per-player cooldown so join/leave flaps do not spam chat. The cooldown lives in memory
+  only, so a player who rejoins within 60 seconds of a welcome sent just before a bot restart is
+  welcomed once more (players already online when the bot restarts are not welcomed). Mordhau RCON has no
   private-message transport, so join welcomes broadcast via `say`.
 - `onMatchStart` (optional): message sent via `say` when `matchstate` transitions into
   `in_progress`.
