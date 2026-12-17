@@ -131,6 +131,12 @@ export {
   type SyncInput,
 } from './global.js';
 export {
+  createPunishmentSyncHandler,
+  type PunishmentSyncConfig,
+  type PunishmentSyncOptions,
+  type PunishmentSyncOutcome,
+} from './global-sync.js';
+export {
   EscalationService,
   EscalationError,
   type EscalationOptions,

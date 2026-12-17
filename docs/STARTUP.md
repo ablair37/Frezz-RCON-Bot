@@ -55,6 +55,15 @@ Shutdown waits for active decisions before closing RCON.
 
 ## Ban appeals
 
+When enabled, startup creates the appeals lock index before Discord login. An index failure
+stops startup so the database guards cannot be bypassed. After login the bot ensures the
+pinned panel exists and reconciles orphan ticket channels; failures in either Discord step
+are logged and startup continues. Appeal controls become available after startup completes.
+Disabled controls receive an explicit unavailable reply. During shutdown, new interactions
+are refused and accepted interactions share the existing four-second command drain before
+RCON, Discord and MongoDB close. If that deadline expires, check the saved appeal and live
+ban list before retrying an uncertain approval.
+
 Off by default. To turn it on, add a top-level `appeals` block:
 
 ```json
@@ -200,10 +209,18 @@ server (up to 50 stored messages per server). Edits persist to the `server_annou
 collection and update the live service immediately without a restart; messages that are empty or
 exceed 200 characters after `sanitizeRconFreeText` are rejected at add time.
 
+When at least one server enables announcements, startup loads saved lists and attaches the
+announcement listeners before RCON connects. When all servers have announcements off or
+omitted, this startup read is skipped; commands load each saved list on first use. A
+database load failure stops startup and clears the command hook; it never silently substitutes
+config seeds for a saved list. The scheduler and `/announcements` share the same live service.
+
 Timers start only while a server is connected, clear on disconnect, and schedule one fresh
-interval on reconnect with no catch-up burst. `AnnouncementService.stop({ timeoutMs })` clears
-all timer handles, detaches manager listeners, and awaits in-flight sends within `#129`'s
-bounded shutdown budget. Startup wiring in `src/bootstrap.ts` is queued separately on #131.
+interval on reconnect with no catch-up burst. Shutdown refuses new commands and immediately
+clears announcement timers and listeners. Accepted sends have up to three seconds to drain
+while RCON remains open, within the application's existing four-second command drain.
+A late send completion cannot restart the scheduler. Servers with announcements disabled or
+omitted do not broadcast; admins can still manage their saved lists.
 
 ## Startup smoke test
 

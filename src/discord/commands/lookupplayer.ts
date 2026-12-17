@@ -1,10 +1,8 @@
 import { SlashCommandBuilder } from 'discord.js';
-import { PlayerCacheModel } from '../../db/index.js';
 import {
   PlayFabConfigError,
   PlayFabError,
   PlayFabTimeoutError,
-  createPlayFabService,
   parsePlayerId,
   type PlayerProfile,
   type PlayerRankStats,
@@ -42,25 +40,12 @@ export interface LookupPlayerCommandOptions {
 
 let defaultLookupService: LookupPlayerServiceLike | undefined;
 
-/** Composition-root / test hook for the shared PlayFab service. */
+/**
+ * Composition-root / test hook for the shared PlayFab service. Bootstrap installs the
+ * runtime's single `PlayFabService` so lookups share its cache and login session.
+ */
 export function setDefaultLookupPlayerService(service: LookupPlayerServiceLike | undefined): void {
   defaultLookupService = service;
-}
-
-function resolveService(
-  ctx: CommandContext,
-  options: LookupPlayerCommandOptions,
-): LookupPlayerServiceLike {
-  if (options.service) return options.service;
-  if (defaultLookupService) return defaultLookupService;
-  const env = ctx.config.env;
-  defaultLookupService = createPlayFabService({
-    ...(env?.PLAYFAB_CUSTOM_ID !== undefined ? { playFabCustomId: env.PLAYFAB_CUSTOM_ID } : {}),
-    ...(env?.STEAM_API_KEY !== undefined ? { steamApiKey: env.STEAM_API_KEY } : {}),
-    cacheModel: PlayerCacheModel,
-    logger: ctx.logger,
-  });
-  return defaultLookupService;
 }
 
 function onlinePlayers(
@@ -182,6 +167,12 @@ export function createLookupPlayerCommand(options: LookupPlayerCommandOptions = 
         await ctx.reply('You do not have permission to use this command.');
         return;
       }
+      // Resolved per call: the runtime installs the shared service after registration.
+      const service = options.service ?? defaultLookupService;
+      if (!service) {
+        await ctx.reply('Player lookup is not available.');
+        return;
+      }
 
       const rawInput = ctx.interaction.options.getString(PLAYER_OPTION);
       const input = typeof rawInput === 'string' ? rawInput.trim() : '';
@@ -228,7 +219,6 @@ export function createLookupPlayerCommand(options: LookupPlayerCommandOptions = 
         }
       }
 
-      const service = resolveService(ctx, options);
       let profile: PlayerProfile | null;
       let stats: PlayerRankStats | null;
       try {

@@ -63,6 +63,15 @@ key, so a retry of the same operation never writes a second row. Both methods
 reject a missing key before any RCON command is sent. Unban/unmute are not
 policy-limited; give them a command-generated UUID instead.
 
+The callers that follow this contract are the `/globalban`, `/globalmute`, `/globalunban`
+and `/globalunmute` commands (`src/discord/commands/moderation/global-shared.ts`) and
+`createPunishmentSyncHandler` (`global-sync.ts`). The commands key the admission (and the
+GLOBAL row) on their Discord interaction, so running the same interaction again is refused by
+the admission's unique index. The sync handler only copies a recorded, first-seen in-game
+admin action (never a bot echo or the configured RCON punishment actor), does nothing while
+`syncServerPunishments` is off, and reuses the source row's idempotency key as the admission
+id, so the copy takes no second admin slot and a repeated event is admitted once.
+
 Both paths persist per-destination delivery evidence in `punishment_destinations`
 under the operation key, server ID, and confirmation status. This protects synced bans and mutes without
 adding a second punishment or admin action. A socket write without confirmation
