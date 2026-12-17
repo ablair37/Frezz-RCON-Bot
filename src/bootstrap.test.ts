@@ -20,6 +20,10 @@ import { defaultAdminIdentityService } from './features/identity/index.js';
 import { MongoWordListStore, MongoInfractionStore } from './features/automod/index.js';
 import { MongoWarnStore } from './features/warns/index.js';
 import {
+  MongoAnnouncementStore,
+  createAnnouncementsCommand,
+} from './features/announcements/index.js';
+import {
   AppealModel,
   AppealService,
   MongoAppealStore,
@@ -52,6 +56,7 @@ afterEach(async () => {
 
 function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) => void) {
   vi.spyOn(MongoWordListStore.prototype, 'list').mockResolvedValue([]);
+  vi.spyOn(MongoAnnouncementStore.prototype, 'getAll').mockResolvedValue(new Map());
   const config = parseConfig(
     {
       discord: { guildId: '100000000000000001' },
@@ -128,6 +133,7 @@ function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) =
       vi.spyOn(runtime.whitelist, 'start');
       vi.spyOn(runtime.relay, 'start');
       vi.spyOn(runtime.automod, 'start');
+      vi.spyOn(runtime.announcements, 'start');
       configure?.(runtime);
       return runtime;
     }),
@@ -138,6 +144,254 @@ function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) =
 }
 
 describe('production composition with external I/O stubbed', () => {
+  function setupAnnouncements() {
+    let connected = false;
+    const fixture = setup((runtime) => {
+      const state = runtime.manager.getServerState('eu_1')!;
+      vi.spyOn(runtime.manager, 'getServerState').mockImplementation((serverId) => ({
+        ...state,
+        serverId,
+        connected,
+      }));
+      vi.spyOn(runtime.manager, 'send').mockResolvedValue('OK');
+      vi.mocked(runtime.manager.start).mockImplementation(() => {
+        fixture.order.push('rcon:start');
+        setConnected(true);
+        return Promise.resolve();
+      });
+    });
+    function setConnected(value: boolean) {
+      connected = value;
+      const manager = fixture.app.services!.manager;
+      manager.emit('stateChange', {
+        serverId: 'eu_1',
+        serverName: 'EU 1',
+        connected: value,
+        reconnected: value,
+        reason: 'test',
+        state: manager.getServerState('eu_1')!,
+      });
+    }
+    fixture.config.servers[0]!.announcements = {
+      enabled: true,
+      intervalMinutes: 1,
+      order: 'sequential',
+      messages: ['config seed'],
+      sendWhenEmpty: true,
+      onJoin: 'Welcome {player}',
+      onMatchStart: 'Match started',
+    };
+    fixture.config.servers[0]!.adminListSaving = false;
+    return { ...fixture, setConnected };
+  }
+
+  it('loads announcements before connecting and shares live command edits with the scheduler', async () => {
+    vi.useFakeTimers();
+    const { app, config, setConnected } = setupAnnouncements();
+    vi.mocked(MongoAnnouncementStore.prototype.getAll).mockResolvedValue(
+      new Map([['eu_1', { serverId: 'eu_1', messages: ['saved message'], updatedAt: new Date() }]]),
+    );
+    const save = vi
+      .spyOn(MongoAnnouncementStore.prototype, 'save')
+      .mockImplementation((serverId, messages, updatedBy) =>
+        Promise.resolve({ serverId, messages: [...messages], updatedBy, updatedAt: new Date() }),
+      );
+    await app.start();
+    const runtime = app.services!;
+    expect(MongoAnnouncementStore.prototype.getAll).toHaveBeenCalledWith(['eu_1']);
+    expect(
+      vi.mocked(MongoAnnouncementStore.prototype.getAll).mock.invocationCallOrder[0],
+    ).toBeLessThan(vi.mocked(runtime.manager.start).mock.invocationCallOrder[0]!);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(runtime.manager.send).toHaveBeenLastCalledWith('eu_1', 'say saved message');
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const ctx = {
+      reply,
+      logger,
+      server: config.servers[0],
+      interaction: {
+        user: { id: '100000000000000003' },
+        options: { getString: (key: string) => (key === 'action' ? 'add' : 'live message') },
+      },
+    } as unknown as CommandContext;
+    await runtime.discord.registry.get('announcements')!.execute(ctx);
+    expect(save).toHaveBeenCalledWith(
+      'eu_1',
+      ['saved message', 'live message'],
+      '100000000000000003',
+    );
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(runtime.manager.send).toHaveBeenLastCalledWith('eu_1', 'say live message');
+    const sends = vi.mocked(runtime.manager.send).mock.calls.length;
+    setConnected(false);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(runtime.manager.send).toHaveBeenCalledTimes(sends);
+    setConnected(true);
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(runtime.manager.send).toHaveBeenCalledTimes(sends);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(runtime.manager.send).toHaveBeenCalledTimes(sends + 1);
+    await app.stop();
+    await createAnnouncementsCommand().execute(ctx);
+    expect(reply).toHaveBeenLastCalledWith('Announcements management is not available.');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('routes announcement join and match events only for enabled servers', async () => {
+    vi.useFakeTimers();
+    const { app, config } = setupAnnouncements();
+    config.servers.push(
+      {
+        ...config.servers[0]!,
+        id: 'disabled',
+        announcements: { ...config.servers[0]!.announcements!, enabled: false },
+      },
+      { ...config.servers[0]!, id: 'unconfigured', announcements: undefined },
+    );
+    await app.start();
+    const manager = app.services!.manager;
+    for (const serverId of ['eu_1', 'disabled', 'unconfigured']) {
+      manager.emit('login', {
+        serverId,
+        serverName: serverId,
+        event: {
+          type: 'login',
+          action: 'in',
+          playFabId: 'AABBCCDDEEFF0011',
+          name: 'Player',
+          timestamp: null,
+          raw: '',
+        },
+        player: {
+          playFabId: 'AABBCCDDEEFF0011',
+          name: 'Player',
+          ping: 10,
+          team: 'Team 1',
+          joinedAt: new Date(),
+        },
+      });
+      manager.emit('matchstate', {
+        serverId,
+        serverName: serverId,
+        previousState: 'waiting_to_start',
+        event: { type: 'match_state', state: 'in_progress', rawState: 'InProgress', raw: '' },
+      });
+    }
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(
+      vi.mocked(manager.send).mock.calls.filter(([, command]) => command.startsWith('say ')),
+    ).toEqual([
+      ['eu_1', 'say Welcome Player'],
+      ['eu_1', 'say Match started'],
+      ['eu_1', 'say config seed'],
+    ]);
+    await app.stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([false, true])(
+    'drains announcement sends before dependencies close, bounded=%s',
+    async (bounded) => {
+      vi.useFakeTimers();
+      const { app, deps, setConnected } = setupAnnouncements();
+      await app.start();
+      const manager = app.services!.manager;
+      let release!: (value: string) => void;
+      vi.mocked(manager.send).mockReturnValue(
+        new Promise<string>((resolve) => {
+          release = resolve;
+        }),
+      );
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(manager.send).toHaveBeenCalledOnce();
+      const stopping = app.stop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(manager.stop).not.toHaveBeenCalled();
+      expect(deps.disconnect).not.toHaveBeenCalled();
+      setConnected(false);
+      setConnected(true);
+      if (bounded) {
+        await vi.advanceTimersByTimeAsync(2999);
+        expect(manager.stop).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+      } else {
+        release('OK');
+      }
+      await stopping;
+      expect(manager.stop).toHaveBeenCalledOnce();
+      expect(deps.disconnect).toHaveBeenCalledOnce();
+      if (bounded) release('OK');
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(manager.send).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('cleans announcement hooks and avoids RCON startup when the persisted list cannot load', async () => {
+    const { app, deps } = setupAnnouncements();
+    vi.mocked(MongoAnnouncementStore.prototype.getAll).mockRejectedValue(
+      new Error('store unavailable'),
+    );
+    await expect(app.start()).rejects.toThrow('store unavailable');
+    expect(app.services!.manager.start).not.toHaveBeenCalled();
+    expect(deps.disconnect).toHaveBeenCalledOnce();
+    const reply = vi.fn().mockResolvedValue(undefined);
+    await createAnnouncementsCommand().execute({ reply } as unknown as CommandContext);
+    expect(reply).toHaveBeenCalledWith('Announcements management is not available.');
+  });
+
+  it('skips the announcement startup read when all servers are off but loads saved lists for commands', async () => {
+    const { app, config } = setup();
+    config.servers.push({
+      ...config.servers[0]!,
+      id: 'disabled',
+      announcements: {
+        enabled: false,
+        intervalMinutes: 1,
+        order: 'sequential',
+        messages: ['config seed'],
+        sendWhenEmpty: false,
+      },
+    });
+    vi.mocked(MongoAnnouncementStore.prototype.getAll).mockRejectedValue(
+      new Error('bulk read unavailable'),
+    );
+    const get = vi.spyOn(MongoAnnouncementStore.prototype, 'get').mockResolvedValue({
+      serverId: 'disabled',
+      messages: ['saved message'],
+      updatedAt: new Date(),
+    });
+    const save = vi
+      .spyOn(MongoAnnouncementStore.prototype, 'save')
+      .mockImplementation((serverId, messages, updatedBy) =>
+        Promise.resolve({ serverId, messages: [...messages], updatedBy, updatedAt: new Date() }),
+      );
+    await app.start();
+    expect(MongoAnnouncementStore.prototype.getAll).not.toHaveBeenCalled();
+    expect(app.services!.announcements.start).not.toHaveBeenCalled();
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const ctx = {
+      reply,
+      logger,
+      server: config.servers[1],
+      interaction: {
+        user: { id: '100000000000000003' },
+        options: { getString: (key: string) => (key === 'action' ? 'add' : 'new message') },
+      },
+    } as unknown as CommandContext;
+    await app.services!.discord.registry.get('announcements')!.execute(ctx);
+    expect(get).toHaveBeenCalledOnce();
+    expect(get).toHaveBeenCalledWith('disabled');
+    expect(save).toHaveBeenCalledWith(
+      'disabled',
+      ['saved message', 'new message'],
+      '100000000000000003',
+    );
+    await app.stop();
+    await createAnnouncementsCommand().execute(ctx);
+    expect(reply).toHaveBeenLastCalledWith('Announcements management is not available.');
+  });
+
   it('shares live AutoMod word edits and clears the command hook on shutdown', async () => {
     const words = new Set<string>();
     const { app } = setup();
@@ -1137,6 +1391,8 @@ describe('production composition with external I/O stubbed', () => {
       'killfeed',
       'serverDown',
       'serverUp',
+      'stateChange',
+      'matchstate',
     ]) {
       expect(runtime.manager.listenerCount(name)).toBe(0);
     }

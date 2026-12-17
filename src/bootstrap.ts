@@ -1,5 +1,10 @@
 import { MapVoteService } from './features/mapvote/index.js';
 import {
+  AnnouncementService,
+  MongoAnnouncementStore,
+  setDefaultAnnouncementsService,
+} from './features/announcements/index.js';
+import {
   MongoTeleportStore,
   TeleportService,
   setDefaultTeleportService,
@@ -120,6 +125,12 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
   const manager = new ServerManager({
     servers: config.servers,
     discordRoles: config.discord.roles,
+    logger,
+  });
+  const announcements = new AnnouncementService({
+    servers: config.servers,
+    manager,
+    store: new MongoAnnouncementStore(),
     logger,
   });
   const escalationConfig = {
@@ -568,6 +579,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     warns,
     automod,
     appeals,
+    announcements,
     async initializeTeleport() {
       try {
         await teleportStore.initialize();
@@ -613,6 +625,8 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         intakeStopped = true;
         // Detaches synchronously; queued AutoMod work drains with RCON still connected.
         track(automod.stop(), 'AutoMod shutdown');
+        // Detach timers/listeners now; drain accepted sends before RCON closes.
+        track(announcements.stop({ timeoutMs: 3000 }), 'announcements shutdown');
         track(Promise.allSettled([...pendingEscalations]), 'escalation shutdown');
         track(Promise.allSettled([...pendingAppeals]), 'appeal shutdown');
       }
@@ -628,6 +642,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       setDefaultLookupPlayerService(playfab);
       setDefaultWarnCommandOptions(warnOptions);
       setDefaultAutoModService(automod);
+      setDefaultAnnouncementsService(announcements);
       setDefaultModerationDeps({
         manager,
         punishments: commandPunishments,
@@ -640,6 +655,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         mapvote.stop();
         setDefaultWarnCommandOptions(undefined);
         setDefaultAutoModService(undefined);
+        setDefaultAnnouncementsService(undefined);
         setDefaultModerationDeps({});
         setDefaultModerationAuditSink(undefined);
         setDefaultWhitelistService(undefined);
@@ -786,6 +802,10 @@ export function createApplication(
         feed.start();
       }
       cleanup.push({ name: 'event listeners', stop: runtime.attach() });
+      if (config.servers.some((server) => server.announcements?.enabled)) {
+        await runtime.announcements.start();
+      }
+      checkRunning();
       cleanup.push({ name: 'RCON', stop: () => runtime.manager.stop() });
       await runtime.manager.start();
       checkRunning();
