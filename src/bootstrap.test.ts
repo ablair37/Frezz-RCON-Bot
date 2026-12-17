@@ -38,6 +38,15 @@ import { MongoModerationStore, PunishmentService } from './features/moderation/i
 import * as moderationServices from './features/moderation/index.js';
 import type { CommandContext } from './discord/commands/types.js';
 import { InGameCommandRouter } from './ingame/router.js';
+import { createServer, type AddressInfo, type Socket } from 'node:net';
+import {
+  PacketDecoder,
+  PacketType,
+  RconClient,
+  RconQueueFullError,
+  RconTimeoutError,
+  encodePacket,
+} from './rcon/index.js';
 import {
   CommandRegistry,
   getDefaultAdminService,
@@ -1245,32 +1254,210 @@ describe('production composition with external I/O stubbed', () => {
     },
   );
 
-  it.each(['rejected', 'throws'] as const)(
-    'cancels a reservation when admin dispatch %s',
-    async (failure) => {
-      const { app } = setup();
+  it('cancels a reservation when the game explicitly rejects admin dispatch', async () => {
+    const { app } = setup();
+    await app.start();
+    const { guard, admins, manager } = app.services!;
+    const id = 'AABBCCDDEEFF0011';
+    guard.setExpectedAdminList('eu_1', []);
+    vi.spyOn(manager, 'send').mockResolvedValue('permission denied');
+    await admins.manager.send('eu_1', `addadmin ${id}`);
+    manager.emit('adminListDiff', {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      previous: new Set(),
+      current: new Set([id]),
+      added: [id],
+      removed: [],
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(guard.getExpectedAdminList('eu_1')).toEqual(new Set());
+  });
+
+  // #184: once the packet reached the socket, a lost or empty/unrecognized reply is an unknown
+  // outcome. The game may have applied the change, so the approval must survive until a poll
+  // settles it.
+  it.each([
+    ['throws after dispatch', () => Promise.reject(new Error('RCON command timed out'))],
+    ['returns an empty reply', () => Promise.resolve('')],
+    ['returns an unrecognized reply', () => Promise.resolve('Processing')],
+  ] as const)('keeps a reservation when admin dispatch %s', async (_label, reply) => {
+    const { app } = setup();
+    await app.start();
+    const { guard, admins, manager } = app.services!;
+    const id = 'AABBCCDDEEFF0011';
+    guard.setExpectedAdminList('eu_1', []);
+    vi.spyOn(manager, 'send').mockImplementation((_serverId, _command, options) => {
+      options?.onDispatched?.();
+      return reply();
+    });
+    await admins.manager.send('eu_1', `addadmin ${id}`).catch(() => undefined);
+    manager.emit('adminListDiff', {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      previous: new Set(),
+      current: new Set([id]),
+      added: [id],
+      removed: [],
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(guard.getExpectedAdminList('eu_1')).toEqual(new Set([id]));
+  });
+
+  it.each(['remove', 'add'] as const)(
+    'does not roll back a timed-out %s that applied in game (#184)',
+    async (action) => {
+      const { app, config } = setup();
+      config.adminListSaving.rollbackAdmins = true;
       await app.start();
       const { guard, admins, manager } = app.services!;
       const id = 'AABBCCDDEEFF0011';
-      guard.setExpectedAdminList('eu_1', []);
-      vi.spyOn(manager, 'send').mockImplementation(() =>
-        failure === 'throws'
-          ? Promise.reject(new Error('offline'))
-          : Promise.resolve('permission denied'),
+      const before = new Set<string>(action === 'remove' ? [id] : []);
+      const after = new Set<string>(action === 'remove' ? [] : [id]);
+      guard.setExpectedAdminList('eu_1', before);
+      vi.spyOn(manager.getServer('eu_1')!, 'isConnected', 'get').mockReturnValue(true);
+      const sent: string[] = [];
+      vi.spyOn(manager, 'send').mockImplementation((_serverId, command, options) => {
+        sent.push(command);
+        options?.onDispatched?.();
+        // The game applies the change but the RCON reply is lost (transport timeout).
+        if (/^(addadmin|removeadmin) /.test(command)) {
+          return Promise.reject(new RconTimeoutError('RCON command timed out'));
+        }
+        return Promise.resolve('OK');
+      });
+      const state = { connected: true, adminsKnown: true, admins: new Set(before) };
+      vi.spyOn(manager, 'getServerState').mockImplementation(
+        () => state as unknown as ReturnType<typeof manager.getServerState>,
       );
-      await admins.manager.send('eu_1', `addadmin ${id}`).catch(() => undefined);
+      const alerts = vi.spyOn(app.services!.discord.client.channels, 'fetch');
+      const command = `${action === 'add' ? 'addadmin' : 'removeadmin'} ${id}`;
+      const result =
+        action === 'remove'
+          ? await admins.removeAdmin('eu_1', { playFabId: id })
+          : await admins.addAdmin('eu_1', { playFabId: id });
+      expect(result.ok).toBe(false);
+      state.admins = new Set(after); // the change really applied in game
+      // The next authoritative adminlist poll shows the applied change.
       manager.emit('adminListDiff', {
         serverId: 'eu_1',
         serverName: 'EU 1',
-        previous: new Set(),
-        current: new Set([id]),
-        added: [id],
-        removed: [],
+        previous: before,
+        current: after,
+        added: action === 'add' ? [id] : [],
+        removed: action === 'remove' ? [id] : [],
       });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(guard.getExpectedAdminList('eu_1')).toEqual(new Set());
+      await new Promise<void>((resolve) => setTimeout(resolve, 100));
+      expect(sent).toEqual([command]); // no AdminGuard inverse rollback
+      expect(alerts).not.toHaveBeenCalled(); // no false "unauthorized" alert
+      expect(guard.getExpectedAdminList('eu_1')).toEqual(after);
     },
   );
+
+  // #184 review: a send that provably never reached the socket cannot have applied, so its
+  // approval must be withdrawn and must not authorize a later unrelated change to that admin.
+  describe('withdraws the approval when an admin command is never dispatched', () => {
+    const id = 'AABBCCDDEEFF0011';
+
+    async function startHoldingRcon(options: { commandTimeoutMs: number; maxQueue: number }) {
+      const received: string[] = [];
+      const sockets = new Set<Socket>();
+      const server = createServer((socket) => {
+        sockets.add(socket);
+        socket.on('close', () => sockets.delete(socket));
+        const decoder = new PacketDecoder();
+        socket.on('data', (chunk: Buffer) => {
+          for (const packet of decoder.push(chunk)) {
+            if (packet.type === PacketType.Auth) {
+              socket.write(encodePacket(packet.id, PacketType.AuthResponse, ''));
+            } else if (packet.type === PacketType.ExecCommand) {
+              received.push(packet.body.toString('utf8')); // never replies: holds the queue
+            }
+          }
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const client = new RconClient({
+        host: '127.0.0.1',
+        port: (server.address() as AddressInfo).port,
+        password: 'secret',
+        commandTimeoutMs: options.commandTimeoutMs,
+        authTimeoutMs: 500,
+        connectTimeoutMs: 500,
+        reconnect: false,
+        maxQueue: options.maxQueue,
+      });
+      await client.connect();
+      const held = client.send('held', { timeoutMs: 5_000 }).catch(() => undefined);
+      await vi.waitFor(() => expect(received).toEqual(['held']));
+      return {
+        received,
+        client,
+        async close() {
+          await client.disconnect();
+          await held;
+          for (const socket of sockets) socket.destroy();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        },
+      };
+    }
+
+    async function expectUnrelatedChangeUnauthorized(
+      app: ReturnType<typeof setup>['app'],
+      action: 'add' | 'remove',
+      before: Set<string>,
+    ) {
+      const { manager, guard } = app.services!;
+      const after = new Set<string>(action === 'add' ? [id] : []);
+      manager.emit('adminListDiff', {
+        serverId: 'eu_1',
+        serverName: 'EU 1',
+        previous: before,
+        current: after,
+        added: action === 'add' ? [id] : [],
+        removed: action === 'remove' ? [id] : [],
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(guard.getExpectedAdminList('eu_1')).toEqual(before);
+    }
+
+    it.each(['add', 'remove'] as const)('when the server is not started (%s)', async (action) => {
+      const { app } = setup(); // manager.start is stubbed, so the real connection is stopped
+      await app.start();
+      const { guard, admins } = app.services!;
+      const before = new Set<string>(action === 'remove' ? [id] : []);
+      guard.setExpectedAdminList('eu_1', before);
+      await expect(
+        admins.manager.send('eu_1', `${action === 'add' ? 'addadmin' : 'removeadmin'} ${id}`),
+      ).rejects.toThrow('is not started');
+      await expectUnrelatedChangeUnauthorized(app, action, before);
+    });
+
+    it.each([
+      ['the command queue is full', { commandTimeoutMs: 1_000, maxQueue: 0 }, RconQueueFullError],
+      ['it times out while still queued', { commandTimeoutMs: 50, maxQueue: 1 }, RconTimeoutError],
+    ] as const)('when %s (real RconClient)', async (_label, rconOptions, expectedError) => {
+      for (const action of ['add', 'remove'] as const) {
+        const { app } = setup();
+        await app.start();
+        const { guard, admins, manager } = app.services!;
+        const before = new Set<string>(action === 'remove' ? [id] : []);
+        guard.setExpectedAdminList('eu_1', before);
+        const rcon = await startHoldingRcon(rconOptions);
+        try {
+          vi.spyOn(manager, 'send').mockImplementation((_serverId, command, options) =>
+            rcon.client.send(command, options),
+          );
+          const command = `${action === 'add' ? 'addadmin' : 'removeadmin'} ${id}`;
+          await expect(admins.manager.send('eu_1', command)).rejects.toBeInstanceOf(expectedError);
+          expect(rcon.received).toEqual(['held']); // the admin command never reached the socket
+          await expectUnrelatedChangeUnauthorized(app, action, before);
+        } finally {
+          await rcon.close();
+        }
+      }
+    });
+  });
 
   it('keeps an approved mutation authorized while roster persistence is pending', async () => {
     const { app } = setup();

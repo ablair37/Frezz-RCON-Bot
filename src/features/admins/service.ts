@@ -58,6 +58,16 @@ export function isAdminCommandSuccessResponse(
   return false;
 }
 
+/**
+ * True only when an `addadmin`/`removeadmin` RCON response explicitly reports that the game
+ * rejected the command. Empty or unrecognized responses are not rejections: the outcome is
+ * unknown, so the change may still have applied.
+ */
+export function isAdminCommandRejectedResponse(response: string): boolean {
+  const trimmed = response.replace(/\0+$/g, '').trim();
+  return trimmed !== '' && ADMIN_FAILURE_RE.test(trimmed);
+}
+
 export interface AdminServiceOptions {
   manager: AdminManagerPort;
   rosterStore?: AdminRosterStore;

@@ -59,7 +59,7 @@ import {
   createGuardedEchoRegistrar,
   formatAdminGuardAlert,
 } from './features/adminguard/index.js';
-import { AdminService, isAdminCommandSuccessResponse } from './features/admins/index.js';
+import { AdminService, isAdminCommandRejectedResponse } from './features/admins/index.js';
 import { createPolicyNotifications } from './policy-notifications.js';
 import { ChatRelay } from './features/chatlog/index.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
@@ -272,14 +272,26 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         const action = mutation[1]!.toLowerCase() === 'addadmin' ? 'add' : 'remove';
         const adminId = mutation[2]!.toUpperCase();
         const cancel = guard.authorizeAdminChange(serverId, { action, adminId });
+        // Keep the approval only while the outcome is unknown: the packet reached the socket
+        // but the reply was lost (throw after dispatch) or is empty/unrecognized. The change
+        // may have applied, and cancelling would make AdminGuard roll it back (#184). A send
+        // that never dispatched (not started, queue full, timed out or aborted while queued)
+        // or an explicit game rejection cannot have applied, so the approval is withdrawn and
+        // cannot authorize a later unrelated change. An unused approval expires on its TTL.
+        let dispatched = false;
+        let response: string;
         try {
-          const response = await manager.send(serverId, command);
-          if (!isAdminCommandSuccessResponse(action, response, adminId)) cancel();
-          return response;
+          response = await manager.send(serverId, command, {
+            onDispatched: () => {
+              dispatched = true;
+            },
+          });
         } catch (error) {
-          cancel();
+          if (!dispatched) cancel();
           throw error;
         }
+        if (isAdminCommandRejectedResponse(response)) cancel();
+        return response;
       },
       getServer: manager.getServer.bind(manager),
       getAllServers: manager.getAllServers.bind(manager),
