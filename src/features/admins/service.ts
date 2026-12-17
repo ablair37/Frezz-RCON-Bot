@@ -69,7 +69,7 @@ export interface AdminServiceOptions {
   logger?: Logger;
   /** Concurrency for global admin fan-out. Default: 5. */
   concurrency?: number;
-  /** Maximum wait for a roster write. Default: 5 seconds. Does not cancel the underlying write. */
+  /** Maximum wait per roster, identity-link or activity operation. Default: 5 seconds. */
   persistenceTimeoutMs?: number;
 }
 
@@ -100,6 +100,12 @@ function errorMessage(error: unknown): string {
 interface MutateServerOptions {
   binder?: OnboardingBinder;
   attachIdentity?: boolean;
+}
+
+interface RosterReconciliationState {
+  pending: number;
+  revision: number;
+  desired: (() => Promise<void>) | undefined;
 }
 
 interface OnboardingBinder {
@@ -189,6 +195,7 @@ export class AdminService {
   private readonly logger: Logger | undefined;
   private readonly concurrency: number;
   private readonly mutationTails = new Map<string, Promise<void>>();
+  private readonly rosterReconciliations = new Map<string, RosterReconciliationState>();
   private readonly persistenceTimeoutMs: number;
 
   constructor(options: AdminServiceOptions) {
@@ -433,11 +440,17 @@ export class AdminService {
     options: MutateServerOptions = {},
   ): Promise<ServerAdminResult> {
     // Single-server and global requests share this queue. Keep persistence, compensation,
-    // cache updates and activity in the same turn as RCON so an older completion cannot
-    // overwrite a newer decision. Inputs have already been normalized by the public methods.
+    // cache updates and bounded activity waits in the same turn as RCON. Late roster
+    // settlements re-enter this queue for reconciliation against the latest decision.
     const key = JSON.stringify([serverId, normalized.playFabId]);
+    return await this.enqueueMutation(key, () =>
+      this.mutateServerNow(action, serverId, normalized, options),
+    );
+  }
+
+  private async enqueueMutation<T>(key: string, work: () => Promise<T>): Promise<T> {
     const previous = this.mutationTails.get(key) ?? Promise.resolve();
-    const task = previous.then(() => this.mutateServerNow(action, serverId, normalized, options));
+    const task = previous.then(work);
     // A rejected mutation must still release the next request, without hiding its own error.
     const tail = task.then(
       () => {},
@@ -448,7 +461,57 @@ export class AdminService {
       return await task;
     } finally {
       if (this.mutationTails.get(key) === tail) this.mutationTails.delete(key);
+      this.releaseRosterState(key);
     }
+  }
+
+  private releaseRosterState(key: string): void {
+    if (!this.mutationTails.has(key) && this.rosterReconciliations.get(key)?.pending === 0) {
+      this.rosterReconciliations.delete(key);
+    }
+  }
+
+  private async writeRoster(
+    key: string,
+    state: RosterReconciliationState,
+    write: () => Promise<void>,
+    repair = false,
+  ): Promise<void> {
+    const revision = state.revision;
+    let timedOut = false;
+    state.pending += 1;
+    const work = Promise.resolve().then(write);
+    const settled = (error?: unknown): void => {
+      state.pending -= 1;
+      if (timedOut) {
+        this.logger?.warn(
+          { event: 'admin_roster_late_settlement', key, repair, err: error },
+          'Admin roster write settled after its deadline',
+        );
+        // A repair that eventually succeeds is sufficient unless a newer command changed
+        // the desired state. Never retry an unchanged failed repair indefinitely.
+        if (!repair || state.revision !== revision) {
+          void this.enqueueMutation(key, async () => {
+            if (!state.desired) {
+              throw new Error(
+                'Latest game outcome is unknown; reconcile the admin roster manually',
+              );
+            }
+            await this.writeRoster(key, state, state.desired, true);
+          }).catch((err: unknown) => {
+            this.logger?.error(
+              { event: 'admin_roster_reconciliation_failed', key, err },
+              'Could not confirm roster reconciliation; inspect the database and game',
+            );
+          });
+        }
+      }
+      this.releaseRosterState(key);
+    };
+    void work.then(() => settled(), settled);
+    await withPersistenceDeadline(work, this.persistenceTimeoutMs, 'Admin roster write', () => {
+      timedOut = true;
+    });
   }
 
   private async mutateServerNow(
@@ -480,22 +543,33 @@ export class AdminService {
     const command = `${action === 'add' ? 'addadmin' : 'removeadmin'} ${normalized.playFabId}`;
     const inverseAction: AdminMutationAction = action === 'add' ? 'remove' : 'add';
     const inverseCommand = `${inverseAction === 'add' ? 'addadmin' : 'removeadmin'} ${normalized.playFabId}`;
+    const priorAdmin = this.manager.isLiveAdmin(serverId, normalized.playFabId);
+    const key = JSON.stringify([serverId, normalized.playFabId]);
+    const rosterState = this.rosterReconciliations.get(key) ?? {
+      pending: 0,
+      revision: 0,
+      desired: undefined,
+    };
+    this.rosterReconciliations.set(key, rosterState);
+    rosterState.revision += 1;
 
     let response: string;
     try {
       response = await this.manager.send(serverId, command);
     } catch (error) {
+      rosterState.desired = undefined;
       return this.failureResult(
         action,
         normalized.playFabId,
         serverId,
         server.name,
-        errorMessage(error),
+        `${errorMessage(error)}; ${action === 'remove' ? 'removal' : 'addition'} is unconfirmed; verify the game admin list before retrying`,
       );
     }
 
     if (!isAdminCommandSuccessResponse(action, response, normalized.playFabId)) {
       const trimmed = response.trim();
+      if (!ADMIN_FAILURE_RE.test(trimmed)) rosterState.desired = undefined;
       return this.failureResult(
         action,
         normalized.playFabId,
@@ -515,26 +589,42 @@ export class AdminService {
     // never keep granting cached permissions to an admin who has already been removed.
     if (action === 'remove') this.manager.setLiveAdmin(serverId, normalized.playFabId, false);
 
+    rosterState.desired = () =>
+      this.persistRoster(action, serverId, server, normalized, identityLink);
+
     try {
-      await withPersistenceDeadline(
-        this.persistRoster(action, serverId, server, normalized, identityLink),
-        this.persistenceTimeoutMs,
-      );
+      await this.writeRoster(key, rosterState, rosterState.desired);
     } catch (error) {
-      let rolledBack = false;
-      try {
-        const inverseResponse = await this.manager.send(serverId, inverseCommand);
-        rolledBack = isAdminCommandSuccessResponse(
-          inverseAction,
-          inverseResponse,
-          normalized.playFabId,
-        );
-      } catch {
-        // Inverse command failed; rolledBack stays false.
+      let rolledBack: boolean | undefined;
+      let rollbackNote = '';
+      if (priorAdmin === null) {
+        rollbackNote = '; rollback skipped because prior admin membership is unknown';
+      } else if (priorAdmin === (action === 'add')) {
+        // Repeating an existing state did not grant/revoke membership. An inverse would
+        // destroy the state we are supposed to preserve.
+        // Do not write the old snapshot back: a poll may have refreshed it during the wait.
+        rollbackNote = '; existing admin membership preserved without an inverse command';
+      } else {
+        rolledBack = false;
+        try {
+          const inverseResponse = await this.manager.send(serverId, inverseCommand);
+          rolledBack = isAdminCommandSuccessResponse(
+            inverseAction,
+            inverseResponse,
+            normalized.playFabId,
+          );
+          if (!rolledBack && !ADMIN_FAILURE_RE.test(inverseResponse))
+            rosterState.desired = undefined;
+        } catch {
+          rosterState.desired = undefined;
+        }
       }
-      if (action === 'remove' && rolledBack) {
-        this.manager.setLiveAdmin(serverId, normalized.playFabId, true);
+      if (rolledBack) {
+        this.manager.setLiveAdmin(serverId, normalized.playFabId, inverseAction === 'add');
+        rosterState.desired = () =>
+          this.persistRoster(inverseAction, serverId, server, normalized, undefined);
       }
+      rosterState.revision += 1;
       const mismatch =
         'Database and game may disagree; reconcile the admin roster' +
         (action === 'remove' && !rolledBack ? '; cached admin access remains revoked' : '');
@@ -555,10 +645,10 @@ export class AdminService {
           normalized.playFabId,
           serverId,
           server.name,
-          `Admin roster persistence failed after RCON success: ${errorMessage(error)}. ${mismatch}`,
+          `Admin roster persistence failed after RCON success: ${errorMessage(error).replace(/[.!]+$/, '')}. ${mismatch}${rollbackNote}`,
           response.trim(),
         ),
-        rolledBack,
+        ...(rolledBack !== undefined ? { rolledBack } : {}),
         ...(options.attachIdentity === true && identityLink !== undefined ? { identityLink } : {}),
       };
     }
@@ -610,22 +700,30 @@ export class AdminService {
   ): Promise<void> {
     try {
       if (action === 'remove') {
-        await this.activity.endSession({
-          serverId,
-          playFabId: normalized.playFabId,
-          endedAt: normalized.now,
-        });
+        await withPersistenceDeadline(
+          this.activity.endSession({
+            serverId,
+            playFabId: normalized.playFabId,
+            endedAt: normalized.now,
+          }),
+          this.persistenceTimeoutMs,
+          'Admin activity close',
+        );
         return;
       }
       if (server.config.saveAdminActivity === false) return;
       const online = server.getOnlinePlayer?.(normalized.playFabId);
       if (!online) return;
-      await this.activity.startSession({
-        serverId,
-        playFabId: normalized.playFabId,
-        adminName: normalized.adminName ?? optionalTrimmed(online.name),
-        startedAt: normalized.now,
-      });
+      await withPersistenceDeadline(
+        this.activity.startSession({
+          serverId,
+          playFabId: normalized.playFabId,
+          adminName: normalized.adminName ?? optionalTrimmed(online.name),
+          startedAt: normalized.now,
+        }),
+        this.persistenceTimeoutMs,
+        'Admin activity open',
+      );
     } catch (error) {
       this.logger?.error(
         { err: error, serverId, playFabId: normalized.playFabId },
