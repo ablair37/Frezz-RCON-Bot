@@ -571,6 +571,37 @@ describe('a reclaimed entry is never sent twice', () => {
   );
 });
 
+describe('the dispatch marker', () => {
+  it('is cleared when an attempt provably sent nothing, so the next attempt still sends', async () => {
+    const neverDispatched = ['eu2'];
+    const h = harness({
+      disconnected: ['eu2'],
+      neverDispatched,
+      reply: (serverId) =>
+        serverId === 'eu2' && neverDispatched.length
+          ? Promise.reject(new RconTimeoutError('queued too long'))
+          : Promise.resolve(OK),
+    });
+    await h.service.apply({
+      type: 'globalunban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      admin: ADMIN,
+    });
+    const worker = h.start();
+    h.connect('eu2');
+    await worker.sweep();
+    expect(h.store.rows[0]).toMatchObject({ status: 'pending', attempts: 1 });
+    expect(h.store.rows[0]!.dispatchingAt).toBeUndefined();
+
+    neverDispatched.length = 0;
+    h.clock.now += MINUTE;
+    await worker.sweep();
+    expect(h.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'applied' });
+    await h.stop();
+  });
+});
+
 describe('GlobalPunishmentService.redeliver', () => {
   it.each([
     { label: '45 minutes in', elapsed: 45 * MINUTE, duration: 60, sends: `ban ${ID} 15 cheating` },
@@ -766,6 +797,34 @@ describe('startGlobalPunishmentRetry', () => {
     expect(notify).toHaveBeenCalledWith(expect.objectContaining({ resolution: 'expired' }));
     expect(w.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'expired' });
     await w.worker.stop();
+  });
+
+  it('keeps a dispatch marker through an unexpected error; exhaustion then means "uncertain"', async () => {
+    const marked = new Date(T0 - MINUTE);
+    const w = workerHarness([], { attempts: 1, dispatchingAt: marked });
+    w.redeliver.mockRejectedValue(new Error('evidence read failed'));
+    await w.worker.sweep();
+    expect(w.store.rows[0]).toMatchObject({
+      status: 'pending',
+      attempts: 2,
+      dispatchingAt: marked,
+    });
+
+    w.clock.now += 2000;
+    await w.worker.sweep();
+    expect(w.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'uncertain' });
+    expect(w.notices).toMatchObject([{ resolution: 'uncertain' }]);
+  });
+
+  it('resolves an expired entry that may have been sent as "uncertain", not "expired"', async () => {
+    const w = workerHarness([], {
+      expiresAt: new Date(T0 - 1),
+      dispatchingAt: new Date(T0 - MINUTE),
+    });
+    await w.worker.sweep();
+    expect(w.redeliver).not.toHaveBeenCalled();
+    expect(w.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'uncertain' });
+    expect(w.notices).toMatchObject([{ resolution: 'uncertain' }]);
   });
 
   it('a worker that lost its lease neither logs nor announces a resolution it did not persist', async () => {
