@@ -11,11 +11,15 @@ const directories: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
   await Promise.all(
-    directories.splice(0).map((path) => rm(path, { recursive: true, force: true })),
+    directories
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })),
   );
 });
 
-describe('logger', () => {
+// Each file-transport test spawns a real pino-roll worker thread; under full-suite CPU load
+// cold worker startup and flush can exceed vitest's 5s default timeout.
+describe('logger', { timeout: 20_000 }, () => {
   it('flushes structured errors and child context, filters levels, and redacts credentials', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'frezz-logger-'));
     directories.push(directory);
