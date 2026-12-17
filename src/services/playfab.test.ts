@@ -992,3 +992,138 @@ describe('Failure non-caching and error handling', () => {
     expect(observedSignal).toBeInstanceOf(AbortSignal);
   });
 });
+
+describe('Player rank statistics lookup', () => {
+  const statistics = {
+    InfoResultPayload: {
+      PlayerStatistics: [
+        { StatisticName: 'TeamfightRank', Value: 1450 },
+        { StatisticName: 'TeamfightRankSamples', Value: 12 },
+        { StatisticName: 'DuelRank', Value: 1200 },
+        { StatisticName: 'DuelRankSamples', Value: 4 },
+      ],
+    },
+  };
+
+  it('fetches, maps and TTL-caches rank statistics in Server API mode', async () => {
+    const requests: { url: string; body: unknown }[] = [];
+    const fetchMock = vi.fn<typeof globalThis.fetch>((input, init) => {
+      const url = requestUrl(input);
+      requests.push({ url, body: requestJson(init) });
+      return Promise.resolve(playFabOk(statistics));
+    });
+    let nowMs = 1_700_000_000_000;
+    const service = new PlayFabService({
+      playFabSecretKey: 'srv-key',
+      cacheTtlMs: 60_000,
+      fetch: fetchMock,
+      now: () => nowMs,
+    });
+
+    const stats = await service.lookupPlayerStats(PLAYFAB_16.toLowerCase());
+    expect(stats).toEqual({
+      teamfight: { mmr: 1450, fights: 12 },
+      duel: { mmr: 1200, fights: 4 },
+      casual: { mmr: 0, fights: 0 },
+    });
+    expect(requests[0]!.url).toBe(
+      `https://${DEFAULT_PLAYFAB_TITLE_ID.toLowerCase()}.playfabapi.com/Server/GetPlayerCombinedInfo`,
+    );
+    expect(requests[0]!.body).toEqual({
+      PlayFabId: PLAYFAB_16,
+      InfoRequestParameters: { GetPlayerStatistics: true },
+    });
+
+    const cached = await service.lookupPlayerStats(PLAYFAB_16);
+    expect(cached).toEqual(stats);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    cached!.duel.mmr = 99;
+    expect((await service.lookupPlayerStats(PLAYFAB_16))!.duel.mmr).toBe(1200);
+
+    nowMs += 60_001;
+    await service.lookupPlayerStats(PLAYFAB_16);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses Client/GetPlayerCombinedInfo with the session ticket in client mode', async () => {
+    const requests: { url: string; headers?: RequestInit['headers'] }[] = [];
+    const fetchMock = vi.fn<typeof globalThis.fetch>((input, init) => {
+      const url = requestUrl(input);
+      requests.push({ url, headers: init?.headers });
+      if (url.endsWith('/Client/LoginWithCustomID')) {
+        return Promise.resolve(playFabOk({ SessionTicket: 'ticket-stats' }));
+      }
+      return Promise.resolve(playFabOk({ InfoResultPayload: { PlayerStatistics: [] } }));
+    });
+    const service = new PlayFabService({
+      playFabCustomId: 'custom-id',
+      fetch: fetchMock,
+    });
+
+    const stats = await service.lookupPlayerStats(PLAYFAB_16);
+    expect(stats).toEqual({
+      teamfight: { mmr: 0, fights: 0 },
+      duel: { mmr: 0, fights: 0 },
+      casual: { mmr: 0, fights: 0 },
+    });
+    const statsRequest = requests.find((r) => r.url.endsWith('/Client/GetPlayerCombinedInfo'));
+    expect(statsRequest).toBeDefined();
+    expect(new Headers(statsRequest!.headers).get('X-Authorization')).toBe('ticket-stats');
+    const statsRequestCount = requests.filter((r) =>
+      r.url.endsWith('/Client/GetPlayerCombinedInfo'),
+    ).length;
+    await service.lookupPlayerStats(PLAYFAB_16);
+    expect(requests.filter((r) => r.url.endsWith('/Client/GetPlayerCombinedInfo')).length).toBe(
+      statsRequestCount,
+    );
+  });
+
+  it('returns null without caching when PlayFab omits PlayerStatistics', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>(() =>
+      Promise.resolve(playFabOk({ InfoResultPayload: {} })),
+    );
+    const service = new PlayFabService({ playFabSecretKey: 'srv-key', fetch: fetchMock });
+
+    expect(await service.lookupPlayerStats(PLAYFAB_16)).toBeNull();
+    expect(await service.lookupPlayerStats(PLAYFAB_16)).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('never caches failed or timed-out statistics and succeeds after recovery', async () => {
+    let mode: 'http500' | 'timeout' | 'ok' = 'http500';
+    const fetchMock = vi.fn<typeof globalThis.fetch>(() => {
+      if (mode === 'http500') {
+        return Promise.resolve(new Response('Internal Server Error', { status: 500 }));
+      }
+      if (mode === 'timeout') {
+        return Promise.reject(new DOMException('The operation was aborted', 'TimeoutError'));
+      }
+      return Promise.resolve(playFabOk(statistics));
+    });
+    const service = new PlayFabService({
+      playFabSecretKey: 'srv-key',
+      requestTimeoutMs: 500,
+      fetch: fetchMock,
+    });
+
+    await expect(service.lookupPlayerStats(PLAYFAB_16)).rejects.toBeInstanceOf(PlayFabApiError);
+    mode = 'timeout';
+    await expect(service.lookupPlayerStats(PLAYFAB_16)).rejects.toBeInstanceOf(PlayFabTimeoutError);
+    mode = 'ok';
+    const recovered = await service.lookupPlayerStats(PLAYFAB_16);
+    expect(recovered!.teamfight).toEqual({ mmr: 1450, fights: 12 });
+    const callsBefore = fetchMock.mock.calls.length;
+    await service.lookupPlayerStats(PLAYFAB_16);
+    expect(fetchMock.mock.calls.length).toBe(callsBefore);
+  });
+
+  it('rejects invalid PlayFab IDs before making requests', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>();
+    const service = new PlayFabService({ playFabSecretKey: 'srv-key', fetch: fetchMock });
+
+    await expect(service.lookupPlayerStats('not-an-id')).rejects.toBeInstanceOf(
+      PlayFabInvalidIdError,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});

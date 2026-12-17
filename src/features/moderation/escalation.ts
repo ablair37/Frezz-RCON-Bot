@@ -244,6 +244,7 @@ export class EscalationService {
         (request.deliveryDeadline?.getTime() ?? request.date.getTime() + DELIVERY_LEASE_MS) <=
         this.now();
       if (request.deliveryFailed || (stale && ['delivering', 'pending'].includes(request.status))) {
+        await this.requireReviewGrant(request, actor, approve);
         const retired = await this.delivery.fail(request.id, location);
         return retired?.deliveryFailed
           ? `Request ${request.id}: ${retired.outcome}`
@@ -259,16 +260,26 @@ export class EscalationService {
     )
       throw new EscalationError('Wrong escalation message.');
     if (request.status === 'failed' && request.deliveryFailed && request.deliveryNeedsUpdate) {
+      await this.requireReviewGrant(request, actor, approve);
       await this.delivery.flush(request);
       return `Request ${request.id}: ${request.outcome}`;
     }
     if (request.status === 'expired') return this.publishOutcome(request);
     if (request.status !== 'pending')
       return 'Request already handled, in progress, or unavailable.';
+    await this.requireReviewGrant(request, actor, approve);
     if (request.expiresAt.getTime() <= this.now()) {
       const outcomes = await this.expireRequests(request.banId);
       return outcomes.get(id) ?? 'Another reviewer already handled this request.';
     }
+    return request;
+  }
+
+  private async requireReviewGrant(
+    request: EscalationRequest,
+    actor: EscalationActor,
+    approve: boolean,
+  ): Promise<void> {
     const [roles, identity] = await Promise.all([
       escalationBound(this.options.getRoleIds(actor.id)),
       escalationBound(this.options.identities.resolveIdentity({ discordId: actor.id })),
@@ -293,7 +304,6 @@ export class EscalationService {
     );
     if (!granted)
       throw new EscalationError('A current duration/permanent override grant is required.');
-    return request;
   }
 
   async review(

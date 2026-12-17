@@ -1,12 +1,28 @@
 import { MapVoteService } from './features/mapvote/index.js';
 import {
+  AnnouncementService,
+  MongoAnnouncementStore,
+  setDefaultAnnouncementsService,
+} from './features/announcements/index.js';
+import {
   MongoTeleportStore,
   TeleportService,
   setDefaultTeleportService,
 } from './features/teleport/index.js';
 import { escapeDiscordText } from './features/moderation/report.js';
 import { escapeMarkdown, MessageFlags } from 'discord.js';
-import { createEscalationHandler, createEscalationTransport } from './discord/components/index.js';
+import {
+  createAppealHandler,
+  createAppealTransport,
+  createEscalationHandler,
+  createEscalationTransport,
+} from './discord/components/index.js';
+import {
+  AppealModel,
+  AppealService,
+  MongoAppealStore,
+  createAppealUnbanExecutor,
+} from './features/appeals/index.js';
 import { EscalationModel } from './features/moderation/escalation-store.js';
 import type { Logger } from 'pino';
 import type { AppConfig } from './config/index.js';
@@ -21,6 +37,7 @@ import {
   setDefaultKillstreaksSource,
   setDefaultModerationDeps,
   setDefaultModerationAuditSink,
+  setDefaultLookupPlayerService,
   createDiscordModerationAuditSink,
 } from './discord/commands/index.js';
 import {
@@ -37,8 +54,12 @@ import {
   setDefaultWarnCommandOptions,
 } from './features/warns/index.js';
 import { ActivityFeed, createMongoBanHistoryProvider } from './features/activity/index.js';
-import { AdminGuard, formatAdminGuardAlert } from './features/adminguard/index.js';
-import { AdminService, isAdminCommandSuccessResponse } from './features/admins/index.js';
+import {
+  AdminGuard,
+  createGuardedEchoRegistrar,
+  formatAdminGuardAlert,
+} from './features/adminguard/index.js';
+import { AdminService, isAdminCommandRejectedResponse } from './features/admins/index.js';
 import { createPolicyNotifications } from './policy-notifications.js';
 import { ChatRelay } from './features/chatlog/index.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
@@ -53,7 +74,6 @@ import {
   MongoModerationPolicyStore,
   createPunishmentPolicyCheck,
   createPolicyWebhookPoster,
-  toBroadcastAction,
 } from './features/moderation/index.js';
 import {
   createDiscordStatusApi,
@@ -107,6 +127,12 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     discordRoles: config.discord.roles,
     logger,
   });
+  const announcements = new AnnouncementService({
+    servers: config.servers,
+    manager,
+    store: new MongoAnnouncementStore(),
+    logger,
+  });
   const escalationConfig = {
     ...config,
     servers: config.servers.filter(
@@ -117,9 +143,40 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     ),
   };
   const pendingEscalations = new Set<Promise<boolean>>();
+  const pendingAppeals = new Set<Promise<boolean>>();
+  let acceptingAppeals = false;
+  let handleAppeal: ReturnType<typeof createAppealHandler> | undefined;
   let handleEscalation: ReturnType<typeof createEscalationHandler> | undefined;
   const discord = createDiscordBot({
     async componentHandler(interaction) {
+      if (
+        (interaction.isButton() || interaction.isModalSubmit()) &&
+        interaction.customId.startsWith('xapl:')
+      ) {
+        if (!acceptingCommands || (config.appeals.enabled && !acceptingAppeals)) {
+          await interaction.reply({
+            content: 'The bot is starting or stopping; try again once it is ready.',
+            flags: MessageFlags.Ephemeral,
+            allowedMentions: { parse: [] },
+          });
+          return true;
+        }
+        if (!handleAppeal) {
+          await interaction.reply({
+            content: 'Ban appeals are not available here.',
+            flags: MessageFlags.Ephemeral,
+            allowedMentions: { parse: [] },
+          });
+          return true;
+        }
+        const task = handleAppeal(interaction);
+        pendingAppeals.add(task);
+        try {
+          return await task;
+        } finally {
+          pendingAppeals.delete(task);
+        }
+      }
       if (
         (!interaction.isButton() && !interaction.isModalSubmit()) ||
         !interaction.customId.startsWith('xesc:')
@@ -215,14 +272,26 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         const action = mutation[1]!.toLowerCase() === 'addadmin' ? 'add' : 'remove';
         const adminId = mutation[2]!.toUpperCase();
         const cancel = guard.authorizeAdminChange(serverId, { action, adminId });
+        // Keep the approval only while the outcome is unknown: the packet reached the socket
+        // but the reply was lost (throw after dispatch) or is empty/unrecognized. The change
+        // may have applied, and cancelling would make AdminGuard roll it back (#184). A send
+        // that never dispatched (not started, queue full, timed out or aborted while queued)
+        // or an explicit game rejection cannot have applied, so the approval is withdrawn and
+        // cannot authorize a later unrelated change. An unused approval expires on its TTL.
+        let dispatched = false;
+        let response: string;
         try {
-          const response = await manager.send(serverId, command);
-          if (!isAdminCommandSuccessResponse(action, response, adminId)) cancel();
-          return response;
+          response = await manager.send(serverId, command, {
+            onDispatched: () => {
+              dispatched = true;
+            },
+          });
         } catch (error) {
-          cancel();
+          if (!dispatched) cancel();
           throw error;
         }
+        if (isAdminCommandRejectedResponse(response)) cancel();
+        return response;
       },
       getServer: manager.getServer.bind(manager),
       getAllServers: manager.getAllServers.bind(manager),
@@ -333,17 +402,12 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
   };
   const commandPunishments: DefaultInGameCommandOptions['moderation']['punishments'] = {
     recordPunishment: punishments.recordPunishment.bind(punishments),
-    registerExpectedEcho(input) {
-      const cancel = punishments.registerExpectedEcho({
-        ...input,
-        admin: getEchoAdmin(input.serverId),
-      });
-      guard.noteBotPunishment(input.serverId, {
-        action: toBroadcastAction(input.type),
-        targetId: input.targetId,
-      });
-      return cancel;
-    },
+    // Cancelling a rejected dispatch must clear the guard's note too (#149).
+    registerExpectedEcho: createGuardedEchoRegistrar({
+      registerExpectedEcho: (input) => punishments.registerExpectedEcho(input),
+      guard,
+      getEchoAdmin,
+    }),
   };
   if (escalationConfig.servers.length) {
     const store = new MongoEscalationStore();
@@ -367,6 +431,33 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     handleEscalation = createEscalationHandler(escalationConfig, service);
   }
   const checkLimits = createPunishmentPolicyCheck(policy);
+  const appealTransport = config.appeals.enabled
+    ? createAppealTransport(config, discord.client.rest, () => discord.client.user?.id)
+    : undefined;
+  let appeals: AppealService | undefined;
+  if (appealTransport) {
+    const store = new MongoAppealStore();
+    appeals = new AppealService({
+      config,
+      store,
+      identities: defaultAdminIdentityService,
+      getRoleIds,
+      createTicket: appealTransport.createTicket,
+      update: appealTransport.update,
+      deleteTicket: appealTransport.deleteTicket,
+      listTickets: appealTransport.listTickets,
+      apply: createAppealUnbanExecutor({
+        manager,
+        checkLimits,
+        store,
+        punishments: {
+          recordPunishment: commandPunishments.recordPunishment,
+          registerCancellableExpectedEcho: commandPunishments.registerExpectedEcho,
+        },
+      }),
+    });
+    handleAppeal = createAppealHandler(config, appeals);
+  }
   const moderation: DefaultInGameCommandOptions['moderation'] = {
     config,
     logger,
@@ -509,6 +600,8 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     teleport,
     warns,
     automod,
+    appeals,
+    announcements,
     async initializeTeleport() {
       try {
         await teleportStore.initialize();
@@ -527,14 +620,37 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     async initializeEscalations() {
       if (handleEscalation) await EscalationModel.createIndexes();
     },
+    async initializeAppeals() {
+      if (appeals) await AppealModel.createIndexes();
+    },
+    async startAppeals() {
+      if (!appealTransport || !appeals) return;
+      try {
+        await appealTransport.ensurePanel();
+      } catch (error) {
+        logger.warn({ err: error }, 'Appeal panel setup failed; startup will continue');
+      }
+      try {
+        await appeals.reconcileTickets();
+      } catch (error) {
+        logger.warn({ err: error }, 'Appeal ticket reconciliation failed; startup will continue');
+      }
+    },
+    enableAppeals() {
+      if (!intakeStopped) acceptingAppeals = true;
+    },
     stopCommandIntake() {
       acceptingCommands = false;
+      acceptingAppeals = false;
       mapvote.stop();
       if (!intakeStopped) {
         intakeStopped = true;
         // Detaches synchronously; queued AutoMod work drains with RCON still connected.
         track(automod.stop(), 'AutoMod shutdown');
+        // Detach timers/listeners now; drain accepted sends before RCON closes.
+        track(announcements.stop({ timeoutMs: 3000 }), 'announcements shutdown');
         track(Promise.allSettled([...pendingEscalations]), 'escalation shutdown');
+        track(Promise.allSettled([...pendingAppeals]), 'appeal shutdown');
       }
     },
     installHooks() {
@@ -545,8 +661,10 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       setDefaultAdminService(admins);
       setDefaultKillstreaksSource(killstreaks);
       setDefaultWhitelistService(whitelist);
+      setDefaultLookupPlayerService(playfab);
       setDefaultWarnCommandOptions(warnOptions);
       setDefaultAutoModService(automod);
+      setDefaultAnnouncementsService(announcements);
       setDefaultModerationDeps({
         manager,
         punishments: commandPunishments,
@@ -559,9 +677,11 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         mapvote.stop();
         setDefaultWarnCommandOptions(undefined);
         setDefaultAutoModService(undefined);
+        setDefaultAnnouncementsService(undefined);
         setDefaultModerationDeps({});
         setDefaultModerationAuditSink(undefined);
         setDefaultWhitelistService(undefined);
+        setDefaultLookupPlayerService(undefined);
         setDefaultKillstreaksSource(undefined);
         setDefaultAdminService(undefined);
         setDefaultRconAuditSink(undefined);
@@ -675,7 +795,11 @@ export function createApplication(
       checkRunning();
       await runtime.initializeEscalations();
       checkRunning();
+      await runtime.initializeAppeals();
+      checkRunning();
       await runtime.discord.start();
+      checkRunning();
+      await runtime.startAppeals();
       checkRunning();
       cleanup.push({
         name: 'policy notifications',
@@ -700,6 +824,10 @@ export function createApplication(
         feed.start();
       }
       cleanup.push({ name: 'event listeners', stop: runtime.attach() });
+      if (config.servers.some((server) => server.announcements?.enabled)) {
+        await runtime.announcements.start();
+      }
+      checkRunning();
       cleanup.push({ name: 'RCON', stop: () => runtime.manager.stop() });
       await runtime.manager.start();
       checkRunning();
@@ -733,6 +861,7 @@ export function createApplication(
       cleanup.push({ name: 'status', stop: () => runtime.status.stop() });
       await runtime.status.start();
       checkRunning();
+      runtime.enableAppeals();
       logger.info({ servers: config.servers.map((server) => server.id) }, 'Frezz started');
     } catch (error) {
       try {

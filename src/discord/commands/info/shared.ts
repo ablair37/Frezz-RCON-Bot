@@ -27,6 +27,7 @@ export interface InfoServerManagerLike {
   getServerState?(serverId: string): ServerLiveState | undefined;
   getOnlinePlayers?(serverId: string): OnlinePlayer[];
   send?(serverId: string, command: string, options?: SendOptions): Promise<string>;
+  isLiveAdmin?(serverId: string, playFabId: string): boolean | null;
 }
 
 export interface InfoCommandOptions {

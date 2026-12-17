@@ -28,6 +28,7 @@ export { AdminPlaytimeReporter, type AdminPlaytimeReporterOptions } from './repo
 export {
   AdminFeatureError,
   AdminService,
+  isAdminCommandRejectedResponse,
   isAdminCommandSuccessResponse,
   type AdminServiceOptions,
 } from './service.js';

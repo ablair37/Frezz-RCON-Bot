@@ -10,9 +10,15 @@ const fixture = fileURLToPath(new URL('./fixtures/process-lifecycle.ts', import.
 const entry = fileURLToPath(new URL('./index.ts', import.meta.url));
 const startupFixture = fileURLToPath(new URL('./fixtures/process-startup.ts', import.meta.url));
 
+const CHILD_EXIT_TIMEOUT_MS = 30_000;
+const KILL_SETTLE_TIMEOUT_MS = 2_000;
+const TEST_TIMEOUT_MS = 45_000;
+
 afterEach(async () => {
   await Promise.all(
-    directories.splice(0).map((path) => rm(path, { recursive: true, force: true })),
+    directories
+      .splice(0)
+      .map((path) => rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })),
   );
 });
 
@@ -63,10 +69,30 @@ function run(cwd: string, file: string, mode?: string, signal?: NodeJS.Signals) 
     let stdout = '';
     let stderr = '';
     let signalled = false;
+    let settled = false;
+    let timeoutError: Error | null = null;
+    let killSettleTimer: NodeJS.Timeout | undefined;
+
+    const finish = (outcome: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (killSettleTimer) clearTimeout(killSettleTimer);
+      outcome();
+    };
+
     const timeout = setTimeout(() => {
+      timeoutError = new Error(
+        `Child failed to exit within ${CHILD_EXIT_TIMEOUT_MS}ms. stdout=${stdout} stderr=${stderr}`,
+      );
       child.kill('SIGKILL');
-      reject(new Error(`Child failed to exit. stdout=${stdout} stderr=${stderr}`));
-    }, 12_000);
+      // Wait briefly for the killed child to close its log file handles before rejecting so
+      // afterEach temp-directory cleanup on Windows does not race with an EBUSY error.
+      killSettleTimer = setTimeout(() => {
+        finish(() => reject(timeoutError!));
+      }, KILL_SETTLE_TIMEOUT_MS);
+      killSettleTimer.unref();
+    }, CHILD_EXIT_TIMEOUT_MS);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
@@ -80,12 +106,13 @@ function run(cwd: string, file: string, mode?: string, signal?: NodeJS.Signals) 
       stderr += chunk;
     });
     child.once('error', (error) => {
-      clearTimeout(timeout);
-      reject(error);
+      finish(() => reject(error));
     });
     child.once('close', (code) => {
-      clearTimeout(timeout);
-      resolve({ code, stdout, stderr });
+      finish(() => {
+        if (timeoutError) reject(timeoutError);
+        else resolve({ code, stdout, stderr });
+      });
     });
   });
 }
@@ -96,8 +123,9 @@ async function logs(cwd: string): Promise<string> {
   return (await Promise.all(files.map((file) => readFile(join(directory, file), 'utf8')))).join('');
 }
 
-// Each test spawns tsx in a child process; a cold start can exceed vitest's 5s default.
-describe('real process lifecycle', { timeout: 15_000 }, () => {
+// Each test spawns tsx and pino-roll worker threads in a child process; cold start under
+// full-suite parallel CPU load can exceed 15s even when healthy.
+describe('real process lifecycle', { timeout: TEST_TIMEOUT_MS }, () => {
   it('starts and drains both console and file logs on natural exit', async () => {
     const cwd = await configuredWorkspace();
     const result = await run(cwd, startupFixture);

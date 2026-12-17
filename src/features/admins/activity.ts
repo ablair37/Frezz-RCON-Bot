@@ -235,7 +235,10 @@ export class AdminActivityTracker {
     const key = sessionKey(serverId, playFabId);
     const session = this.active.get(key);
 
-    if (session) {
+    if (session && session.startedAt <= endedAt) {
+      // Detach before waiting on storage. A later add/login must be able to start a new
+      // session, and this older close must never delete that replacement.
+      this.active.delete(key);
       let openingSucceeded = true;
       if (session.opening) {
         openingSucceeded = await session.opening.then(
@@ -243,7 +246,6 @@ export class AdminActivityTracker {
           () => false,
         );
       }
-      if (this.active.get(key) === session) this.active.delete(key);
       if (!openingSucceeded) {
         return { closed: false, seconds: 0 };
       }
@@ -253,7 +255,10 @@ export class AdminActivityTracker {
 
     // No in-memory session (e.g. after restart recovery kept the row open): close persisted rows.
     const openRows = (await this.store.findOpenActivity()).filter(
-      (row) => row.serverId === serverId && row.playFabId.toUpperCase() === playFabId,
+      (row) =>
+        row.serverId === serverId &&
+        row.playFabId.toUpperCase() === playFabId &&
+        row.startedAt <= endedAt,
     );
     if (openRows.length === 0) {
       return { closed: false, seconds: 0 };
