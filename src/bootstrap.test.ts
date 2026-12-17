@@ -249,6 +249,7 @@ describe('killstreak Discord runtime reports', () => {
       await h.runtime.drain();
       expect(h.send).toHaveBeenCalledOnce();
       expect(h.rcon).toHaveBeenCalledWith('eu_1', 'say First blood: Alice!');
+      await expect(h.app.stop()).resolves.toBeUndefined();
     },
   );
 
