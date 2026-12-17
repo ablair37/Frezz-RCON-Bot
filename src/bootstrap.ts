@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { MapVoteService } from './features/mapvote/index.js';
 import {
   AnnouncementService,
@@ -36,6 +37,7 @@ import {
   setDefaultRconAuditSink,
   setDefaultKillstreaksSource,
   setDefaultModerationDeps,
+  setDefaultGlobalModerationDeps,
   setDefaultModerationAuditSink,
   setDefaultLookupPlayerService,
   createDiscordModerationAuditSink,
@@ -74,6 +76,11 @@ import {
   MongoModerationPolicyStore,
   createPunishmentPolicyCheck,
   createPolicyWebhookPoster,
+  createPunishmentSyncHandler,
+  GlobalPunishmentService,
+  MongoGlobalRetryStore,
+  startGlobalPunishmentRetry,
+  type GlobalRetryWorker,
 } from './features/moderation/index.js';
 import {
   createDiscordStatusApi,
@@ -99,10 +106,12 @@ import {
   type ServerChatEvent,
 } from './servers/index.js';
 import {
+  createGlobalRetryNotifier,
   createPunishmentReportSink,
   createWebhookResolver,
   sendChannelMessage,
 } from './bootstrap-discord.js';
+import { createAppealGlobalUnban } from './bootstrap-global.js';
 
 /** Construct the production graph without opening connections. */
 export function createRuntimeServices(config: AppConfig, logger: Logger) {
@@ -436,6 +445,22 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     handleEscalation = createEscalationHandler(escalationConfig, service);
   }
   const checkLimits = createPunishmentPolicyCheck(policy);
+  // One service for the /global commands, syncServerPunishments, appeals and redelivery, so all
+  // global operations on a player share its queue and the verified RCON echo.
+  const globalRetryStore = config.globalPunishments.retryQueue.enabled
+    ? new MongoGlobalRetryStore()
+    : undefined;
+  const globalPunishments = new GlobalPunishmentService({
+    config,
+    manager,
+    recorder: commandPunishments,
+    logger,
+    ...(globalRetryStore ? { retryQueue: globalRetryStore } : {}),
+  });
+  const syncPunishment = config.syncServerPunishments
+    ? createPunishmentSyncHandler({ config, service: globalPunishments, policy, logger })
+    : undefined;
+  let globalRetry: GlobalRetryWorker | undefined;
   const appealTransport = config.appeals.enabled
     ? createAppealTransport(config, discord.client.rest, () => discord.client.user?.id)
     : undefined;
@@ -459,7 +484,10 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
           recordPunishment: commandPunishments.recordPunishment,
           registerCancellableExpectedEcho: commandPunishments.registerExpectedEcho,
         },
+        globalUnban: createAppealGlobalUnban({ service: globalPunishments, checkLimits, store }),
       }),
+      // Set together with `globalUnban` above: a global ban is approvable only through it.
+      globalUnbanAvailable: true,
     });
     handleAppeal = createAppealHandler(config, appeals);
   }
@@ -553,11 +581,20 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       });
     tasks.add(task);
   }
+  // One key per broadcast: a re-delivered broadcast reuses it, so it is recorded once and the
+  // sync handler sees `record.duplicate` instead of copying it again.
+  const broadcastKeys = new WeakMap<ServerPunishmentEvent['event'], string>();
   const onPunishment = (event: ServerPunishmentEvent): void => {
+    const idempotencyKey = broadcastKeys.get(event.event) ?? randomUUID();
+    broadcastKeys.set(event.event, idempotencyKey);
     track(
-      punishments.handlePunishmentBroadcast(event.serverId, event.event, {
-        serverName: event.serverName,
-      }),
+      (async () => {
+        const handled = await punishments.handlePunishmentBroadcast(event.serverId, event.event, {
+          serverName: event.serverName,
+          idempotencyKey,
+        });
+        if (syncPunishment) await syncPunishment(event, handled);
+      })(),
       'punishments',
       true,
     );
@@ -607,6 +644,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     automod,
     appeals,
     announcements,
+    globalPunishments,
     async initializeTeleport() {
       try {
         await teleportStore.initialize();
@@ -644,6 +682,23 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     enableAppeals() {
       if (!intakeStopped) acceptingAppeals = true;
     },
+    async initializeGlobalRetry() {
+      await globalRetryStore?.initialize();
+    },
+    startGlobalRetry() {
+      if (!globalRetryStore || intakeStopped || globalRetry) return;
+      globalRetry = startGlobalPunishmentRetry({
+        config,
+        manager,
+        service: globalPunishments,
+        store: globalRetryStore,
+        notify: createGlobalRetryNotifier(config, discord.client),
+        logger,
+      });
+    },
+    async stopGlobalRetry() {
+      await globalRetry?.stop();
+    },
     stopCommandIntake() {
       acceptingCommands = false;
       detachKillstreaks?.();
@@ -655,6 +710,8 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         track(automod.stop(), 'AutoMod shutdown');
         // Detach timers/listeners now; drain accepted sends before RCON closes.
         track(announcements.stop({ timeoutMs: 3000 }), 'announcements shutdown');
+        // Stops its triggers now; a running sweep drains with RCON still connected.
+        if (globalRetry) track(globalRetry.stop(), 'global punishment retry shutdown');
         track(Promise.allSettled([...pendingEscalations]), 'escalation shutdown');
         track(Promise.allSettled([...pendingAppeals]), 'appeal shutdown');
       }
@@ -678,7 +735,9 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         getEchoAdmin,
         auditSink: createDiscordModerationAuditSink(discord.client.rest),
       });
+      setDefaultGlobalModerationDeps({ service: globalPunishments, policy, manager });
       return () => {
+        setDefaultGlobalModerationDeps(undefined);
         setDefaultTeleportService(undefined);
         mapvote.stop();
         setDefaultWarnCommandOptions(undefined);
@@ -718,6 +777,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         await Promise.allSettled([...pending, ...pendingEvents]);
         await warns.flush();
         await punishments.flush();
+        await globalPunishments.flush();
       } while (pending.size || pendingEvents.size);
     },
     async drainReports() {
@@ -725,6 +785,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       // but finish any punishment broadcasts received during connection teardown.
       await Promise.allSettled([...pendingEvents]);
       await punishments.flush();
+      await globalPunishments.flush();
     },
   };
 }
@@ -803,6 +864,8 @@ export function createApplication(
       checkRunning();
       await runtime.initializeAppeals();
       checkRunning();
+      await runtime.initializeGlobalRetry();
+      checkRunning();
       await runtime.discord.start();
       checkRunning();
       await runtime.startAppeals();
@@ -841,6 +904,9 @@ export function createApplication(
       // refresh may still be running. Join/trigger those refreshes before deciding who is offline.
       await Promise.all(config.servers.map((server) => runtime.manager.refreshServer(server.id)));
       checkRunning();
+      // Stops before RCON (cleanup runs in reverse); its first sweep sees the refreshed state.
+      cleanup.push({ name: 'global punishment retry', stop: () => runtime.stopGlobalRetry() });
+      runtime.startGlobalRetry();
       // Attach before recovery so a logout or disconnect during it is not missed (#125).
       cleanup.push({
         name: 'admin activity listeners',
