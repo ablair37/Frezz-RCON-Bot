@@ -279,6 +279,41 @@ describe('killstreak Discord runtime reports', () => {
     }
   });
 
+  it('does not start a later report when an accepted event resumes during shutdown', async () => {
+    const h = await killstreakRuntime((config) => {
+      config.killstreaks.messages = { '1': 'Kill {player}' };
+    });
+    for (let i = 0; i < 5; i++) {
+      h.runtime.manager.emit('killfeed', killstreakEvent());
+      await nextTurn();
+      await h.runtime.drain();
+    }
+    expect(h.send).toHaveBeenCalledOnce();
+    let release!: () => void;
+    h.send.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    try {
+      // This event has a milestone, then an ended-streak announcement after it settles.
+      h.runtime.manager.emit('killfeed', killstreakEvent('eu_1', true));
+      await nextTurn();
+      expect(h.send).toHaveBeenCalledTimes(2);
+      const stopping = h.app.stop();
+      await nextTurn();
+      release();
+      await stopping;
+      await nextTurn();
+      expect(h.send.mock.calls.map(([payload]) => payload.content)).toEqual([
+        'EU 1: Kill Alice',
+        'EU 1: Kill Bob',
+      ]);
+    } finally {
+      release();
+    }
+  });
+
   it('honors the shutdown deadline for a hung report and rejects later killfeed work', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const h = await killstreakRuntime((config) => {
