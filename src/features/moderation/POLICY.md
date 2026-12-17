@@ -92,7 +92,10 @@ The caller must route **every** human ban/mute entrypoint through this boundary.
   Durable admissions with no matching punishment row count too. This prevents
   concurrent requests from consuming the same last slot, survives restart, and
   counts requests with an unknown RCON outcome conservatively until the window expires.
-- Denied admissions do not count. A failed dispatch is never automatically retried.
+- Denied admissions do not count. A failed dispatch is never automatically re-admitted,
+  and a command that reached a server (refused, or sent without a reply) is never
+  automatically resent. Only global/sync destinations the command provably never
+  reached are redelivered later, under the original admission (see "Redelivery queue").
   Failures may consume a slot even if RCON never ran; this is deliberate to avoid
   opening a rate-limit gap during uncertain transport/database outcomes.
 - A short Mongo transaction takes a common write gate, reads counts, and inserts
@@ -164,9 +167,62 @@ An outer timeout returns promptly, while a later definitive reply or matching pu
 broadcast settles that attempt. Confirmed delivery updates its destination receipt and the
 GLOBAL row's `appliedServerIds` without incrementing punishment/admin counts. A definitive
 failure removes only that attempt's uncertain receipt; a newer retry is preserved. Call
-`flush()` to drain reconciliation already observed during shutdown. Persisted uncertainty after
-process exit still needs reconciliation; durable reconnect retries remain tracked in #47.
+`flush()` to drain reconciliation already observed during shutdown. An uncertain send that never
+settles keeps protecting the restriction through its receipt; it is never resent automatically.
 
 If saving destination evidence fails, the result warns and this service refuses subsequent
 operations for that player. Reconcile affected servers before restarting the service. This
 prevents a transient storage failure from silently allowing a shorter follow-up restriction.
+
+## Redelivery queue
+
+With the `retryQueue` option (`MongoGlobalRetryStore`, collection `global_punishment_retries`),
+`apply` and `syncFromServer` queue every destination the command provably never reached: a
+server that was not connected, a deadline or client-queue timeout before the socket write, or a
+send/lookup error before dispatch. Refusals and uncertain sends are never queued. One document
+per `(operationId, serverId)` (unique), so the same operation is never queued twice. The reply
+marks those servers "queued to retry".
+
+`GlobalPunishmentService.redeliver` sends a queued destination under the original operation key:
+no new admission, admin slot or punishment row. A confirmed redelivery adds the server to the
+GLOBAL row's `appliedServerIds`, or writes that row once (same key and original date) if no server
+had confirmed before; a sync records nothing. It runs in the player's queue with the same checks
+as a live operation, and is dropped as superseded when a newer ban/unban (or mute/unmute) exists
+for that player on that server or GLOBAL, a newer queued destination exists, or a newer receipt
+was persisted. A temporary ban/mute is sent with only the time left until its original end,
+rounded up to a minute (never `0`, which is permanent); if it already ended, the entry expires.
+So a redelivery can never extend a punishment.
+
+A destination is redelivered at most once. Before anything is sent, `redeliver` reconciles the
+delivery evidence for the same `(operationId, serverId)`: a confirmed receipt resolves the entry
+`applied` without sending (adding the server to the GLOBAL row), and an uncertain receipt
+resolves it `uncertain`. Right before the socket write, the entry's `dispatchingAt` marker is
+stored under the lease; if that write fails or the lease is gone, nothing is sent. An entry that
+carries the marker without a confirmed receipt (a crash after sending, a lost receipt, a failed
+resolve) is resolved `uncertain`, with a notice, and never resent; only an attempt that provably
+sent nothing clears the marker. This applies to unban/unmute exactly as to ban/mute.
+
+`startGlobalPunishmentRetry` (`global-retry.ts`) drives it. A server's `stateChange` to connected
+makes its entries due at once; a bounded sweep every `retryQueue.backoffMs` retries due entries for
+connected servers; one sweep runs at start. Each entry is leased while it runs, so overlapping
+triggers never redeliver it twice. `retryQueue` maps as follows: `enabled: false` queues nothing
+and starts nothing; `maxAttempts` counts attempts on a connected server (waiting for a
+disconnected one is free); `backoffMs · 2^(attempts − 1)` between attempts; `ttlHours` is the
+retry deadline. An entry past it is never sent: `reconcileExpired` reads the same delivery evidence
+`redeliver` reconciles first, so a confirmed receipt resolves it `applied`, an uncertain receipt or
+a dispatch marker without confirmation `uncertain`, and no evidence `expired`; if that read fails,
+the entry stays leased and is reconciled again after the lease. An attempt that ends in an
+unexpected error may have set the marker itself, so at `maxAttempts` the worker reads the stored
+marker again rather than trusting the claim's copy, and resolves `uncertain` if it is set or
+cannot be read. Resolved entries stay for audit and a TTL index removes them `ttlHours` after
+resolution. `defer` and `resolve` land only for the lease holder and report whether they did; a
+worker that lost its lease logs that and neither logs nor announces a resolution. Every
+resolution is logged; `applied`, `exhausted`, `refused`, `uncertain` and `expired` also go to the
+`notify` hook (`formatRetryNotice` builds escaped text), which an enabled worker requires (it
+throws at start without one). A notification lost to a crash right after resolution is not
+resent.
+
+Composition (not wired in `src/bootstrap.ts` yet; that goes through the bootstrap queue): call
+`store.initialize()`, pass the store as `retryQueue` to the one `GlobalPunishmentService`, start
+the worker with that service, the `ServerManager`, `config` and a `notify` that posts to the
+punishments channel, and `await worker.stop()` on shutdown before the manager stops.
