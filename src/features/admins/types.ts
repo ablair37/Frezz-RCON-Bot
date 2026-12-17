@@ -112,7 +112,7 @@ export interface ServerAdminResult {
   ok: boolean;
   error?: string;
   response?: string;
-  /** Set when a post-RCON roster write failed and the inverse RCON command was attempted. */
+  /** Set only when an inverse RCON command was attempted after a roster write failure. */
   rolledBack?: boolean;
   /** Outcome of the optional onboarding Discord identity link for this mutation. */
   identityLink?: AdminIdentityLinkOutcome;
