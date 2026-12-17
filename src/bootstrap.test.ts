@@ -340,6 +340,58 @@ describe('production composition with external I/O stubbed', () => {
     expect(reply).toHaveBeenCalledWith('Announcements management is not available.');
   });
 
+  it('skips the announcement startup read when all servers are off but loads saved lists for commands', async () => {
+    const { app, config } = setup();
+    config.servers.push({
+      ...config.servers[0]!,
+      id: 'disabled',
+      announcements: {
+        enabled: false,
+        intervalMinutes: 1,
+        order: 'sequential',
+        messages: ['config seed'],
+        sendWhenEmpty: false,
+      },
+    });
+    vi.mocked(MongoAnnouncementStore.prototype.getAll).mockRejectedValue(
+      new Error('bulk read unavailable'),
+    );
+    const get = vi.spyOn(MongoAnnouncementStore.prototype, 'get').mockResolvedValue({
+      serverId: 'disabled',
+      messages: ['saved message'],
+      updatedAt: new Date(),
+    });
+    const save = vi
+      .spyOn(MongoAnnouncementStore.prototype, 'save')
+      .mockImplementation((serverId, messages, updatedBy) =>
+        Promise.resolve({ serverId, messages: [...messages], updatedBy, updatedAt: new Date() }),
+      );
+    await app.start();
+    expect(MongoAnnouncementStore.prototype.getAll).not.toHaveBeenCalled();
+    expect(app.services!.announcements.start).not.toHaveBeenCalled();
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const ctx = {
+      reply,
+      logger,
+      server: config.servers[1],
+      interaction: {
+        user: { id: '100000000000000003' },
+        options: { getString: (key: string) => (key === 'action' ? 'add' : 'new message') },
+      },
+    } as unknown as CommandContext;
+    await app.services!.discord.registry.get('announcements')!.execute(ctx);
+    expect(get).toHaveBeenCalledOnce();
+    expect(get).toHaveBeenCalledWith('disabled');
+    expect(save).toHaveBeenCalledWith(
+      'disabled',
+      ['saved message', 'new message'],
+      '100000000000000003',
+    );
+    await app.stop();
+    await createAnnouncementsCommand().execute(ctx);
+    expect(reply).toHaveBeenLastCalledWith('Announcements management is not available.');
+  });
+
   it('shares live AutoMod word edits and clears the command hook on shutdown', async () => {
     const words = new Set<string>();
     const { app } = setup();
@@ -1294,13 +1346,12 @@ describe('production composition with external I/O stubbed', () => {
       runtime.status,
       runtime.relay,
       runtime.automod,
-      runtime.announcements,
     ]) {
       expect(service.start).toHaveBeenCalledOnce();
     }
     expect(runtime.manager.listenerCount('chat')).toBeGreaterThanOrEqual(3);
     expect(runtime.manager.listenerCount('killfeed')).toBe(1);
-    expect(runtime.manager.listenerCount('login')).toBe(4);
+    expect(runtime.manager.listenerCount('login')).toBe(3);
     expect(runtime.manager.listenerCount('adminListDiff')).toBe(2);
     const event = {
       type: 'punishment' as const,

@@ -802,7 +802,9 @@ export function createApplication(
         feed.start();
       }
       cleanup.push({ name: 'event listeners', stop: runtime.attach() });
-      await runtime.announcements.start();
+      if (config.servers.some((server) => server.announcements?.enabled)) {
+        await runtime.announcements.start();
+      }
       checkRunning();
       cleanup.push({ name: 'RCON', stop: () => runtime.manager.stop() });
       await runtime.manager.start();

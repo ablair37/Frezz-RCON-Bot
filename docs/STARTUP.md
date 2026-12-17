@@ -209,7 +209,9 @@ server (up to 50 stored messages per server). Edits persist to the `server_annou
 collection and update the live service immediately without a restart; messages that are empty or
 exceed 200 characters after `sanitizeRconFreeText` are rejected at add time.
 
-Startup loads saved lists and attaches the announcement listeners before RCON connects. A
+When at least one server enables announcements, startup loads saved lists and attaches the
+announcement listeners before RCON connects. When all servers have announcements off or
+omitted, this startup read is skipped; commands load each saved list on first use. A
 database load failure stops startup and clears the command hook; it never silently substitutes
 config seeds for a saved list. The scheduler and `/announcements` share the same live service.
 
