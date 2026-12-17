@@ -1,6 +1,6 @@
 import type { ChatInputCommandInteraction, InteractionEditReplyOptions } from 'discord.js';
 import { pino } from 'pino';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig } from '../../config/index.js';
 import {
   PlayFabApiError,
@@ -9,7 +9,11 @@ import {
   type PlayerRankStats,
 } from '../../services/index.js';
 import type { OnlinePlayer } from '../../servers/index.js';
-import { createLookupPlayerCommand, type LookupPlayerServiceLike } from './lookupplayer.js';
+import {
+  createLookupPlayerCommand,
+  setDefaultLookupPlayerService,
+  type LookupPlayerServiceLike,
+} from './lookupplayer.js';
 import type { CommandContext } from './types.js';
 
 const OWNER_ROLE = '100000000000000002';
@@ -115,7 +119,32 @@ function makeContext(input: string, options: { roles?: string[] } = {}) {
   return { ctx, replies, text };
 }
 
+afterEach(() => {
+  setDefaultLookupPlayerService(undefined);
+});
+
 describe('/lookupplayer', () => {
+  it('uses the installed shared service and stops looking up once it is cleared', async () => {
+    const { lookupPlayer, service } = makeService();
+    // Registered before the runtime installs its service, as in production.
+    const command = createLookupPlayerCommand({ manager: makeManager() });
+    const first = makeContext(PLAYFAB_ID);
+    await command.execute(first.ctx);
+    expect(first.text()).toBe('Player lookup is not available.');
+
+    setDefaultLookupPlayerService(service);
+    const second = makeContext(PLAYFAB_ID);
+    await command.execute(second.ctx);
+    expect(lookupPlayer).toHaveBeenCalledWith(PLAYFAB_ID);
+    expect(second.text()).toContain(`PlayFab ID: \`${PLAYFAB_ID}\``);
+
+    setDefaultLookupPlayerService(undefined);
+    const third = makeContext(PLAYFAB_ID);
+    await command.execute(third.ctx);
+    expect(third.text()).toBe('Player lookup is not available.');
+    expect(lookupPlayer).toHaveBeenCalledOnce();
+  });
+
   it('shows name, IDs, MMR, fight stats and admin status for a PlayFab ID with escapes', async () => {
     const { lookupPlayer, lookupPlayerStats, service } = makeService();
     const manager = makeManager({ admins: { eu_1: { [PLAYFAB_ID]: true } } });

@@ -503,6 +503,43 @@ describe('production composition with external I/O stubbed', () => {
     expect(record).toHaveBeenCalledTimes(count);
   });
 
+  it('cancels the admin-guard bot note with the echo when a dispatch fails (#149)', async () => {
+    vi.spyOn(MongoInfractionStore.prototype, 'countActive').mockResolvedValue(0);
+    vi.spyOn(MongoInfractionStore.prototype, 'record').mockResolvedValue();
+    const { app, config } = setup();
+    config.servers[0]!.automod = true;
+    config.servers[0]!.rcon.punishmentActor = { name: 'Verified RCON' };
+    config.automod.thresholds = [{ at: 1, action: 'kick' }];
+    config.automod.adminsBypass = false;
+    vi.mocked(MongoWordListStore.prototype.list).mockResolvedValue(['badword']);
+    await app.start();
+    const runtime = app.services!;
+    const id = 'AABBCCDDEEFF0011';
+    vi.spyOn(runtime.manager, 'isLiveAdmin').mockReturnValue(false);
+    vi.spyOn(runtime.manager, 'send').mockRejectedValue(new Error('connection reset'));
+    const cancelEcho = vi.fn();
+    vi.spyOn(runtime.punishments, 'registerExpectedEcho').mockReturnValue(cancelEcho);
+    const cancelNote = vi.fn();
+    const note = vi.spyOn(runtime.guard, 'noteBotPunishment').mockReturnValue(cancelNote);
+    runtime.manager.emit('chat', {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      event: {
+        type: 'chat',
+        playFabId: id,
+        name: 'Player',
+        channel: 'ALL',
+        message: 'badword',
+        raw: 'test',
+      },
+    });
+    await runtime.automod.flush();
+    expect(note).toHaveBeenCalledWith('eu_1', { action: 'kick', targetId: id });
+    expect(cancelEcho).toHaveBeenCalledOnce();
+    expect(cancelNote).toHaveBeenCalledOnce();
+    await app.stop();
+  });
+
   it('connects the registered Discord ban command to the shared policy before sending', async () => {
     const { app, config } = setup();
     await app.start();
@@ -536,6 +573,37 @@ describe('production composition with external I/O stubbed', () => {
     );
     expect(send).not.toHaveBeenCalled();
     expect(reply).toHaveBeenLastCalledWith({ content: 'Limit reached', components: [] });
+  });
+  it('serves /lookupplayer from the runtime PlayFab service and clears it on shutdown', async () => {
+    const { app, config } = setup();
+    await app.start();
+    const runtime = app.services!;
+    const lookupPlayer = vi.spyOn(runtime.playfab, 'lookupPlayer').mockResolvedValue(null);
+    const reply = vi.fn().mockResolvedValue(undefined);
+    const role = '100000000000000009';
+    const ctx = {
+      config: {
+        ...config,
+        discord: {
+          ...config.discord,
+          roles: [{ name: 'Owner', ids: [role], commands: ['*'], receiveMentions: false }],
+        },
+      },
+      logger,
+      reply,
+      interaction: {
+        user: { id: '100000000000000003' },
+        member: { roles: [role] },
+        options: { getString: (name: string) => (name === 'player' ? 'AABBCCDDEEFF0011' : null) },
+      },
+    } as unknown as CommandContext;
+    await runtime.discord.registry.get('lookupplayer')!.execute(ctx);
+    expect(lookupPlayer).toHaveBeenCalledWith('AABBCCDDEEFF0011');
+    expect(reply).toHaveBeenLastCalledWith('Player not found in PlayFab.');
+    await app.stop();
+    await commandHooks.lookupPlayerCommand.execute(ctx);
+    expect(reply).toHaveBeenLastCalledWith('Player lookup is not available.');
+    expect(lookupPlayer).toHaveBeenCalledOnce();
   });
   it('routes joins and leaves to the configured activity and wanted channels', async () => {
     const history = vi
