@@ -59,7 +59,7 @@ import {
   createGuardedEchoRegistrar,
   formatAdminGuardAlert,
 } from './features/adminguard/index.js';
-import { AdminService, isAdminCommandSuccessResponse } from './features/admins/index.js';
+import { AdminService, isAdminCommandRejectedResponse } from './features/admins/index.js';
 import { createPolicyNotifications } from './policy-notifications.js';
 import { ChatRelay } from './features/chatlog/index.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
@@ -272,14 +272,13 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
         const action = mutation[1]!.toLowerCase() === 'addadmin' ? 'add' : 'remove';
         const adminId = mutation[2]!.toUpperCase();
         const cancel = guard.authorizeAdminChange(serverId, { action, adminId });
-        try {
-          const response = await manager.send(serverId, command);
-          if (!isAdminCommandSuccessResponse(action, response, adminId)) cancel();
-          return response;
-        } catch (error) {
-          cancel();
-          throw error;
-        }
+        // Withdraw the approval only when the game explicitly rejected the command. A thrown
+        // send (timeout, dropped socket) or an empty/unrecognized reply leaves the outcome
+        // unknown: the change may have applied, and cancelling would make AdminGuard treat
+        // it as unauthorized and roll it back (#184). An unused approval expires on its TTL.
+        const response = await manager.send(serverId, command);
+        if (isAdminCommandRejectedResponse(response)) cancel();
+        return response;
       },
       getServer: manager.getServer.bind(manager),
       getAllServers: manager.getAllServers.bind(manager),

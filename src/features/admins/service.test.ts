@@ -2,7 +2,11 @@ import type { Logger } from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createPlayerLinkService } from '../identity/index.js';
 import { createInMemoryPlayerLinkStore } from '../identity/fixtures/in-memory-store.js';
-import { AdminService, isAdminCommandSuccessResponse } from './index.js';
+import {
+  AdminService,
+  isAdminCommandRejectedResponse,
+  isAdminCommandSuccessResponse,
+} from './index.js';
 import {
   createInMemoryAdminActivityStore,
   createInMemoryAdminRosterStore,
@@ -507,6 +511,18 @@ describe('isAdminCommandSuccessResponse', () => {
     expect(isAdminCommandSuccessResponse('add', 'Unknown command', PLAYFAB)).toBe(false);
     expect(isAdminCommandSuccessResponse('remove', 'Invalid admin', PLAYFAB)).toBe(false);
     expect(isAdminCommandSuccessResponse('add', 'Added admin failed', PLAYFAB)).toBe(false);
+  });
+});
+
+describe('isAdminCommandRejectedResponse', () => {
+  it('reports only explicit game rejections, not unknown outcomes', () => {
+    expect(isAdminCommandRejectedResponse('permission denied')).toBe(true);
+    expect(isAdminCommandRejectedResponse('Unknown command')).toBe(true);
+    expect(isAdminCommandRejectedResponse('Invalid admin\0')).toBe(true);
+    expect(isAdminCommandRejectedResponse('')).toBe(false);
+    expect(isAdminCommandRejectedResponse(' \0')).toBe(false);
+    expect(isAdminCommandRejectedResponse('Processing')).toBe(false);
+    expect(isAdminCommandRejectedResponse('OK')).toBe(false);
   });
 });
 
