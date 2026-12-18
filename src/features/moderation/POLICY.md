@@ -222,7 +222,7 @@ resolution is logged; `applied`, `exhausted`, `refused`, `uncertain` and `expire
 throws at start without one). A notification lost to a crash right after resolution is not
 resent.
 
-Composition (not wired in `src/bootstrap.ts` yet; that goes through the bootstrap queue): call
+Composition (`src/bootstrap.ts`): call
 `store.initialize()`, pass the store as `retryQueue` to the one `GlobalPunishmentService`, start
 the worker with that service, the `ServerManager`, `config` and a `notify` that posts to the
 punishments channel, and `await worker.stop()` on shutdown before the manager stops.

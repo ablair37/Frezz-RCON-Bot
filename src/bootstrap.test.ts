@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/unbound-method -- Methods are inspected as spies, never invoked unbound. */
+import { EventEmitter } from 'node:events';
 import { Client, type Interaction, type ModalBuilder } from 'discord.js';
 import mongoose from 'mongoose';
 import { pino } from 'pino';
@@ -34,8 +35,19 @@ import {
   MongoEscalationStore,
   type EscalationRequest,
 } from './features/moderation/escalation-store.js';
-import { MongoModerationStore, PunishmentService } from './features/moderation/index.js';
+import {
+  GlobalPunishmentService,
+  MongoActivePunishmentLookup,
+  MongoGlobalRetryStore,
+  MongoModerationStore,
+  PunishmentService,
+  type ClaimedRetryEntry,
+  type GlobalResult,
+} from './features/moderation/index.js';
 import * as moderationServices from './features/moderation/index.js';
+import { destinationState } from './features/moderation/destination-state.js';
+import { PunishmentModel } from './db/models/index.js';
+import type { AppConfig } from './config/index.js';
 import type { CommandContext } from './discord/commands/types.js';
 import { InGameCommandRouter } from './ingame/router.js';
 import { createServer, type AddressInfo, type Socket } from 'node:net';
@@ -68,6 +80,10 @@ function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) =
   vi.spyOn(MongoAnnouncementStore.prototype, 'getAll').mockResolvedValue(new Map());
   vi.spyOn(MongoAnnouncementStore.prototype, 'getRotationPositions').mockResolvedValue(new Map());
   vi.spyOn(MongoAnnouncementStore.prototype, 'saveRotationPosition').mockResolvedValue();
+  vi.spyOn(MongoGlobalRetryStore.prototype, 'initialize').mockResolvedValue();
+  vi.spyOn(MongoGlobalRetryStore.prototype, 'claimExpired').mockResolvedValue(null);
+  vi.spyOn(MongoGlobalRetryStore.prototype, 'claimDue').mockResolvedValue(null);
+  vi.spyOn(MongoGlobalRetryStore.prototype, 'makeDue').mockResolvedValue();
   const config = parseConfig(
     {
       discord: { guildId: '100000000000000001' },
@@ -1752,6 +1768,7 @@ describe('production composition with external I/O stubbed', () => {
     runtime.manager.emit('punishment', { serverId: 'eu_1', serverName: 'EU 1', event });
     expect(runtime.punishments.handlePunishmentBroadcast).toHaveBeenCalledWith('eu_1', event, {
       serverName: 'EU 1',
+      idempotencyKey: expect.any(String) as unknown,
     });
     await Promise.all([app.stop(), app.stop()]);
     expect(order).toEqual([
@@ -2159,6 +2176,236 @@ describe('ban appeals startup', () => {
     release('Decision completed');
     await decision;
   });
+
+  describe('global ban approval through the shared global unban path (#117 slice c)', () => {
+    const ok = () => Promise.resolve('Command processed successfully');
+    /** Starts the runtime with a GLOBAL ban appeal; eu_2's reply (or offline state) varies. */
+    async function startGlobal(eu2: () => Promise<string>, eu2Connected = true) {
+      stubGlobalStorage();
+      const createCheck = moderationServices.createPunishmentPolicyCheck;
+      const checkLimits = vi.fn<ReturnType<typeof createCheck>>();
+      vi.spyOn(moderationServices, 'createPunishmentPolicyCheck').mockImplementation((policy) => {
+        checkLimits.mockImplementation(createCheck(policy));
+        return checkLimits;
+      });
+      const { app, config, patch } = configure();
+      config.discord.roles = [
+        {
+          name: 'Appeals',
+          ids: [role],
+          commands: ['appeals', 'globalunban'],
+          receiveMentions: false,
+        },
+      ];
+      config.servers.push({ ...config.servers[0]!, id: 'eu_2', name: 'EU 2' });
+      const date = new Date();
+      let saved: Appeal = {
+        id,
+        banId,
+        banServerId: 'GLOBAL',
+        banType: 'globalban',
+        banDate: date,
+        playFabId: playerId,
+        playerName: 'Player',
+        openerId: opener,
+        openerName: 'Player',
+        openerLinked: false,
+        reason: 'Please review',
+        status: 'open',
+        active: true,
+        date,
+        ticket,
+        history: [],
+      };
+      const store = MongoAppealStore.prototype;
+      vi.spyOn(store, 'get').mockImplementation(() => Promise.resolve(saved));
+      vi.spyOn(store, 'transition').mockImplementation((_id, from, changes, entry) => {
+        if (saved.status !== from) return Promise.resolve(null);
+        saved = { ...saved, ...changes, history: [...saved.history, entry] };
+        return Promise.resolve(saved);
+      });
+      const ban = {
+        id: banId,
+        type: 'globalban' as const,
+        playFabId: playerId,
+        playerName: 'Player',
+        platformIds: [],
+        serverId: 'GLOBAL',
+        durationMinutes: 0,
+        date,
+        admin: { source: 'console' as const, name: 'Console' },
+      };
+      const latestAction = vi.spyOn(store, 'latestAction').mockResolvedValue(ban);
+      vi.spyOn(defaultAdminIdentityService, 'resolveIdentity').mockResolvedValue(null);
+      const enqueue = vi.spyOn(MongoGlobalRetryStore.prototype, 'enqueue').mockResolvedValue();
+      await app.start();
+      const { manager, punishments, playfab } = app.services!;
+      const state = manager.getServerState('eu_1')!;
+      vi.spyOn(manager, 'getServerState').mockImplementation((serverId) => ({
+        ...state,
+        serverId,
+        connected: serverId !== 'eu_2' || eu2Connected,
+      }));
+      // Like the real manager, a reply only follows the socket write.
+      const send = vi.spyOn(manager, 'send').mockImplementation((serverId, _command, options) => {
+        options?.onDispatched?.();
+        return serverId === 'eu_2' ? eu2() : ok();
+      });
+      const echo = vi.spyOn(punishments, 'registerExpectedEcho');
+      vi.spyOn(playfab, 'lookupPlayer').mockResolvedValue(null);
+      const record = vi
+        .spyOn(MongoModerationStore.prototype, 'persistPunishment')
+        .mockImplementation((input) =>
+          Promise.resolve({ inserted: true, punishment: { ...input, id: 'global-row' } }),
+        );
+      vi.spyOn(MongoModerationStore.prototype, 'recordAdminAction').mockResolvedValue();
+      vi.spyOn(MongoModerationStore.prototype, 'claimReport').mockResolvedValue(false);
+      const approve = () =>
+        handler()({
+          ...button('xapl:yes:' + id),
+          channelId: ticket.channelId,
+          deferred: true,
+        } as unknown as Interaction);
+      return {
+        approve,
+        service: app.services!.globalPunishments,
+        appeal: () => saved,
+        ban,
+        latestAction,
+        enqueue,
+        send,
+        checkLimits,
+        echo,
+        record,
+        patch,
+      };
+    }
+
+    it.each([
+      {
+        name: 'approves once every server confirms',
+        eu2: ok,
+        connected: true,
+        status: 'approved',
+        outcome: 'eu_1, eu_2',
+        sent: ['eu_1', 'eu_2'],
+      },
+      {
+        name: 'keeps a partial outcome unknown when one server refuses',
+        eu2: () => Promise.resolve('Command not processed'),
+        connected: true,
+        status: 'unknown',
+        outcome: 'not confirmed: eu_2)',
+        sent: ['eu_1', 'eu_2'],
+      },
+      {
+        name: 'keeps an uncertain send unknown when its reply is lost after dispatch',
+        eu2: () => Promise.reject(new Error('connection closed')),
+        connected: true,
+        status: 'unknown',
+        outcome: 'not confirmed: eu_2)',
+        sent: ['eu_1', 'eu_2'],
+      },
+      {
+        name: 'keeps a partly queued unban unknown until the queued server takes it',
+        eu2: ok,
+        connected: false,
+        status: 'unknown',
+        outcome: 'not confirmed: eu_2; 1 queued for redelivery',
+        sent: ['eu_1'],
+      },
+    ])('$name', async ({ eu2, connected, status, outcome, sent }) => {
+      const run = await startGlobal(eu2, connected);
+      await run.approve();
+      expect(run.appeal().status).toBe(status);
+      expect(run.appeal().outcome).toContain(outcome);
+      expect(run.send.mock.calls.map(([serverId, command]) => [serverId, command]).sort()).toEqual(
+        sent.map((serverId) => [serverId, 'unban ' + playerId]),
+      );
+      expect(run.enqueue).toHaveBeenCalledTimes(connected ? 0 : 1);
+      expect(run.checkLimits).toHaveBeenCalledWith(
+        expect.objectContaining({ type: 'globalunban', serverId: 'GLOBAL', idempotencyKey: id }),
+      );
+      expect(run.echo).toHaveBeenCalledWith(
+        expect.objectContaining({
+          serverId: 'eu_1',
+          type: 'globalunban',
+          admin: { source: 'console', name: 'Verified RCON' },
+        }),
+      );
+      expect(run.record).toHaveBeenCalledOnce();
+      expect(run.record).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'globalunban',
+          serverId: 'GLOBAL',
+          idempotencyKey: id,
+          admin: { source: 'discord', discordId: reviewer, name: 'Reviewer' },
+        }),
+      );
+      expect(run.patch).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the appeal open without sending when the ban cannot be re-read before dispatch', async () => {
+      const run = await startGlobal(ok);
+      // The service's own ban check reads it; the adapter's pre-dispatch re-read fails.
+      run.latestAction
+        .mockResolvedValueOnce(run.ban)
+        .mockRejectedValueOnce(new Error('MongoServerSelectionError'));
+      await run.approve();
+      expect(run.latestAction).toHaveBeenCalledTimes(2);
+      expect(run.appeal().status).toBe('open');
+      expect(run.appeal().outcome).toBe('Could not verify the global ban; no unban was sent.');
+      expect(run.send).not.toHaveBeenCalled();
+      expect(run.record).not.toHaveBeenCalled();
+    });
+
+    it('refuses the unban, sending nothing, when a global ban queued ahead of it replaces the appealed ban', async () => {
+      const run = await startGlobal(ok);
+      const apply = vi.spyOn(run.service, 'apply');
+      // The store sees the new GLOBAL row once the queued /globalban records it.
+      const newBan = { ...run.ban, id: 'new-ban-row' };
+      run.latestAction.mockImplementation(() =>
+        Promise.resolve(
+          run.record.mock.calls.some(([input]) => input.type === 'globalban') ? newBan : run.ban,
+        ),
+      );
+      let release!: () => void;
+      const held = new Promise<string>((resolve) => {
+        release = () => resolve('Command processed successfully');
+      });
+      run.send.mockImplementation((_serverId, command, options) => {
+        options?.onDispatched?.();
+        return command.startsWith('ban ') ? held : ok();
+      });
+      const banning = run.service.apply({
+        type: 'globalban',
+        playFabId: playerId,
+        durationMinutes: 0,
+        reason: 'Ban evasion',
+        admin: { source: 'discord', discordId: reviewer, name: 'Reviewer' },
+        idempotencyKey: '33333333-3333-4333-8333-333333333333',
+      });
+      await vi.waitFor(() => expect(run.send).toHaveBeenCalledTimes(2));
+      // The appeal is approved while the ban is still being sent: it queues behind it.
+      const approving = run.approve();
+      await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+      release();
+      await Promise.all([banning, approving]);
+
+      expect(run.send.mock.calls.map(([, command]) => command)).toEqual([
+        `ban ${playerId} 0 Ban evasion`,
+        `ban ${playerId} 0 Ban evasion`,
+      ]);
+      expect(run.echo).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'globalunban' }));
+      expect(run.record.mock.calls.map(([input]) => input.type)).toEqual(['globalban']);
+      // The changed ban is refused before the policy check, so no admission is taken.
+      expect(run.checkLimits).not.toHaveBeenCalled();
+      expect(run.appeal().status).toBe('failed');
+      expect(run.appeal().outcome).toBe(
+        'The global ban changed before dispatch; no unban was sent.',
+      );
+    });
+  });
 });
 
 describe('ban escalation startup', () => {
@@ -2374,5 +2621,446 @@ describe('ban escalation startup', () => {
     expect(base.reply).toHaveBeenLastCalledWith(
       expect.objectContaining({ content: 'Ban escalation is currently unavailable.' }),
     );
+  });
+});
+
+const GLOBAL_PLAYER = 'AABBCCDDEEFF0011';
+
+/** Storage behind the real GlobalPunishmentService; its RCON outcomes stay real. */
+function stubGlobalStorage() {
+  vi.spyOn(destinationState, 'save').mockResolvedValue(undefined);
+  vi.spyOn(destinationState, 'settle').mockResolvedValue(undefined);
+  vi.spyOn(destinationState, 'latestEventAt').mockResolvedValue(null);
+  vi.spyOn(MongoActivePunishmentLookup.prototype, 'activeUntil').mockResolvedValue(null);
+  vi.spyOn(PunishmentModel, 'updateOne').mockReturnValue({
+    exec: () => Promise.resolve({ matchedCount: 1 }),
+  } as never);
+}
+
+/** A slash-command context whose confirmation prompt is clicked "yes" by the same user. */
+function globalCommandContext(config: AppConfig, values: Record<string, string | number>) {
+  const reply = vi.fn().mockResolvedValue(undefined);
+  const user = { id: '100000000000000003', username: 'Admin', globalName: null };
+  const interaction = {
+    id: '900000000000000001',
+    user,
+    options: {
+      getString: (name: string) => (typeof values[name] === 'string' ? values[name] : null),
+      getInteger: (name: string) => (typeof values[name] === 'number' ? values[name] : null),
+    },
+    editReply: (payload: { components?: unknown[] }) => {
+      const rows = JSON.parse(JSON.stringify(payload.components ?? [])) as {
+        components: { custom_id: string }[];
+      }[];
+      const nonce = rows[0]?.components[0]?.custom_id.split(':')[1] ?? '';
+      const collector = Object.assign(new EventEmitter(), {
+        stop: () => {
+          collector.emit('end');
+        },
+      });
+      setImmediate(() =>
+        collector.emit('collect', {
+          customId: `prompt:${nonce}:yes`,
+          user,
+          reply: () => Promise.resolve(),
+          update: () => Promise.resolve(),
+        }),
+      );
+      return Promise.resolve({ createMessageComponentCollector: () => collector });
+    },
+  };
+  const ctx = { config, logger, reply, interaction } as unknown as CommandContext;
+  return { ctx, reply };
+}
+
+describe('global punishments startup (#117 slice c)', () => {
+  const connectedState = (runtime: ReturnType<typeof createRuntimeServices>) => {
+    const state = runtime.manager.getServerState('eu_1')!;
+    vi.spyOn(runtime.manager, 'getServerState').mockImplementation((serverId) => ({
+      ...state,
+      serverId,
+      connected: true,
+    }));
+  };
+
+  function reconnect(runtime: ReturnType<typeof createRuntimeServices>) {
+    runtime.manager.emit('stateChange', {
+      serverId: 'eu_1',
+      serverName: 'EU 1',
+      connected: true,
+      reconnected: true,
+      reason: 'test',
+      state: runtime.manager.getServerState('eu_1')!,
+    });
+  }
+
+  it('connects the /global commands to the shared service, policy and manager and clears them on shutdown', async () => {
+    const { app, config } = setup();
+    await app.start();
+    const runtime = app.services!;
+    const authorize = vi
+      .spyOn(runtime.policy, 'authorize')
+      .mockResolvedValue({ allowed: false, message: 'Limit reached', barriers: [] });
+    const send = vi.spyOn(runtime.manager, 'send');
+    vi.spyOn(runtime.manager, 'getOnlinePlayers').mockReturnValue([
+      { playFabId: GLOBAL_PLAYER, name: 'Bob', ping: null, team: null, joinedAt: new Date() },
+    ]);
+    const ban = globalCommandContext(config, { player: 'Bob', duration: 60 });
+    await runtime.discord.registry.get('globalban')!.execute(ban.ctx);
+    expect(authorize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'globalban',
+        playFabId: GLOBAL_PLAYER,
+        durationMinutes: 60,
+        serverIds: ['eu_1'],
+      }),
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(ban.reply).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        content: 'Blocked by the moderation policy, so nothing was sent: Limit reached',
+      }),
+    );
+
+    const result: GlobalResult = {
+      kind: 'global',
+      type: 'globalunban',
+      playFabId: GLOBAL_PLAYER,
+      results: [{ serverId: 'eu_1', serverName: 'EU 1', outcome: 'ok' }],
+      succeeded: 1,
+      failed: 0,
+      uncertain: 0,
+      skipped: 0,
+      recorded: true,
+    };
+    const apply = vi.spyOn(GlobalPunishmentService.prototype, 'apply').mockResolvedValue(result);
+    const unban = globalCommandContext(config, { player: 'Bob' });
+    await runtime.discord.registry.get('globalunban')!.execute(unban.ctx);
+    expect(apply).toHaveBeenCalledOnce();
+    expect(apply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'globalunban',
+        playFabId: GLOBAL_PLAYER,
+        admin: { source: 'discord', discordId: '100000000000000003', name: 'Admin' },
+      }),
+    );
+    expect(apply.mock.contexts[0]).toBe(runtime.globalPunishments);
+    expect(unban.reply).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining('Done on every server.') as unknown,
+      }),
+    );
+
+    await app.stop();
+    const after = globalCommandContext(config, { player: GLOBAL_PLAYER });
+    await commandHooks.globalUnbanCommand.execute(after.ctx);
+    expect(after.reply).toHaveBeenLastCalledWith(commandHooks.GLOBAL_MESSAGES.notConfigured);
+    expect(apply).toHaveBeenCalledOnce();
+  });
+
+  describe('syncServerPunishments', () => {
+    function syncSetup(sync: boolean) {
+      stubGlobalStorage();
+      const fixture = setup((runtime) => {
+        vi.mocked(runtime.punishments.handlePunishmentBroadcast).mockRestore();
+        connectedState(runtime);
+        vi.spyOn(runtime.manager, 'send').mockImplementation((_serverId, _command, options) => {
+          options?.onDispatched?.();
+          return Promise.resolve('Command processed successfully');
+        });
+        vi.spyOn(runtime.playfab, 'lookupPlayer').mockResolvedValue(null);
+      });
+      const source = fixture.config.servers[0]!;
+      source.rcon.punishmentActor = { name: 'Verified RCON' };
+      fixture.config.servers.push({ ...source, id: 'eu_2', name: 'EU 2' });
+      fixture.config.syncServerPunishments = sync;
+      const keys = new Set<string>();
+      const persist = vi
+        .spyOn(MongoModerationStore.prototype, 'persistPunishment')
+        .mockImplementation((input) => {
+          // The punishment collection's unique idempotency key.
+          const inserted = !keys.has(input.idempotencyKey);
+          keys.add(input.idempotencyKey);
+          return Promise.resolve({ inserted, punishment: { ...input, id: 'row' } });
+        });
+      vi.spyOn(MongoModerationStore.prototype, 'recordAdminAction').mockResolvedValue();
+      vi.spyOn(MongoModerationStore.prototype, 'claimReport').mockResolvedValue(false);
+      vi.spyOn(defaultAdminIdentityService, 'resolveIdentity').mockResolvedValue(null);
+      return { ...fixture, persist };
+    }
+    const event = {
+      type: 'punishment' as const,
+      action: 'ban' as const,
+      adminId: '1122334455667788',
+      adminName: 'Mod',
+      targetId: GLOBAL_PLAYER,
+      targetName: 'Bob',
+      durationMinutes: 60,
+      reason: 'griefing',
+      raw: 'test',
+    };
+
+    it('copies an in-game admin ban once, and a re-delivered broadcast is recorded and synced once', async () => {
+      const { app, persist } = syncSetup(true);
+      await app.start();
+      const runtime = app.services!;
+      const authorize = vi
+        .spyOn(runtime.policy, 'authorize')
+        .mockImplementation((request) =>
+          Promise.resolve({ allowed: true, admission: { id: request.idempotencyKey } } as never),
+        );
+      const handle = vi.spyOn(runtime.punishments, 'handlePunishmentBroadcast');
+      const echo = vi.spyOn(runtime.punishments, 'registerExpectedEcho');
+      const broadcast = { serverId: 'eu_1', serverName: 'EU 1', event };
+      runtime.manager.emit('punishment', broadcast);
+      await runtime.drain();
+      runtime.manager.emit('punishment', broadcast);
+      await runtime.drain();
+
+      expect(handle).toHaveBeenCalledTimes(2);
+      const key = handle.mock.calls[0]![2]!.idempotencyKey!;
+      expect(key).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      expect(handle.mock.calls[1]![2]).toEqual({ serverName: 'EU 1', idempotencyKey: key });
+      expect(persist.mock.calls.map(([input]) => input.idempotencyKey)).toEqual([key, key]);
+      expect(
+        vi.mocked(runtime.manager.send).mock.calls.map(([id, command]) => [id, command]),
+      ).toEqual([['eu_2', `ban ${GLOBAL_PLAYER} 60 griefing`]]);
+      // The copy's own broadcast on eu_2 is the bot's: matched as the verified actor, not copied back.
+      expect(echo).toHaveBeenCalledWith(
+        expect.objectContaining({
+          serverId: 'eu_2',
+          type: 'globalban',
+          admin: { source: 'console', name: 'Verified RCON' },
+        }),
+      );
+      expect(authorize).toHaveBeenCalledOnce();
+      expect(authorize).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'globalban',
+          serverIds: ['eu_1', 'eu_2'],
+          playFabId: GLOBAL_PLAYER,
+          durationMinutes: 60,
+          idempotencyKey: key,
+          actor: { source: 'ingame', playFabId: '1122334455667788', name: 'Mod' },
+        }),
+      );
+
+      // A distinct broadcast with the same text is a new punishment with its own key.
+      runtime.manager.emit('punishment', { ...broadcast, event: { ...event } });
+      await runtime.drain();
+      expect(persist).toHaveBeenCalledTimes(3);
+      expect(persist.mock.calls[2]![0].idempotencyKey).not.toBe(key);
+    });
+
+    it('records the broadcast but copies nothing and admits nothing while it is off', async () => {
+      const { app, persist } = syncSetup(false);
+      const sync = vi.spyOn(GlobalPunishmentService.prototype, 'syncFromServer');
+      await app.start();
+      const runtime = app.services!;
+      const authorize = vi.spyOn(runtime.policy, 'authorize');
+      runtime.manager.emit('punishment', { serverId: 'eu_1', serverName: 'EU 1', event });
+      await runtime.drain();
+      expect(persist).toHaveBeenCalledOnce();
+      expect(sync).not.toHaveBeenCalled();
+      expect(authorize).not.toHaveBeenCalled();
+      expect(runtime.manager.send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('redelivery queue (#183)', () => {
+    const entry: ClaimedRetryEntry = {
+      operationId: '22222222-2222-4222-8222-222222222222',
+      serverId: 'eu_1',
+      origin: 'global',
+      type: 'globalban',
+      action: 'ban',
+      kind: 'ban',
+      playFabId: GLOBAL_PLAYER,
+      playerName: 'Bob',
+      durationMinutes: 60,
+      reason: '',
+      admin: { source: 'discord', discordId: '100000000000000003', name: 'Admin' },
+      eventAt: new Date(),
+      recordDate: new Date(),
+      status: 'pending',
+      attempts: 0,
+      nextAttemptAt: new Date(),
+      expiresAt: new Date(Date.now() + 3_600_000),
+      purgeAt: new Date(Date.now() + 7_200_000),
+      leaseId: 'lease',
+    };
+
+    it('builds its index before login, starts after RCON and posts dead letters to the punishments channel', async () => {
+      const send = vi.fn().mockResolvedValue(undefined);
+      const fetch = vi.fn().mockResolvedValue({ isSendable: () => true, send });
+      const { app, config, discordStart } = setup((runtime) => {
+        connectedState(runtime);
+        vi.spyOn(runtime.discord.client.channels, 'fetch').mockImplementation(fetch);
+      });
+      config.servers[0]!.logChannels.punishments = '100000000000000040';
+      const store = MongoGlobalRetryStore.prototype;
+      vi.mocked(store.claimDue).mockResolvedValueOnce(entry);
+      const resolve = vi.spyOn(store, 'resolve').mockResolvedValue(true);
+      const redeliver = vi
+        .spyOn(GlobalPunishmentService.prototype, 'redeliver')
+        .mockResolvedValue({ status: 'refused', detail: 'Command not processed' });
+      await app.start();
+      const runtime = app.services!;
+      expect(store.initialize).toHaveBeenCalledBefore(discordStart);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      expect(vi.mocked(store.claimExpired).mock.invocationCallOrder[0]).toBeGreaterThan(
+        vi.mocked(runtime.manager.start).mock.invocationCallOrder[0]!,
+      );
+      expect(redeliver).toHaveBeenCalledWith(entry);
+      expect(redeliver.mock.contexts[0]).toBe(runtime.globalPunishments);
+      expect(resolve).toHaveBeenCalledWith(
+        entry,
+        expect.objectContaining({ resolution: 'refused' }),
+      );
+      expect(fetch).toHaveBeenCalledWith('100000000000000040');
+      expect(send).toHaveBeenCalledWith({
+        content:
+          'EU 1 rejected the queued global ban of Bob (AABBCCDDEEFF0011) (Command not processed). It will not be retried.',
+        allowedMentions: { parse: [] },
+      });
+    });
+
+    it('logs a dead letter it cannot post when the server has no punishments channel, and warns at startup', async () => {
+      const fetch = vi.fn();
+      const { app } = setup((runtime) => {
+        connectedState(runtime);
+        vi.spyOn(runtime.discord.client.channels, 'fetch').mockImplementation(fetch);
+      });
+      const store = MongoGlobalRetryStore.prototype;
+      vi.mocked(store.claimDue).mockResolvedValueOnce(entry);
+      vi.spyOn(store, 'resolve').mockResolvedValue(true);
+      vi.spyOn(GlobalPunishmentService.prototype, 'redeliver').mockResolvedValue({
+        status: 'refused',
+        detail: 'Command not processed',
+      });
+      const error = vi.spyOn(logger, 'error');
+      const warn = vi.spyOn(logger, 'warn');
+      await app.start();
+      expect(warn).toHaveBeenCalledWith(
+        { event: 'global_retry_no_punishments_channel', serverId: 'eu_1' },
+        expect.any(String),
+      );
+      await vi.waitFor(() =>
+        expect(error).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: 'global_retry_notify_failed',
+            operationId: entry.operationId,
+            err: expect.objectContaining({
+              message: 'No punishments channel is configured for eu_1',
+            }) as unknown,
+          }),
+          'Could not send the retry notification',
+        ),
+      );
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('does not start once command intake has stopped', async () => {
+      const { deps, config } = setup();
+      const runtime = deps.createServices(config, logger);
+      const listeners = runtime.manager.listenerCount('stateChange');
+      runtime.stopCommandIntake();
+      runtime.startGlobalRetry();
+      expect(runtime.manager.listenerCount('stateChange')).toBe(listeners);
+      await nextTurn();
+      expect(MongoGlobalRetryStore.prototype.claimExpired).not.toHaveBeenCalled();
+      await runtime.discord.stop();
+    });
+
+    it('waits for late global outcome reconciliation in drain and drainReports', async () => {
+      const { app } = setup();
+      await app.start();
+      const runtime = app.services!;
+      for (const drain of [() => runtime.drain(), () => runtime.drainReports()]) {
+        let release: (() => void) | undefined;
+        vi.spyOn(runtime.globalPunishments, 'flush').mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              release = resolve;
+            }),
+        );
+        let done = false;
+        const draining = drain().then(() => {
+          done = true;
+        });
+        await vi.waitFor(() => expect(release).toBeDefined());
+        await nextTurn();
+        expect(done).toBe(false);
+        release!();
+        await draining;
+      }
+    });
+
+    it('stops with command intake and lets a running sweep finish before RCON closes', async () => {
+      const { app } = setup(connectedState);
+      await app.start();
+      const runtime = app.services!;
+      let release!: () => void;
+      const makeDue = vi.mocked(MongoGlobalRetryStore.prototype.makeDue).mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      );
+      reconnect(runtime);
+      await vi.waitFor(() => expect(makeDue).toHaveBeenCalledWith('eu_1', expect.any(Date)));
+      const claims = vi.mocked(MongoGlobalRetryStore.prototype.claimDue).mock.calls.length;
+      const stopping = app.stop();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(runtime.manager.stop).not.toHaveBeenCalled();
+      release();
+      await stopping;
+      expect(runtime.manager.stop).toHaveBeenCalledOnce();
+      // The stopped worker neither finishes the held sweep's claims nor reacts to a reconnect.
+      expect(MongoGlobalRetryStore.prototype.claimDue).toHaveBeenCalledTimes(claims);
+      reconnect(runtime);
+      expect(makeDue).toHaveBeenCalledOnce();
+      expect(runtime.manager.listenerCount('stateChange')).toBe(0);
+    });
+
+    it('fails startup before Discord login when its index cannot be built', async () => {
+      const { app, deps, discordStart, config } = setup();
+      vi.mocked(MongoGlobalRetryStore.prototype.initialize).mockRejectedValue(
+        new Error('retry index failed'),
+      );
+      await expect(app.start()).rejects.toThrow('retry index failed');
+      expect(discordStart).not.toHaveBeenCalled();
+      expect(app.services!.manager.start).not.toHaveBeenCalled();
+      expect(deps.disconnect).toHaveBeenCalledOnce();
+      const after = globalCommandContext(config, { player: GLOBAL_PLAYER });
+      await commandHooks.globalUnbanCommand.execute(after.ctx);
+      expect(after.reply).toHaveBeenLastCalledWith(commandHooks.GLOBAL_MESSAGES.notConfigured);
+    });
+
+    it('is neither built nor started when disabled, and commands still run without queueing', async () => {
+      stubGlobalStorage();
+      const { app, config } = setup((runtime) => {
+        vi.spyOn(runtime.manager, 'send');
+      });
+      config.globalPunishments.retryQueue.enabled = false;
+      config.servers[0]!.rcon.punishmentActor = { name: 'Verified RCON' };
+      const store = MongoGlobalRetryStore.prototype;
+      const enqueue = vi.spyOn(store, 'enqueue');
+      await app.start();
+      const runtime = app.services!;
+      reconnect(runtime);
+      // eu_1 never connected (RCON start is stubbed): the unban is skipped, not queued.
+      const unban = globalCommandContext(config, { player: GLOBAL_PLAYER });
+      await runtime.discord.registry.get('globalunban')!.execute(unban.ctx);
+      expect(unban.reply).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          content: expect.stringContaining('Not applied: every server was skipped.') as unknown,
+        }),
+      );
+      expect(runtime.manager.send).not.toHaveBeenCalled();
+      for (const method of [store.initialize, store.claimExpired, store.claimDue, store.makeDue])
+        expect(method).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
   });
 });

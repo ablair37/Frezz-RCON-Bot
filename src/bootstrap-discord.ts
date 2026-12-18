@@ -1,9 +1,11 @@
 import type { Client, MessageCreateOptions } from 'discord.js';
 import type { AppConfig } from './config/index.js';
 import {
+  formatRetryNotice,
   isPermanentBan,
   type DiscordReportPayload,
   type PersistedPunishment,
+  type RetryNotice,
 } from './features/moderation/index.js';
 
 /** Reuse only this bot's webhooks; failed lookups are never cached. */
@@ -48,6 +50,24 @@ export async function sendChannelMessage(
   if (!channel?.isSendable()) throw new Error('Configured Discord channel is not sendable');
   await channel.send({ ...payload, allowedMentions: payload.allowedMentions ?? { parse: [] } });
   return true;
+}
+
+/**
+ * The redelivery worker's required `notify`: a resolved queued destination is posted to that
+ * server's punishments channel. Without one the notice cannot reach staff, so it throws and the
+ * worker logs the failure.
+ */
+export function createGlobalRetryNotifier(config: AppConfig, client: Client) {
+  return async (notice: RetryNotice): Promise<void> => {
+    const channelId = config.servers.find((server) => server.id === notice.entry.serverId)
+      ?.logChannels.punishments;
+    if (!channelId)
+      throw new Error(`No punishments channel is configured for ${notice.entry.serverId}`);
+    await sendChannelMessage(client, channelId, {
+      content: formatRetryNotice(notice).slice(0, 2000),
+      allowedMentions: { parse: [] },
+    });
+  };
 }
 
 export function createPunishmentReportSink(config: AppConfig, client: Client) {
