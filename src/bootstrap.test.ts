@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { Client, type Interaction, type ModalBuilder } from 'discord.js';
 import mongoose from 'mongoose';
 import { pino } from 'pino';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createApplication,
   createRuntimeServices,
@@ -1184,6 +1184,11 @@ describe('production composition with external I/O stubbed', () => {
   describe('admin activity events during startup recovery (#125)', () => {
     const onlineId = '1122334455667788';
     const offlineId = 'AABBCCDDEEFF0011';
+    // Recovery splits rows at UTC midnight, so these cases must not depend on the real clock (#195).
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+    });
 
     function openRow(playFabId: string, startedAt: Date) {
       return {
@@ -1320,7 +1325,12 @@ describe('production composition with external I/O stubbed', () => {
       return rows;
     }
 
-    it('closes a recovered session when its server disconnects mid-recovery', async () => {
+    it.each([
+      ['at midday', '2026-12-18T12:00:00Z'],
+      // The session started at 23:59:16, so recovery splits it at midnight (#195).
+      ['16 s after UTC midnight', '2026-12-18T00:00:16Z'],
+    ])('closes a recovered session when its server disconnects mid-recovery %s', async (_, now) => {
+      vi.setSystemTime(new Date(now));
       const startedAt = new Date(Date.now() - 60_000);
       const { app, store, disconnectedAt } = setupRecovery(
         // The online admin is recovered first; closing the stale row gives the disconnect a window.
@@ -1331,8 +1341,9 @@ describe('production composition with external I/O stubbed', () => {
       const tracker = app.services!.admins.activity;
       expect(tracker.getActiveSessions()).toEqual([]);
       expect(await store.findOpenActivity()).toEqual([]);
-      const rows = await store.findActivityInRange('0000-00-00', '9999-99-99', 'eu_1');
-      expect(rows.find((row) => row.playFabId === onlineId)?.endedAt).toEqual(disconnectedAt);
+      const rows = await expectNoOverlap(store);
+      expect(rows[0]!.startedAt).toEqual(startedAt);
+      expect(rows.at(-1)!.endedAt).toEqual(disconnectedAt);
     });
 
     it('closes a recovered session when the admin logs out mid-recovery', async () => {
