@@ -56,6 +56,54 @@ describe('CommandRegistry', () => {
     expect(kick.data.contexts).toBeUndefined();
   });
 
+  it('registers required options before optional ones, keeping each group in order', () => {
+    const builder = new SlashCommandBuilder()
+      .setName('admins')
+      .setDescription('admins command')
+      .addIntegerOption((o) => o.setName('pastdays').setDescription('Days'))
+      .addStringOption((o) => o.setName('note').setDescription('Note'));
+    addServerOption(builder);
+    const data = builder.toJSON();
+    const [admins] = new CommandRegistry([
+      { data, serverOption: true, execute: async () => {} },
+    ]).toJSON(servers);
+    expect(admins?.options?.map((o) => o.name)).toEqual(['server', 'pastdays', 'note']);
+    expect(data.options?.map((o) => o.name)).toEqual(['pastdays', 'note', 'server']);
+  });
+
+  it('orders options inside subcommands and subcommand groups', () => {
+    const builder = new SlashCommandBuilder()
+      .setName('cfg')
+      .setDescription('cfg command')
+      .addSubcommand((s) =>
+        s
+          .setName('set')
+          .setDescription('set')
+          .addStringOption((o) => o.setName('value').setDescription('Value'))
+          .addStringOption((o) => o.setName('key').setDescription('Key').setRequired(true)),
+      )
+      .addSubcommandGroup((g) =>
+        g
+          .setName('group')
+          .setDescription('group')
+          .addSubcommand((s) =>
+            s
+              .setName('inner')
+              .setDescription('inner')
+              .addBooleanOption((o) => o.setName('flag').setDescription('Flag'))
+              .addUserOption((o) => o.setName('who').setDescription('Who').setRequired(true)),
+          ),
+      );
+    const [cfg] = new CommandRegistry([{ data: builder.toJSON(), execute: async () => {} }]).toJSON(
+      servers,
+    );
+    type Nested = { name: string; options?: Nested[] };
+    const [set, group] = (cfg?.options ?? []) as Nested[];
+    expect([set?.name, group?.name]).toEqual(['set', 'group']);
+    expect(set?.options?.map((o) => o.name)).toEqual(['key', 'value']);
+    expect(group?.options?.[0]?.options?.map((o) => o.name)).toEqual(['who', 'flag']);
+  });
+
   it('refuses more servers than Discord allows as choices', () => {
     const many = Array.from({ length: 26 }, (_, i) => ({ id: `s${i}`, name: `Server ${i}` }));
     expect(() => new CommandRegistry([command('kick', true)]).toJSON(many)).toThrow(/25/);
@@ -63,6 +111,41 @@ describe('CommandRegistry', () => {
 });
 
 describe('default command registry', () => {
+  type Option = {
+    name: string;
+    type: ApplicationCommandOptionType;
+    required?: boolean;
+    options?: Option[];
+  };
+  /** Paths where a required option follows an optional one (Discord rejects the whole PUT). */
+  function orderViolations(path: string, options: Option[] | undefined): string[] {
+    const found: string[] = [];
+    let sawOptional = false;
+    for (const option of options ?? []) {
+      const nested =
+        option.type === ApplicationCommandOptionType.Subcommand ||
+        option.type === ApplicationCommandOptionType.SubcommandGroup;
+      if (nested) {
+        found.push(...orderViolations(`${path} ${option.name}`, option.options));
+        continue;
+      }
+      if (option.required) {
+        if (sawOptional) found.push(`${path}: ${option.name}`);
+      } else sawOptional = true;
+    }
+    return found;
+  }
+
+  it.each([
+    ['1 server', servers.slice(0, 1)],
+    ['2 servers', servers],
+  ])('registers no required option after an optional one, with %s', (_label, configured) => {
+    const body = new CommandRegistry(commands).toJSON(configured);
+    expect(body.length).toBeGreaterThan(0);
+    const violations = body.flatMap((data) => orderViolations(`/${data.name}`, data.options));
+    expect(violations).toEqual([]);
+  });
+
   it('registers /lookupplayer as restricted with a required player option', () => {
     const command = new CommandRegistry(commands).get('lookupplayer');
     expect(command).toBeDefined();
