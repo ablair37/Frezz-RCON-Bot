@@ -24,6 +24,33 @@ export const AnnouncementModel: Model<AnnouncementDoc> =
   (mongoose.models.Announcement as Model<AnnouncementDoc> | undefined) ??
   mongoose.model<AnnouncementDoc>('Announcement', announcementSchema);
 
+interface AnnouncementRotationDoc {
+  serverId: string;
+  nextIndex: number;
+  updatedAt: Date;
+}
+
+// Separate from `server_announcements`: a document there means "admin-edited list replaces the
+// config.json seed", so a rotation upsert must never create one.
+const announcementRotationSchema = new Schema<AnnouncementRotationDoc>(
+  {
+    serverId: { type: String, required: true, trim: true },
+    nextIndex: { type: Number, required: true, min: 0 },
+    updatedAt: { type: Date, required: true, default: () => new Date() },
+  },
+  { collection: 'server_announcement_rotations', versionKey: false },
+);
+
+announcementRotationSchema.index({ serverId: 1 }, { unique: true });
+
+export const AnnouncementRotationModel: Model<AnnouncementRotationDoc> =
+  (mongoose.models.AnnouncementRotation as Model<AnnouncementRotationDoc> | undefined) ??
+  mongoose.model<AnnouncementRotationDoc>('AnnouncementRotation', announcementRotationSchema);
+
+function isRotationPosition(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
 function cloneRecord(doc: AnnouncementDoc): AnnouncementRecord {
   return {
     serverId: doc.serverId,
@@ -88,11 +115,55 @@ export class MongoAnnouncementStore implements AnnouncementStore {
           ...(updatedBy ? { updatedBy } : {}),
         };
   }
+
+  async getRotationPositions(serverIds: readonly string[]): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    if (serverIds.length === 0) {
+      return out;
+    }
+    const docs = await AnnouncementRotationModel.find(
+      { serverId: { $in: [...serverIds] } },
+      { serverId: 1, nextIndex: 1, _id: 0 },
+    )
+      .lean()
+      .exec();
+    for (const doc of docs) {
+      if (isRotationPosition(doc.nextIndex)) {
+        out.set(doc.serverId, doc.nextIndex);
+      }
+    }
+    return out;
+  }
+
+  async saveRotationPosition(serverId: string, nextIndex: number): Promise<void> {
+    await AnnouncementRotationModel.updateOne(
+      { serverId },
+      { $set: { nextIndex, updatedAt: new Date() } },
+      { upsert: true },
+    ).exec();
+  }
 }
 
 /** In-memory store for deterministic unit tests. */
 export class InMemoryAnnouncementStore implements AnnouncementStore {
   private readonly records = new Map<string, AnnouncementRecord>();
+  private readonly rotationPositions = new Map<string, number>();
+
+  getRotationPositions(serverIds: readonly string[]): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    for (const serverId of serverIds) {
+      const position = this.rotationPositions.get(serverId);
+      if (position !== undefined) {
+        out.set(serverId, position);
+      }
+    }
+    return Promise.resolve(out);
+  }
+
+  saveRotationPosition(serverId: string, nextIndex: number): Promise<void> {
+    this.rotationPositions.set(serverId, nextIndex);
+    return Promise.resolve();
+  }
 
   get(serverId: string): Promise<AnnouncementRecord | null> {
     const existing = this.records.get(serverId);

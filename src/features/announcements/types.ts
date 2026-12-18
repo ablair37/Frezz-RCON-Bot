@@ -51,6 +51,10 @@ export interface AnnouncementStore {
     messages: readonly string[],
     updatedBy?: string,
   ): Promise<AnnouncementRecord>;
+  /** Saved sequential rotation positions (next 0-based index); servers without one are absent. */
+  getRotationPositions(serverIds: readonly string[]): Promise<Map<string, number>>;
+  /** Saves one server's rotation position. Never creates or changes its saved message list. */
+  saveRotationPosition(serverId: string, nextIndex: number): Promise<void>;
 }
 
 /** Minimal `ServerManager` surface required by `AnnouncementService`. */
@@ -74,7 +78,11 @@ export interface AnnouncementServiceOptions {
   store: AnnouncementStore;
   logger?: Logger;
   random?: () => number;
-  /** Minimum ms between `onJoin` welcomes for the same PlayFab ID (default `60_000`; `0` disables). */
+  /**
+   * Minimum ms between `onJoin` welcomes for the same PlayFab ID (default `60_000`; `0` disables).
+   * Kept in memory only: a player who rejoins within this window right after a bot restart can be
+   * welcomed once more.
+   */
   joinCooldownMs?: number;
 }
 

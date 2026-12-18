@@ -78,6 +78,8 @@ afterEach(async () => {
 function setup(configure?: (runtime: ReturnType<typeof createRuntimeServices>) => void) {
   vi.spyOn(MongoWordListStore.prototype, 'list').mockResolvedValue([]);
   vi.spyOn(MongoAnnouncementStore.prototype, 'getAll').mockResolvedValue(new Map());
+  vi.spyOn(MongoAnnouncementStore.prototype, 'getRotationPositions').mockResolvedValue(new Map());
+  vi.spyOn(MongoAnnouncementStore.prototype, 'saveRotationPosition').mockResolvedValue();
   vi.spyOn(MongoGlobalRetryStore.prototype, 'initialize').mockResolvedValue();
   vi.spyOn(MongoGlobalRetryStore.prototype, 'claimExpired').mockResolvedValue(null);
   vi.spyOn(MongoGlobalRetryStore.prototype, 'claimDue').mockResolvedValue(null);
