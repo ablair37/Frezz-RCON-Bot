@@ -856,6 +856,14 @@ describe('review findings on #161 (service)', () => {
     expect(get).toHaveBeenCalledOnce();
   });
 
+  it('[C5] starts no ticket listing when the signal is already aborted', async () => {
+    const h = harness();
+    const controller = new AbortController();
+    controller.abort();
+    expect(await h.service.reconcileTickets(controller.signal)).toBe(0);
+    expect(h.listTickets).not.toHaveBeenCalled();
+  });
+
   it('[C5] reads no appeal row when aborted while listing tickets', async () => {
     const h = harness();
     let release!: (tickets: { channelId: string; appealId: string }[]) => void;

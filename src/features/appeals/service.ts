@@ -664,7 +664,7 @@ export class AppealService {
    * sent before the abort may still land; the next startup checks the remaining tickets.
    */
   async reconcileTickets(signal?: AbortSignal): Promise<number> {
-    if (!this.options.listTickets || !this.options.deleteTicket) return 0;
+    if (!this.options.listTickets || !this.options.deleteTicket || signal?.aborted) return 0;
     let removed = 0;
     const tickets = await appealBound(this.options.listTickets(), 15_000);
     for (const { channelId, appealId } of tickets) {
