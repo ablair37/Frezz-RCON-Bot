@@ -64,8 +64,8 @@ If you plan to test ban appeals (`appeals.enabled: true`), also create these gui
 
 | Channel / category you choose | Top-level config setting | Bot permissions |
 | --- | --- | --- |
-| test-appeals | `appeals.channel` | View Channel, Send Messages, Embed Links, Pin Messages |
-| Test Appeals (category) | `appeals.category` | View Channel, Manage Channels, Manage Roles, Send Messages, Embed Links |
+| test-appeals | `appeals.channel` | View Channel, Send Messages, Embed Links, Read Message History, Pin Messages |
+| Test Appeals (category) | `appeals.category` | View Channel, Manage Channels, Manage Roles, Send Messages, Embed Links, Read Message History |
 
 Create test roles corresponding to `Owner`, `Head Admin`, `Moderator` and optionally
 `EU moderator` in the example. Turn on Discord's Developer Mode to copy the guild, channel,
@@ -131,7 +131,7 @@ for the JSON. Unrecognized keys are rejected, so do not paste the legacy bot's c
 | `discord.roles[].servers` | Optional allowed server IDs. Omit for all servers. |
 | `discord.roles[].receiveMentions` | Whether this role receives configured admin alert pings. |
 | `ingamePrefix` | Prefix for game chat commands, `!` in this guide. |
-| `syncServerPunishments` | Cross-server punishment sync; leave `false` for initial single-server tests (awaits #117 slice c startup wiring). |
+| `syncServerPunishments` | Cross-server punishment sync; leave `false` for initial single-server tests. When `true`, every server needs `rcon.punishmentActor` so the bot's own copies are matched (see [Startup](STARTUP.md)). |
 | `adminListSaving.rollbackAdmins` | Whether AdminGuard rolls back unauthorized additions. Keep `false` initially; test alerts first. |
 | `killstreaks.messages` | Kill count to announcement text; `{player}` inserts the player's name. |
 | `automod.adminsBypass` | Admins bypass the matcher; use a non-admin test player. |
@@ -145,8 +145,8 @@ for the JSON. Unrecognized keys are rejected, so do not paste the legacy bot's c
 | `banLimits.perAdminWindow.maxActions`, `windowMinutes`, `autoLockout`, `alertOnTrip` | Rate limit one human moderator, optionally lock out and notify. |
 | `banLimits.overrides[]` | Match a configured `role`, `discordUserId` and/or `playfabId`, optionally limited to `servers`. All selectors in an entry must match. Remove the dummy PlayFab override unless you deliberately replace it. |
 | Override `bypassBanLimits`, `durationCap`, `permanent`, `perTargetWindow`, `perAdminWindow` | Full or specific bypasses. Head Admin's duration/permanent grants also permit escalation review; keep these roles tightly assigned. |
-| `globalPunishments.perServerTimeoutMs`, `maxConcurrency` | Global action time budget and parallel server count; service/commands (#84/#170) are merged and await #117 slice (c) startup wiring. |
-| `globalPunishments.retryQueue.enabled`, `maxAttempts`, `backoffMs`, `ttlHours` | Durable global redelivery queue settings (#183); awaits #117 slice (c) startup wiring before live dispatch/redelivery runs. |
+| `globalPunishments.perServerTimeoutMs`, `maxConcurrency` | Global action time budget and parallel server count for the one global punishment service behind `/global*`, sync, global-ban appeals and redelivery. |
+| `globalPunishments.retryQueue.enabled`, `maxAttempts`, `backoffMs`, `ttlHours` | Durable global redelivery queue settings (#183); on by default. Servers a command provably never reached are queued and retried; each resolution is posted to that server's `logChannels.punishments`. With `enabled: false` nothing is queued. |
 | `appeals.enabled`, `channel`, `category`, `cooldownHours` | Ban appeals flow (#161/#176). Off by default in the example; set real `channel`/`category` IDs, enable, and grant a staff role `appeals` plus `unban` (or `*`) to test. |
 
 | Per-server key | Meaning / first-run choice |
@@ -168,7 +168,7 @@ for the JSON. Unrecognized keys are rejected, so do not paste the legacy bot's c
 | `status.channel`, `updateIntervalSeconds`, `showPlayerList`, `hideIpPort`, `country` | Status destination and display settings. Example hides address, shows players every 60 seconds, and displays the optional 2-letter ISO `country` flag (`US`, #141). |
 | `mapVote.enabled`, `voteDurationSeconds`, `cooldownSeconds`, `initialDelaySeconds` | Enable voting and set its three timing windows. Wait for the initial delay before testing. |
 | `mapVote.threshold`, `maps` | Fraction of online players needed to start voting; use map names supported by your test server. |
-| `announcements.enabled`, `intervalMinutes`, `order`, `messages`, `onJoin`, `onMatchStart`, `sendWhenEmpty` | Scheduled in-game `say` broadcasts and rotating MOTD (#158/#186). Use a short `intervalMinutes` (e.g. `1`) when testing; once edited via `/announcements`, saved MongoDB messages replace `config.json`'s `messages`. |
+| `announcements.enabled`, `intervalMinutes`, `order`, `messages`, `onJoin`, `onMatchStart`, `sendWhenEmpty` | Scheduled in-game `say` broadcasts and rotating MOTD (#158/#186). Use a short `intervalMinutes` (e.g. `1`) when testing; once edited via `/announcements`, saved MongoDB messages replace `config.json`'s `messages`. Scheduled and `onMatchStart` broadcasts are skipped while 0 players are online unless `sendWhenEmpty` is `true`; the example ships `enabled: true` with sample text, so edit it first. |
 | `serverDown.afterMinutes`, `channel`, `pingRoles` | Delay, destination and optional pings for server-down notifications. |
 | `logChannels` | Channel IDs in the table above. Omit a key to disable that delivery destination. Escalation requires both punishments and escalation channels. |
 | `banLimits` | Overrides selected global human-moderation limits for this server. Unset values inherit. |
@@ -250,16 +250,16 @@ option. Use Discord's option picker for exact argument names and confirmation pr
 | `/profile` | Operator views a tester's one-stop profile (identity/link, recent punishments, warns, AutoMod, playtime and alts). |
 | Discord `/kick` | With verified actor configured, kick the consenting non-admin tester: they disconnect, the command reports confirmed success, and a punishment report is recorded. |
 | Discord `/ban` | Apply a **one-minute** local test ban: joining is blocked and the report is recorded. Use `/unban` to clean up and confirm rejoining works. Do not enter `0`. |
-| Global `/global*` commands | With two test servers configured and #117 slice (c) merged, apply a **one-minute** `/globalban` (and `/globalmute`) with an unscoped bot-wide role, confirm delivery to eligible servers (skipping `ignoreGlobalPunishments: true`), and clean up with `/globalunban` / `/globalunmute`. Confirm a server-scoped role is denied. Mark BLOCKED before #117 slice (c) merges. |
-| Global redelivery queue (#183) | With two test servers, `globalPunishments.retryQueue.enabled: true` and #117 slice (c) merged, stop/disconnect the second test server during a short `/globalban`: confirm the online server receives the ban once and the offline server is queued; bring the second server back online and confirm bounded redelivery (no duplicate on server 1), then `/globalunban` to clean up. Mark BLOCKED before #117 slice (c) merges. |
+| Global `/global*` commands | With two test servers configured, apply a **one-minute** `/globalban` (and `/globalmute`) with an unscoped bot-wide role, confirm delivery to eligible servers (skipping `ignoreGlobalPunishments: true`), and clean up with `/globalunban` / `/globalunmute`. Confirm a server-scoped role is denied. |
+| Global redelivery queue (#183) | With two test servers, `globalPunishments.retryQueue.enabled: true` (the default) and `logChannels.punishments` set on both, stop/disconnect the second test server during a short `/globalban`: confirm the online server receives the ban once and the offline server is queued; bring the second server back online and confirm bounded redelivery (no duplicate on server 1) and a resolution notice in that server's punishments channel, then `/globalunban` to clean up. |
 | In-game `!timeleft` | Replies with remaining match time or the server's explicit unavailable response; no hang. |
 | In-game `!requestadmin test assistance` | Creates an admin-call post with server/player/context, and only configured role mentions. Repeating immediately should hit the cooldown. |
 | Warns | `/warn` a fresh test player once: count and warns report appear. Second warning reaches the example kick threshold. Operator uses `/resetwarnings` and confirms cleanup afterward. |
 | AutoMod | Operator runs `/automod add word:frezztestword`; non-admin says that word: first-threshold warning and automod report appear. Remove it with `/automod remove word:frezztestword` afterward. Use a fresh tester/history for predictable counts. |
 | Admin add/remove | Add the test player through `/addadmin`, confirm live `/admins`, then `/removeadmin` and confirm removal. Approved operations must not trigger an unauthorized-add rollback. |
 | AdminGuard alert | Keep rollback off. After the baseline is established, have the test server operator add a consenting test account through a separate game/server console connection; expect an unauthorized-add alert. Remove it through that same console afterward. Do not use bot `/rcon` for this test: bot admin mutations reserve expected changes. |
-| Appeals | With `appeals.enabled: true`, real `channel`/`category`, verified `punishmentActor` and a staff role with `appeals` + `unban`: confirm one pinned **Appeal a ban** panel appears on startup. Apply a short local ban to a consenting tester, have them open an appeal via the button/modal and verify private ticket permissions, duplicate-appeal guard, **Deny** + cooldown enforcement, and **Approve** unbanning via RCON/audit, `/history` showing the appeal, and **Close ticket** deleting the channel. Global-ban appeals stay open until #117 slice (c) wires global unban. |
-| Announcements | With `announcements.enabled: true` and a short test interval (e.g. `1` minute), confirm scheduled `say` rotation, `onJoin` welcome (with 60 s cooldown) and `onMatchStart`. Test `/announcements` (`list`, `add`, `remove`, `reorder`), restart the bot, and confirm saved messages persist with no duplicate broadcasts and stop cleanly on shutdown. |
+| Appeals | With `appeals.enabled: true`, real `channel`/`category`, verified `punishmentActor` and a staff role with `appeals` + `unban`: confirm one pinned **Appeal a ban** panel appears on startup. Apply a short local ban to a consenting tester, have them open an appeal via the button/modal and verify private ticket permissions, duplicate-appeal guard, **Deny** + cooldown enforcement, and **Approve** unbanning via RCON/audit, `/history` showing the appeal, and **Close ticket** deleting the channel. For a global ban, approval needs the `globalunban` grant and runs one global unban across every server that takes global punishments: `approved` only when all confirm, otherwise `unknown` naming the servers to check. |
+| Announcements | With `announcements.enabled: true` and a short test interval (e.g. `1` minute), keep at least one player online (an empty server gets no scheduled or match-start broadcasts unless `sendWhenEmpty: true`), then confirm scheduled `say` rotation, `onJoin` welcome (with 60 s cooldown) and `onMatchStart`. Test `/announcements` (`list`, `add`, `remove`, `reorder`), restart the bot, and confirm saved messages persist, sequential rotation resumes at the next message instead of message 1, there are no duplicate broadcasts, and it stops cleanly on shutdown. A player rejoining within 60 s of a pre-restart welcome may be welcomed once more. |
 | Whitelist kick | Add the allowed test player's PlayFab ID with `/whitelist action:Add PlayFab ID`; enable with online kicks, confirm an ordinary non-admin outsider is kicked while the allowed player stays. Disable afterward and confirm the outsider can join. |
 | Map vote | After the initial delay, players use `!votemap` until the configured fraction is reached, then `!votemap <listed map>`; after the timer, the winning supported map loads. Separately test admin `!cancelmapvote`. |
 | Teleport | On the map with the prepared safe location, `!tp` lists it and `!tp safe_test` moves the caller there. A live game admin uses `!tpwith <test-player-ID> safe_test`: both consenting testers move. A non-admin cannot move another player. Edit/list/remove the test location through the Discord commands and confirm each change. |
@@ -270,16 +270,16 @@ option. Use Discord's option picker for exact argument names and confirmation pr
 ### Features with separate integration work
 
 Check the [Coordinator board](https://github.com/ablair37/Frezz-RCON-Bot/issues/131) before
-running a feature whose PR has not landed. This guide was updated against main `df9e225`.
+running a feature whose PR has not landed. This guide was updated against main `86db5b4`.
 Keep BLOCKED results visible rather than treating a config flag as proof the feature is live.
 
-- **Global actions, sync and redelivery wiring:** the global punishment service ([#84](https://github.com/ablair37/Frezz-RCON-Bot/pull/84)),
-  `/global*` commands ([#170](https://github.com/ablair37/Frezz-RCON-Bot/pull/170)) and durable
-  redelivery queue ([#183](https://github.com/ablair37/Frezz-RCON-Bot/pull/183)) are merged, but
-  startup wiring into `src/bootstrap.ts` (including `syncServerPunishments` and global-ban appeal
-  approvals) is tracked in [#117](https://github.com/ablair37/Frezz-RCON-Bot/issues/117) slice (c).
-  Mark `/global*`, sync and redelivery checks BLOCKED until that PR merges.
-- **Removed settings:** `punishments.save`, `timezone` and `stats.adminActionChannel` were removed in #157 (see `docs/CONFIG-MIGRATION.md`); delete them from older configs.
+- **Global actions, sync and redelivery:** the global punishment service ([#84](https://github.com/ablair37/Frezz-RCON-Bot/pull/84)),
+  `/global*` commands ([#170](https://github.com/ablair37/Frezz-RCON-Bot/pull/170)), the durable
+  redelivery queue ([#183](https://github.com/ablair37/Frezz-RCON-Bot/pull/183)) and their startup
+  wiring ([#193](https://github.com/ablair37/Frezz-RCON-Bot/pull/193), including
+  `syncServerPunishments` and global-ban appeal approvals) are merged. Test them with two servers;
+  the example's `syncServerPunishments: false` leaves sync off. AutoMod and warning global ladder
+  steps still use their own fan-out, not the shared service, so they do not gain durable retry.- **Removed settings:** `punishments.save`, `timezone` and `stats.adminActionChannel` were removed in #157 (see `docs/CONFIG-MIGRATION.md`); delete them from older configs.
   Discord killstreak posting is still pending; in-game killstreak announcements work, so don't count Discord delivery as passed.
 - **Admin startup recovery:** [#125](https://github.com/ablair37/Frezz-RCON-Bot/issues/125)
   is resolved by [#160](https://github.com/ablair37/Frezz-RCON-Bot/pull/160); admin-activity
