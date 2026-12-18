@@ -604,6 +604,60 @@ describe('the dispatch marker', () => {
     expect(h.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'applied' });
     await h.stop();
   });
+
+  it('a deadline that passes while the marker write is acknowledged stops the send', async () => {
+    const h = harness({ disconnected: ['eu2'] });
+    await h.service.apply({
+      type: 'globalunban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      admin: ADMIN,
+    });
+    // The marker write lands, but its acknowledgement arrives only after the per-server deadline.
+    const mark = h.store.markDispatching.bind(h.store);
+    let written!: () => void;
+    const landed = new Promise<void>((resolve) => (written = resolve));
+    let acknowledge!: () => void;
+    const acknowledged = new Promise<void>((resolve) => (acknowledge = resolve));
+    vi.spyOn(h.store, 'markDispatching').mockImplementation(async (claimed, at) => {
+      const ok = await mark(claimed, at);
+      written();
+      await acknowledged;
+      return ok;
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const worker = h.start();
+      h.connect('eu2');
+      const sweeping = worker.sweep();
+      await landed;
+      expect(h.store.rows[0]!.dispatchingAt).toEqual(new Date(T0));
+      await vi.advanceTimersByTimeAsync(h.config.globalPunishments!.perServerTimeoutMs!);
+      await sweeping;
+      // The worker treats the attempt as never sent and clears the marker.
+      expect(h.store.rows[0]).toMatchObject({
+        status: 'pending',
+        attempts: 1,
+        lastError: 'timed out after 50ms before sending',
+      });
+      expect(h.store.rows[0]!.dispatchingAt).toBeUndefined();
+
+      // The late acknowledgement must not let the command out after that.
+      acknowledge();
+      await vi.runAllTimersAsync();
+      expect(h.sent.filter((s) => s.serverId === 'eu2')).toEqual([]);
+      expect(h.echoes.filter((e) => e.serverId === 'eu2')).toEqual([]);
+      expect(receipts.filter((r) => r.serverId === 'eu2' && r.uncertain === false)).toEqual([]);
+      expect(h.store.rows[0]).toMatchObject({ status: 'pending', attempts: 1 });
+      expect(h.store.rows[0]!.dispatchingAt).toBeUndefined();
+      expect(h.notices).toEqual([]);
+    } finally {
+      // Also on a failed assertion: release the held write and stop the worker on fake timers.
+      acknowledge();
+      await h.stop();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('an entry past its retry deadline is settled from durable evidence, never sent', () => {
