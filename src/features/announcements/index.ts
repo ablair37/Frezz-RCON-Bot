@@ -10,7 +10,12 @@ export {
   type AnnouncementsAction,
 } from './commands.js';
 export { AnnouncementService } from './service.js';
-export { AnnouncementModel, InMemoryAnnouncementStore, MongoAnnouncementStore } from './store.js';
+export {
+  AnnouncementModel,
+  AnnouncementRotationModel,
+  InMemoryAnnouncementStore,
+  MongoAnnouncementStore,
+} from './store.js';
 export {
   AnnouncementError,
   DEFAULT_SERVER_ANNOUNCEMENTS,
