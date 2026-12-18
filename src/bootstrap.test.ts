@@ -1350,6 +1350,8 @@ describe('production composition with external I/O stubbed', () => {
           [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
           (live) => live.disconnect(),
         );
+        // Move past the disconnect so a session stamped with "now" instead of it fails.
+        vi.setSystemTime(disconnectedAt.getTime() + 5_000);
         await app.start();
         const tracker = app.services!.admins.activity;
         expect(tracker.getActiveSessions()).toEqual([]);
@@ -1379,6 +1381,8 @@ describe('production composition with external I/O stubbed', () => {
       const { app, store, disconnectedAt } = setupRecovery([openRow(onlineId, startedAt)], (live) =>
         live.disconnect(),
       );
+      // Move past the disconnect so a session stamped with "now" instead of it fails.
+      vi.setSystemTime(disconnectedAt.getTime() + 5_000);
       await app.start();
       expect(app.services!.admins.activity.getActiveSessions()).toEqual([]);
       expect(await store.findOpenActivity()).toEqual([]);
