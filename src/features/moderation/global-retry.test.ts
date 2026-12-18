@@ -372,6 +372,39 @@ describe('queueing undelivered destinations', () => {
     await h.stop();
   });
 
+  it('redelivers a queued ban after a newer appeal of it is refused by its precondition', async () => {
+    const h = harness({ disconnected: ['eu2'] });
+    await h.service.apply({
+      type: 'globalban',
+      idempotencyKey: KEY,
+      playFabId: PLAYER,
+      durationMinutes: 60,
+      reason: 'cheating',
+      admin: ADMIN,
+    });
+    expect(h.store.rows).toMatchObject([{ serverId: 'eu2', status: 'pending' }]);
+
+    h.clock.now += MINUTE;
+    await expect(
+      h.service.apply({
+        type: 'globalunban',
+        idempotencyKey: OTHER_KEY,
+        playFabId: PLAYER,
+        admin: ADMIN,
+        precondition: () => Promise.reject(new Error('The global ban changed before dispatch')),
+      }),
+    ).rejects.toThrow('changed before dispatch');
+    expect(h.sent.map((s) => s.command)).toEqual([`ban ${ID} 60 cheating`]);
+
+    const worker = h.start();
+    h.connect('eu2');
+    await worker.sweep();
+    expect(h.sent.at(-1)).toEqual({ serverId: 'eu2', command: `ban ${ID} 59 cheating` });
+    expect(h.store.rows[0]).toMatchObject({ status: 'resolved', resolution: 'applied' });
+    expect(h.notices).toMatchObject([{ resolution: 'applied', recorded: true }]);
+    await h.stop();
+  });
+
   it('queues only destinations the command never reached', async () => {
     const h = harness({
       servers: SERVERS,
