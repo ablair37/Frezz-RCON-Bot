@@ -54,7 +54,7 @@ Create these test channels; separate channels make missing deliveries easier to 
 | test-activity / test-wanted | `logChannels.activity` / `wanted` | View Channel, Send Messages |
 | test-automod / test-warns | `logChannels.automod` / `warns` | View Channel, Send Messages, Embed Links |
 | test-audit / test-overrides | `logChannels.audit` / `overrides` | View Channel, Send Messages, Embed Links |
-| test-killstreak | `logChannels.killstreak` | View Channel, Send Messages; see feature status below |
+| test-killstreak | `logChannels.killstreak` | View Channel, Send Messages |
 
 Apply permissions to the bot's role, including channel overrides. Human testers need
 View Channel and Use Application Commands where they invoke slash commands. Make alert
@@ -263,7 +263,7 @@ option. Use Discord's option picker for exact argument names and confirmation pr
 | Whitelist kick | Add the allowed test player's PlayFab ID with `/whitelist action:Add PlayFab ID`; enable with online kicks, confirm an ordinary non-admin outsider is kicked while the allowed player stays. Disable afterward and confirm the outsider can join. |
 | Map vote | After the initial delay, players use `!votemap` until the configured fraction is reached, then `!votemap <listed map>`; after the timer, the winning supported map loads. Separately test admin `!cancelmapvote`. |
 | Teleport | On the map with the prepared safe location, `!tp` lists it and `!tp safe_test` moves the caller there. A live game admin uses `!tpwith <test-player-ID> safe_test`: both consenting testers move. A non-admin cannot move another player. Edit/list/remove the test location through the Discord commands and confirm each change. |
-| Killstreaks | A human tester gets five consecutive eligible kills: the in-game announcement appears. `!killstreak`, `!topkillstreak` and `/killstreaks` agree. See the Discord posting note below. |
+| Killstreaks | A human tester gets five consecutive eligible kills: the in-game announcement appears. `!killstreak`, `!topkillstreak` and `/killstreaks` agree. With `killstreaks.enabled` and `logChannels.killstreak` set, test-killstreak also gets first blood, the five-kill milestone and, when someone ends a streak of five or more, an ended-streak report. A Discord failure does not suppress the in-game line. |
 | Escalation | On a current short local ban report, Request Escalation opens a request; an eligible Head Admin denies it with a reason. Controls reflect denial and the ban is not extended. Test approvals separately with the reviewed rejection handling in #142; inspect the server and audit after any uncertain result. |
 | Shutdown | Press Ctrl+C once: expect `Shutting down`, then `Shutdown complete` and process exit within the ten-second outer deadline. A timeout or failed cleanup is FAIL. Restart and confirm a single set of listeners/posts. |
 
@@ -281,7 +281,7 @@ Keep BLOCKED results visible rather than treating a config flag as proof the fea
   the example's `syncServerPunishments: false` leaves sync off. AutoMod and warning global ladder
   steps still use their own fan-out, not the shared service, so they do not gain durable retry.
 - **Removed settings:** `punishments.save`, `timezone` and `stats.adminActionChannel` were removed in #157 (see `docs/CONFIG-MIGRATION.md`); delete them from older configs.
-  Discord killstreak posting is still pending; in-game killstreak announcements work, so don't count Discord delivery as passed.
+- **Killstreak Discord reports:** wired into the runtime by [#190](https://github.com/ablair37/Frezz-RCON-Bot/pull/190). They need killstreaks.enabled on the server and logChannels.killstreak set; a disabled server or missing channel sends nothing, which is not a failure. See [Startup](STARTUP.md).
 - **Admin startup recovery:** [#125](https://github.com/ablair37/Frezz-RCON-Bot/issues/125)
   is resolved by [#160](https://github.com/ablair37/Frezz-RCON-Bot/pull/160); admin-activity
   listeners now attach before startup recovery.
