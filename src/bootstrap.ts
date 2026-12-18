@@ -689,6 +689,12 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     },
     startGlobalRetry() {
       if (!globalRetryStore || intakeStopped || globalRetry) return;
+      for (const server of config.servers)
+        if (!server.ignoreGlobalPunishments && !server.logChannels.punishments)
+          logger.warn(
+            { event: 'global_retry_no_punishments_channel', serverId: server.id },
+            'No punishments channel for this server: its global retry notices are only logged',
+          );
       globalRetry = startGlobalPunishmentRetry({
         config,
         manager,

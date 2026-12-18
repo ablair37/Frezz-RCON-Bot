@@ -182,6 +182,14 @@ export interface GlobalPunishmentInput {
    * for globalunban/globalunmute pass a command-generated UUID. Never take it from user text.
    */
   idempotencyKey: string;
+  /**
+   * Runs first inside this player's serialized operation: after every earlier operation on the
+   * player has finished and before anything is sent or saved. Throw to refuse; the error
+   * propagates from `apply` and no server state changes. Use it for a check that must not go
+   * stale before dispatch, such as an appeal confirming the ban it lifts is still the current
+   * one. It holds the player's queue while it runs, so it must be bounded.
+   */
+  precondition?: () => Promise<void>;
 }
 
 export interface SyncInput {
@@ -603,6 +611,7 @@ export class GlobalPunishmentService {
     validateAdmin(input.admin);
     const idempotencyKey = requireIdempotencyKey(input.idempotencyKey);
     const reason = sanitizeRconText(input.reason, MAX_REASON_LENGTH);
+    await input.precondition?.();
 
     const startedAt = new Date(this.now());
     const settlement = this.settlement(idempotencyKey, playFabId, action, duration, eventAt, true);

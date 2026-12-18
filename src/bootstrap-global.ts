@@ -31,6 +31,13 @@ const failed = (detail: string, retry = false): AppealOutcome => ({
   ...(retry ? { retry } : {}),
 });
 const unknown = (detail: string): AppealOutcome => ({ status: 'unknown', detail });
+
+/** The appeal's own refusal, raised inside the player's queue before anything is sent. */
+class AppealRefusal extends PunishmentValidationError {
+  constructor(readonly outcome: AppealOutcome) {
+    super(outcome.detail);
+  }
+}
 // Config server ids only: a live server name is RCON-supplied text.
 const ids = (results: readonly ServerResult[]) =>
   results.map((result) => result.serverId).join(', ') || 'none';
@@ -39,6 +46,10 @@ const ids = (results: readonly ServerResult[]) =>
  * `globalUnban` for `createAppealUnbanExecutor`: an approved appeal of a GLOBAL ban becomes one
  * `GlobalPunishmentService.apply` keyed on the appeal id, attributed to the reviewer. The service
  * registers the verified RCON echo, checks every reply and records the single GLOBAL row.
+ *
+ * The "is this still the appealed ban?" re-read and the policy check run as the operation's
+ * `precondition`, inside the player's queue, so a ban queued ahead of the appeal is seen before
+ * anything is sent. A changed ban is refused before the policy check runs.
  *
  * Never throws: the executor already treats this call as dispatched, so anything that fails
  * before the fan-out is reported here as `failed`. Only a full, recorded success is `approved`;
@@ -54,7 +65,26 @@ export function createAppealGlobalUnban(
       return failed('Every server ignores global punishments; no unban was sent.');
     const admin = { source: 'discord' as const, discordId: reviewer.id, name: reviewer.name };
     const reason = `Ban appeal approved (${appeal.id})`;
-    try {
+    const precondition = async () => {
+      let latest: PersistedPunishment | null;
+      try {
+        latest = await appealBound(
+          options.store.latestAction(
+            appeal.playFabId,
+            [GLOBAL_SCOPE],
+            ['globalban', 'globalunban'],
+          ),
+        );
+      } catch {
+        // A failed read says nothing about the ban; nothing was sent, so staff can approve again.
+        throw new AppealRefusal(
+          failed('Could not verify the global ban; no unban was sent.', true),
+        );
+      }
+      if (latest?.id !== appeal.banId)
+        throw new AppealRefusal(
+          failed('The global ban changed before dispatch; no unban was sent.'),
+        );
       const decision = await appealBound(
         options.checkLimits({
           playerId: appeal.playFabId,
@@ -67,22 +97,13 @@ export function createAppealGlobalUnban(
           idempotencyKey: appeal.id,
         }),
         15_000,
-      );
-      if (!decision.allowed) return failed(decision.message);
-    } catch {
-      return failed('Could not check the moderation policy; no unban was sent.', true);
-    }
-    let latest: PersistedPunishment | null;
-    try {
-      latest = await appealBound(
-        options.store.latestAction(appeal.playFabId, [GLOBAL_SCOPE], ['globalban', 'globalunban']),
-      );
-    } catch {
-      // A failed read says nothing about the ban; nothing was sent, so staff can approve again.
-      return failed('Could not verify the global ban; no unban was sent.', true);
-    }
-    if (latest?.id !== appeal.banId)
-      return failed('The global ban changed before dispatch; no unban was sent.');
+      ).catch((): never => {
+        throw new AppealRefusal(
+          failed('Could not check the moderation policy; no unban was sent.', true),
+        );
+      });
+      if (!decision.allowed) throw new AppealRefusal(failed(decision.message));
+    };
 
     let result: GlobalResult;
     try {
@@ -93,8 +114,10 @@ export function createAppealGlobalUnban(
         reason,
         admin,
         idempotencyKey: appeal.id,
+        precondition,
       });
     } catch (error) {
+      if (error instanceof AppealRefusal) return error.outcome;
       // The service validates (and refuses a player with unsaved destination state) first.
       if (error instanceof PunishmentValidationError)
         return failed(`No unban was sent: ${error.message}`, true);

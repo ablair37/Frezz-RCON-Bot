@@ -74,14 +74,16 @@ logged again. A global ban or mute takes one moderation policy admission for all
 - `syncServerPunishments` (default `false`): a ban, mute, unban or unmute an in-game admin makes
   on one server is copied to the other servers. Each punishment broadcast gets one idempotency
   key, so a re-delivered broadcast is recorded and copied once. The bot's own punishments are
-  never copied. While it is off, broadcasts are only recorded.
+  never copied. While it is off, broadcasts are only recorded. **With sync on, every server needs
+  `rcon.punishmentActor`:** without it, the bot's own copy on server B cannot be matched, so it
+  is logged as an in-game admin action on B.
 - `globalPunishments.retryQueue` (on by default): servers a command provably never reached are
   queued in `global_punishment_retries` and redelivered later. Startup builds that collection's
   indexes before Discord login; a failure stops startup. The worker starts once RCON is up and
   posts every resolution except `superseded` to that server's `logChannels.punishments` (a server
-  without one only logs it). Shutdown stops the worker with command intake; a running sweep
-  finishes within the four-second command drain, before RCON closes. With `enabled: false`
-  nothing is queued and the worker does not start.
+  without one only logs it, and startup warns about it). Shutdown stops the worker with command
+  intake; a running sweep finishes within the four-second command drain, before RCON closes.
+  With `enabled: false` nothing is queued and the worker does not start.
 
 ## Ban appeals
 
@@ -134,7 +136,9 @@ Off by default. To turn it on, add a top-level `appeals` block:
   punishment service, recorded once as a GLOBAL row attributed to the reviewer. It is `approved`
   only when every server that takes global punishments confirms and the row is written. A
   refused, unconfirmed or queued server leaves it `unknown` and names those servers; check their
-  ban lists as described below.
+  ban lists as described below. The appealed ban is re-checked in the player's global punishment
+  queue, right before the unban is sent: if another global ban or unban for that player landed
+  first, nothing is sent and the appeal is `failed` ("The global ban changed before dispatch").
 - Tickets: a Discord category holds at most 50 channels, and appeals fail with "Could not create
   your appeal ticket" once it is full. After a decision, the outcome message has a **Close
   ticket** button that deletes the channel (appeals permission needed). On startup the bot

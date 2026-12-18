@@ -2268,6 +2268,7 @@ describe('ban appeals startup', () => {
         } as unknown as Interaction);
       return {
         approve,
+        service: app.services!.globalPunishments,
         appeal: () => saved,
         ban,
         latestAction,
@@ -2356,6 +2357,53 @@ describe('ban appeals startup', () => {
       expect(run.appeal().outcome).toBe('Could not verify the global ban; no unban was sent.');
       expect(run.send).not.toHaveBeenCalled();
       expect(run.record).not.toHaveBeenCalled();
+    });
+
+    it('refuses the unban, sending nothing, when a global ban queued ahead of it replaces the appealed ban', async () => {
+      const run = await startGlobal(ok);
+      const apply = vi.spyOn(run.service, 'apply');
+      // The store sees the new GLOBAL row once the queued /globalban records it.
+      const newBan = { ...run.ban, id: 'new-ban-row' };
+      run.latestAction.mockImplementation(() =>
+        Promise.resolve(
+          run.record.mock.calls.some(([input]) => input.type === 'globalban') ? newBan : run.ban,
+        ),
+      );
+      let release!: () => void;
+      const held = new Promise<string>((resolve) => {
+        release = () => resolve('Command processed successfully');
+      });
+      run.send.mockImplementation((_serverId, command, options) => {
+        options?.onDispatched?.();
+        return command.startsWith('ban ') ? held : ok();
+      });
+      const banning = run.service.apply({
+        type: 'globalban',
+        playFabId: playerId,
+        durationMinutes: 0,
+        reason: 'Ban evasion',
+        admin: { source: 'discord', discordId: reviewer, name: 'Reviewer' },
+        idempotencyKey: '33333333-3333-4333-8333-333333333333',
+      });
+      await vi.waitFor(() => expect(run.send).toHaveBeenCalledTimes(2));
+      // The appeal is approved while the ban is still being sent: it queues behind it.
+      const approving = run.approve();
+      await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+      release();
+      await Promise.all([banning, approving]);
+
+      expect(run.send.mock.calls.map(([, command]) => command)).toEqual([
+        `ban ${playerId} 0 Ban evasion`,
+        `ban ${playerId} 0 Ban evasion`,
+      ]);
+      expect(run.echo).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'globalunban' }));
+      expect(run.record.mock.calls.map(([input]) => input.type)).toEqual(['globalban']);
+      // The changed ban is refused before the policy check, so no admission is taken.
+      expect(run.checkLimits).not.toHaveBeenCalled();
+      expect(run.appeal().status).toBe('failed');
+      expect(run.appeal().outcome).toBe(
+        'The global ban changed before dispatch; no unban was sent.',
+      );
     });
   });
 });
@@ -2875,6 +2923,77 @@ describe('global punishments startup (#117 slice c)', () => {
           'EU 1 rejected the queued global ban of Bob (AABBCCDDEEFF0011) (Command not processed). It will not be retried.',
         allowedMentions: { parse: [] },
       });
+    });
+
+    it('logs a dead letter it cannot post when the server has no punishments channel, and warns at startup', async () => {
+      const fetch = vi.fn();
+      const { app } = setup((runtime) => {
+        connectedState(runtime);
+        vi.spyOn(runtime.discord.client.channels, 'fetch').mockImplementation(fetch);
+      });
+      const store = MongoGlobalRetryStore.prototype;
+      vi.mocked(store.claimDue).mockResolvedValueOnce(entry);
+      vi.spyOn(store, 'resolve').mockResolvedValue(true);
+      vi.spyOn(GlobalPunishmentService.prototype, 'redeliver').mockResolvedValue({
+        status: 'refused',
+        detail: 'Command not processed',
+      });
+      const error = vi.spyOn(logger, 'error');
+      const warn = vi.spyOn(logger, 'warn');
+      await app.start();
+      expect(warn).toHaveBeenCalledWith(
+        { event: 'global_retry_no_punishments_channel', serverId: 'eu_1' },
+        expect.any(String),
+      );
+      await vi.waitFor(() =>
+        expect(error).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: 'global_retry_notify_failed',
+            operationId: entry.operationId,
+            err: expect.objectContaining({
+              message: 'No punishments channel is configured for eu_1',
+            }) as unknown,
+          }),
+          'Could not send the retry notification',
+        ),
+      );
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('does not start once command intake has stopped', async () => {
+      const { deps, config } = setup();
+      const runtime = deps.createServices(config, logger);
+      const listeners = runtime.manager.listenerCount('stateChange');
+      runtime.stopCommandIntake();
+      runtime.startGlobalRetry();
+      expect(runtime.manager.listenerCount('stateChange')).toBe(listeners);
+      await nextTurn();
+      expect(MongoGlobalRetryStore.prototype.claimExpired).not.toHaveBeenCalled();
+      await runtime.discord.stop();
+    });
+
+    it('waits for late global outcome reconciliation in drain and drainReports', async () => {
+      const { app } = setup();
+      await app.start();
+      const runtime = app.services!;
+      for (const drain of [() => runtime.drain(), () => runtime.drainReports()]) {
+        let release: (() => void) | undefined;
+        vi.spyOn(runtime.globalPunishments, 'flush').mockImplementationOnce(
+          () =>
+            new Promise<void>((resolve) => {
+              release = resolve;
+            }),
+        );
+        let done = false;
+        const draining = drain().then(() => {
+          done = true;
+        });
+        await vi.waitFor(() => expect(release).toBeDefined());
+        await nextTurn();
+        expect(done).toBe(false);
+        release!();
+        await draining;
+      }
     });
 
     it('stops with command intake and lets a running sweep finish before RCON closes', async () => {
