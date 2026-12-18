@@ -651,8 +651,10 @@ describe('the dispatch marker', () => {
       expect(h.store.rows[0]).toMatchObject({ status: 'pending', attempts: 1 });
       expect(h.store.rows[0]!.dispatchingAt).toBeUndefined();
       expect(h.notices).toEqual([]);
-      await h.stop();
     } finally {
+      // Also on a failed assertion: release the held write and stop the worker on fake timers.
+      acknowledge();
+      await h.stop();
       vi.useRealTimers();
     }
   });
