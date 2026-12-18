@@ -25,9 +25,9 @@ reloads the list even when the database entry is already present or absent.
 Grant `automod` (or `*`) to a Discord role without a `servers` restriction, since edits apply
 to every server. Replies are ephemeral. Entries support a trailing `*` for prefix matching.
 
-Global punishment reconciliation remains in #84/#47. Until that service lands, AutoMod retains
-its reviewed local fallback for global ladder steps. Warning global steps use the warning
-executor's existing fan-out; they do not gain durable retry or existing-ban reconciliation here.
+AutoMod keeps its reviewed local fallback for global ladder steps, and warning global steps use
+the warning executor's existing fan-out. Neither goes through the global punishment service
+below, so they do not gain durable retry or existing-ban reconciliation.
 
 ## Killstreak reports
 
@@ -61,6 +61,29 @@ indexes before Discord login. Eligible timed local ban reports offer **Request E
 The bot refreshes guild roles when a moderator requests an extension and when a reviewer
 acts. Configure reviewer grants as described in [Ban escalation](../src/features/moderation/ESCALATION.md).
 Shutdown waits for active decisions before closing RCON.
+
+## Global punishments
+
+The runtime builds one global punishment service, shared by `/globalban`, `/globalmute`,
+`/globalunban`, `/globalunmute`, `syncServerPunishments`, global ban appeals and the redelivery
+queue, so every global operation on a player runs in one queue. Servers with
+`ignoreGlobalPunishments` neither receive nor send global punishments. Set
+`rcon.punishmentActor` on every server so the bot's own fan-out broadcasts are matched instead of
+logged again. A global ban or mute takes one moderation policy admission for all its servers.
+
+- `syncServerPunishments` (default `false`): a ban, mute, unban or unmute an in-game admin makes
+  on one server is copied to the other servers. Each punishment broadcast gets one idempotency
+  key, so a re-delivered broadcast is recorded and copied once. The bot's own punishments are
+  never copied. While it is off, broadcasts are only recorded. **With sync on, every server needs
+  `rcon.punishmentActor`:** without it, the bot's own copy on server B cannot be matched, so it
+  is logged as an in-game admin action on B.
+- `globalPunishments.retryQueue` (on by default): servers a command provably never reached are
+  queued in `global_punishment_retries` and redelivered later. Startup builds that collection's
+  indexes before Discord login; a failure stops startup. The worker starts once RCON is up and
+  posts every resolution except `superseded` to that server's `logChannels.punishments` (a server
+  without one only logs it, and startup warns about it). Shutdown stops the worker with command
+  intake; a running sweep finishes within the four-second command drain, before RCON closes.
+  With `enabled: false` nothing is queued and the worker does not start.
 
 ## Ban appeals
 
@@ -108,8 +131,14 @@ Off by default. To turn it on, add a top-level `appeals` block:
   MongoDB enforces it even for simultaneous requests or several bot instances.
 - Approving unbans through the moderation policy check and the punishment service, so the unban
   is attributed to the reviewer, audited, and its broadcast is echo-matched. Only `unban <PlayFab
-  ID>` and `banlist` are sent; appeal text never reaches RCON. Global bans stay open until the
-  global unban path (#118) is wired in.
+  ID>` and `banlist` are sent; appeal text never reaches RCON.
+- Approving a global ban (needs `globalunban`) runs one global unban through the shared global
+  punishment service, recorded once as a GLOBAL row attributed to the reviewer. It is `approved`
+  only when every server that takes global punishments confirms and the row is written. A
+  refused, unconfirmed or queued server leaves it `unknown` and names those servers; check their
+  ban lists as described below. The appealed ban is re-checked in the player's global punishment
+  queue, right before the unban is sent: if another global ban or unban for that player landed
+  first, nothing is sent and the appeal is `failed` ("The global ban changed before dispatch").
 - Tickets: a Discord category holds at most 50 channels, and appeals fail with "Could not create
   your appeal ticket" once it is full. After a decision, the outcome message has a **Close
   ticket** button that deletes the channel (appeals permission needed). On startup the bot
@@ -199,7 +228,10 @@ rotating MOTD:
 - `enabled` (default `false`): enables scheduled and event-triggered messages for that server.
 - `intervalMinutes` (default `15`, `1`–`1440`): positive integer cadence in minutes for periodic `say` broadcasts.
 - `order` (`"sequential"` | `"random"`, default `"sequential"`): rotates in order (wrapping
-  around) or randomly (avoiding back-to-back repeats when more than one message exists).
+  around) or randomly (avoiding back-to-back repeats when more than one message exists). The
+  sequential position is saved per server in MongoDB (`server_announcement_rotations`), so a
+  restart resumes at the next message instead of message 1. If that position can't be loaded or
+  saved, the bot logs a warning and keeps rotating in memory (a failed load starts at message 1).
 - `messages` (default `[]`, up to `50` entries): seed message list validated against the
   200-character RCON limit. Once a server's list is edited via `/announcements`, the saved MongoDB
   record (`server_announcements`) replaces `config.json`'s `messages` across restarts (later
@@ -207,7 +239,9 @@ rotating MOTD:
 - `onJoin` (optional): welcome message sent via `say` when a player joins (`{player}` substitutes
   up to 32 sanitized characters, and the rendered line is capped to 200 characters at send time —
   keep templates under ~170 characters if you use `{player}` to avoid trailing truncation). Uses a
-  60-second per-player cooldown so join/leave flaps do not spam chat. Mordhau RCON has no
+  60-second per-player cooldown so join/leave flaps do not spam chat. The cooldown lives in memory
+  only, so a player who rejoins within 60 seconds of a welcome sent just before a bot restart is
+  welcomed once more (players already online when the bot restarts are not welcomed). Mordhau RCON has no
   private-message transport, so join welcomes broadcast via `say`.
 - `onMatchStart` (optional): message sent via `say` when `matchstate` transitions into
   `in_progress`.

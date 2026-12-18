@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
-import { pino } from 'pino';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { pino, type Logger } from 'pino';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type {
   OnlinePlayer,
   ServerLiveState,
@@ -589,6 +589,160 @@ describe('AnnouncementService', () => {
       'say Welcome Alice!',
     ]);
 
+    await service.stop();
+  });
+});
+
+describe('AnnouncementService rotation position across restarts', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function connectedManager(...serverIds: string[]): FakeManager {
+    const manager = new FakeManager();
+    for (const serverId of serverIds) {
+      manager.connected.set(serverId, true);
+      manager.players.set(serverId, [makePlayer()]);
+    }
+    return manager;
+  }
+
+  function captureWarnings(): { logger: Logger; warn: Mock } {
+    const warn = vi.fn();
+    const logger = { child: () => ({ warn }) } as unknown as Logger;
+    return { logger, warn };
+  }
+
+  it('resumes each server at its saved position after a restart', async () => {
+    const store = new InMemoryAnnouncementStore();
+    const servers = [
+      serverCfg('eu_1', { intervalMinutes: 5 }),
+      serverCfg('na_1', { intervalMinutes: 10, messages: ['NA one', 'NA two'] }),
+    ];
+
+    const manager = connectedManager('eu_1', 'na_1');
+    const first = new AnnouncementService({ servers, manager, store });
+    await first.start();
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    await first.stop();
+    expect(manager.sent.map((s) => `${s.serverId} ${s.command}`)).toEqual([
+      'eu_1 say First message',
+      'na_1 say NA one',
+      'eu_1 say Second message',
+    ]);
+
+    const restartedManager = connectedManager('eu_1', 'na_1');
+    const restarted = new AnnouncementService({ servers, manager: restartedManager, store });
+    await restarted.start();
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(restartedManager.sent.map((s) => `${s.serverId} ${s.command}`)).toEqual([
+      'eu_1 say Third message',
+      'na_1 say NA two',
+      'eu_1 say First message',
+    ]);
+    await restarted.stop();
+  });
+
+  it('saves the position a live removal shifts so a restart resumes at the same message', async () => {
+    const store = new InMemoryAnnouncementStore();
+    const servers = [serverCfg('eu_1', { intervalMinutes: 5 })];
+
+    const manager = connectedManager('eu_1');
+    const first = new AnnouncementService({ servers, manager, store });
+    await first.start();
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(manager.sent.map((s) => s.command)).toEqual(['say First message', 'say Second message']);
+    // "Third message" is next; removing the already-sent first entry must keep it next.
+    await first.removeMessage('eu_1', 1, 'admin-1');
+    await first.stop();
+
+    const restartedManager = connectedManager('eu_1');
+    const restarted = new AnnouncementService({ servers, manager: restartedManager, store });
+    await restarted.start();
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(restartedManager.sent.map((s) => s.command)).toEqual(['say Third message']);
+    await restarted.stop();
+  });
+
+  it('wraps a saved position that no longer fits a shorter list', async () => {
+    const store = new InMemoryAnnouncementStore();
+    const manager = connectedManager('eu_1');
+    const first = new AnnouncementService({
+      servers: [serverCfg('eu_1', { intervalMinutes: 5, messages: ['A', 'B', 'C', 'D'] })],
+      manager,
+      store,
+    });
+    await first.start();
+    await vi.advanceTimersByTimeAsync(15 * MINUTE);
+    await first.stop();
+
+    // Config shrank to two messages while the bot was down; saved position 3 wraps to 1.
+    const restartedManager = connectedManager('eu_1');
+    const restarted = new AnnouncementService({
+      servers: [serverCfg('eu_1', { intervalMinutes: 5, messages: ['Only A', 'Only B'] })],
+      manager: restartedManager,
+      store,
+    });
+    await restarted.start();
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(restartedManager.sent.map((s) => s.command)).toEqual(['say Only B', 'say Only A']);
+    await restarted.stop();
+  });
+
+  it('starts from the first message and keeps announcing when the saved position cannot load', async () => {
+    const store = new InMemoryAnnouncementStore();
+    const failure = new Error('mongo down');
+    vi.spyOn(store, 'getRotationPositions').mockRejectedValue(failure);
+    const { logger, warn } = captureWarnings();
+    const manager = connectedManager('eu_1');
+    const service = new AnnouncementService({
+      servers: [serverCfg('eu_1', { intervalMinutes: 5 })],
+      manager,
+      store,
+      logger,
+    });
+
+    await service.start();
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(manager.sent.map((s) => s.command)).toEqual(['say First message', 'say Second message']);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: failure }),
+      expect.stringContaining('rotation position'),
+    );
+    await service.stop();
+  });
+
+  it('keeps rotating in memory when saving the position fails', async () => {
+    const store = new InMemoryAnnouncementStore();
+    const failure = new Error('mongo down');
+    const save = vi.spyOn(store, 'saveRotationPosition').mockRejectedValue(failure);
+    const { logger, warn } = captureWarnings();
+    const manager = connectedManager('eu_1');
+    const service = new AnnouncementService({
+      servers: [serverCfg('eu_1', { intervalMinutes: 5 })],
+      manager,
+      store,
+      logger,
+    });
+
+    await service.start();
+    await vi.advanceTimersByTimeAsync(20 * MINUTE);
+    expect(manager.sent.map((s) => s.command)).toEqual([
+      'say First message',
+      'say Second message',
+      'say Third message',
+      'say First message',
+    ]);
+    expect(save).toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ err: failure, serverId: 'eu_1' }),
+      expect.stringContaining('rotation position'),
+    );
     await service.stop();
   });
 });

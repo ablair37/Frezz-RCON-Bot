@@ -182,6 +182,16 @@ export interface GlobalPunishmentInput {
    * for globalunban/globalunmute pass a command-generated UUID. Never take it from user text.
    */
   idempotencyKey: string;
+  /**
+   * Runs first inside this player's serialized operation: after every earlier operation on the
+   * player has finished and before anything is sent or saved. Throw to refuse; the error
+   * propagates from `apply` and no server state changes. A refused operation also leaves no
+   * ordering trace: its event time is recorded only after the check passes, so it never makes
+   * an older sync or a queued redelivery look stale. Use it for a check that must not go
+   * stale before dispatch, such as an appeal confirming the ban it lifts is still the current
+   * one. It holds the player's queue while it runs, so it must be bounded.
+   */
+  precondition?: () => Promise<void>;
 }
 
 export interface SyncInput {
@@ -442,11 +452,20 @@ export class GlobalPunishmentService {
       if (time < cutoff && idle(key)) this.dispatchTimes.delete(key);
   }
 
-  private observe(id: string, action: ServerAction, date: Date) {
+  /**
+   * Records an event as the player's latest of its kind if it is newer by (time, sequence).
+   * `sequence` defaults to the next one; pass one reserved earlier to observe late in call order.
+   */
+  private observe(id: string, action: ServerAction, date: Date, sequence = ++this.sequence) {
     const key = `${id}:${action === 'ban' || action === 'unban' ? 'ban' : 'mute'}`;
-    const order = { time: date.getTime(), sequence: ++this.sequence };
+    const order = { time: date.getTime(), sequence };
     const latest = this.latestEvents.get(key);
-    if (!latest || order.time >= latest.time) this.latestEvents.set(key, order);
+    if (
+      !latest ||
+      order.time > latest.time ||
+      (order.time === latest.time && order.sequence > latest.sequence)
+    )
+      this.latestEvents.set(key, order);
     return { key, ...order };
   }
 
@@ -592,17 +611,27 @@ export class GlobalPunishmentService {
     validateAdmin(input.admin);
     requireIdempotencyKey(input.idempotencyKey);
     const eventAt = new Date(this.now());
-    this.observe(id, SERVER_ACTION[input.type], eventAt);
-    return await this.serialize(id, () => this.applyOperation(input, eventAt));
+    // Call-time order. With a precondition it is observed only once the check passes.
+    const sequence = ++this.sequence;
+    if (!input.precondition) this.observe(id, SERVER_ACTION[input.type], eventAt, sequence);
+    return await this.serialize(id, () => this.applyOperation(input, eventAt, sequence));
   }
 
-  private async applyOperation(input: GlobalPunishmentInput, eventAt: Date): Promise<GlobalResult> {
+  private async applyOperation(
+    input: GlobalPunishmentInput,
+    eventAt: Date,
+    sequence: number,
+  ): Promise<GlobalResult> {
     const action = SERVER_ACTION[input.type];
     const playFabId = normalizePlayFabId(input.playFabId, 'playFabId');
     const duration = this.validateDuration(action, input.durationMinutes);
     validateAdmin(input.admin);
     const idempotencyKey = requireIdempotencyKey(input.idempotencyKey);
     const reason = sanitizeRconText(input.reason, MAX_REASON_LENGTH);
+    if (input.precondition) {
+      await input.precondition();
+      this.observe(playFabId, action, eventAt, sequence);
+    }
 
     const startedAt = new Date(this.now());
     const settlement = this.settlement(idempotencyKey, playFabId, action, duration, eventAt, true);
