@@ -1326,25 +1326,41 @@ describe('production composition with external I/O stubbed', () => {
     }
 
     it.each([
-      ['at midday', '2026-12-18T12:00:00Z'],
+      [
+        'at midday',
+        '2026-12-18T12:00:00Z',
+        [['2026-12-18T11:59:00.000Z', '2026-12-18T12:00:00.000Z']],
+      ],
       // The session started at 23:59:16, so recovery splits it at midnight (#195).
-      ['16 s after UTC midnight', '2026-12-18T00:00:16Z'],
-    ])('closes a recovered session when its server disconnects mid-recovery %s', async (_, now) => {
-      vi.setSystemTime(new Date(now));
-      const startedAt = new Date(Date.now() - 60_000);
-      const { app, store, disconnectedAt } = setupRecovery(
-        // The online admin is recovered first; closing the stale row gives the disconnect a window.
-        [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
-        (live) => live.disconnect(),
-      );
-      await app.start();
-      const tracker = app.services!.admins.activity;
-      expect(tracker.getActiveSessions()).toEqual([]);
-      expect(await store.findOpenActivity()).toEqual([]);
-      const rows = await expectNoOverlap(store);
-      expect(rows[0]!.startedAt).toEqual(startedAt);
-      expect(rows.at(-1)!.endedAt).toEqual(disconnectedAt);
-    });
+      [
+        '16 s after UTC midnight',
+        '2026-12-18T00:00:16Z',
+        [
+          ['2026-12-17T23:59:16.000Z', '2026-12-18T00:00:00.000Z'],
+          ['2026-12-18T00:00:00.000Z', '2026-12-18T00:00:16.000Z'],
+        ],
+      ],
+    ])(
+      'closes a recovered session when its server disconnects mid-recovery %s',
+      async (_, now, segments) => {
+        vi.setSystemTime(new Date(now));
+        const startedAt = new Date(Date.now() - 60_000);
+        const { app, store, disconnectedAt } = setupRecovery(
+          // The online admin is recovered first; closing the stale row gives the disconnect a window.
+          [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
+          (live) => live.disconnect(),
+        );
+        await app.start();
+        const tracker = app.services!.admins.activity;
+        expect(tracker.getActiveSessions()).toEqual([]);
+        expect(await store.findOpenActivity()).toEqual([]);
+        const rows = await expectNoOverlap(store);
+        expect(rows.at(-1)!.endedAt).toEqual(disconnectedAt);
+        expect(
+          rows.map((row) => [row.startedAt.toISOString(), row.endedAt!.toISOString()]),
+        ).toEqual(segments);
+      },
+    );
 
     it('closes a recovered session when the admin logs out mid-recovery', async () => {
       const startedAt = new Date(Date.now() - 60_000);
