@@ -73,9 +73,34 @@ export class CommandRegistry {
         const option = findServerOption(data);
         if (option) option.choices = choices;
       }
+      if (data.options) data.options = requiredFirst(data.options);
       return data;
     });
   }
+}
+
+type CommandOption = NonNullable<
+  RESTPostAPIChatInputApplicationCommandsJSONBody['options']
+>[number];
+
+/**
+ * Discord rejects the whole registration if a required option follows an optional one, and
+ * `addServerOption` appends its required option last. Handlers read options by name, so order
+ * only affects the form: keep each level stable, required first, and recurse into subcommands.
+ */
+function requiredFirst<T extends CommandOption>(options: T[]): T[] {
+  const nested = options.map((option) => {
+    if (
+      (option.type === ApplicationCommandOptionType.Subcommand ||
+        option.type === ApplicationCommandOptionType.SubcommandGroup) &&
+      option.options
+    ) {
+      return { ...option, options: requiredFirst(option.options as CommandOption[]) };
+    }
+    return option;
+  });
+  const isRequired = (option: T) => 'required' in option && option.required === true;
+  return [...nested.filter(isRequired), ...nested.filter((option) => !isRequired(option))];
 }
 
 type StringOption = {
