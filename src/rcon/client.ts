@@ -8,12 +8,13 @@ import {
   RconTimeoutError,
 } from './errors.js';
 import {
-  BROADCAST_PACKET_ID,
+  BROADCAST_PACKET_ID_MAX,
   DEFAULT_MAX_PACKET_LENGTH,
   PacketDecoder,
   PacketType,
   encodePacket,
   isBroadcastPacket,
+  isBroadcastPacketId,
   type RconPacket,
 } from './packet.js';
 
@@ -276,9 +277,9 @@ export class RconClient extends EventEmitter<RconClientEvents> {
 
   private allocateId(): number {
     let id = this.nextPacketId;
-    if (id === BROADCAST_PACKET_ID) {
-      // Never send a command with the broadcast id: its reply would be routed as a broadcast.
-      id += 1;
+    if (isBroadcastPacketId(id)) {
+      // Never send a command with a broadcast id: its reply would be routed as a broadcast.
+      id = BROADCAST_PACKET_ID_MAX + 1;
     }
     this.nextPacketId = id >= MAX_PACKET_ID ? 1 : id + 1;
     return id;
@@ -406,7 +407,7 @@ export class RconClient extends EventEmitter<RconClientEvents> {
   }
 
   private dispatchPacket(socket: Socket, packet: RconPacket): void {
-    // Route Mordhau broadcasts by their fixed id (real servers send type 0, id 54330) or by the
+    // Route Mordhau broadcasts by their fixed ids (real servers send type 0, ids 54325-54330) or by the
     // Broadcast type, never by "any unknown id": other stray replies stay unhandled.
     if (isBroadcastPacket(packet)) {
       const cleaned = packet.body.toString('utf8').replace(/[\r\n]+$/, '');

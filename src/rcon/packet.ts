@@ -16,15 +16,23 @@ export const PacketType = {
 export type PacketTypeValue = (typeof PacketType)[keyof typeof PacketType];
 
 /**
- * Packet id a real Mordhau server (Release 26) puts on `listen` broadcasts. They arrive as
- * ResponseValue (type 0) packets with this id, not with `PacketType.Broadcast`, so command
- * ids must never use it.
+ * Packet ids a real Mordhau server (Release 26) puts on `listen` broadcasts. They arrive as
+ * ResponseValue (type 0) packets, not with `PacketType.Broadcast`. Captured so far: chat uses
+ * 54325 and punishment uses 54330; the ids between are reserved for the other channels too.
+ * Command ids must never fall in this range.
  */
+export const BROADCAST_PACKET_ID_MIN = 54325;
+export const BROADCAST_PACKET_ID_MAX = 54330;
+/** Id captured on punishment broadcasts. */
 export const BROADCAST_PACKET_ID = 54330;
 
-/** True for a Mordhau broadcast: the real wire shape (id 54330) or the Broadcast packet type. */
+export function isBroadcastPacketId(id: number): boolean {
+  return id >= BROADCAST_PACKET_ID_MIN && id <= BROADCAST_PACKET_ID_MAX;
+}
+
+/** True for a Mordhau broadcast: a broadcast-range id (real wire shape) or the Broadcast type. */
 export function isBroadcastPacket(packet: Pick<RconPacket, 'id' | 'type'>): boolean {
-  return packet.id === BROADCAST_PACKET_ID || packet.type === PacketType.Broadcast;
+  return isBroadcastPacketId(packet.id) || packet.type === PacketType.Broadcast;
 }
 
 export interface RconPacket {

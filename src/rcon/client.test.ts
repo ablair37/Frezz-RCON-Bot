@@ -2,6 +2,8 @@ import { Socket, createServer, type AddressInfo, type Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   BROADCAST_PACKET_ID,
+  BROADCAST_PACKET_ID_MAX,
+  BROADCAST_PACKET_ID_MIN,
   PacketDecoder,
   PacketType,
   RconAuthError,
@@ -244,7 +246,7 @@ describe('RconClient', () => {
     expect(broadcasts).toEqual(['Chat: 123, Alice, (All) hello world']);
   });
 
-  it('emits real Mordhau broadcasts (ResponseValue, id 54330), even while a command is in flight', async () => {
+  it('emits real Mordhau broadcasts (ResponseValue, ids 54325-54330), even while a command is in flight', async () => {
     let replyTo: (() => void) | null = null;
     const server = await startServer({
       onCommand: (packet, socket) => {
@@ -268,9 +270,8 @@ describe('RconClient', () => {
 
     const pending = client.send('playerlist');
     await new Promise((r) => setTimeout(r, 20));
-    server.sendRaw(
-      encodePacket(BROADCAST_PACKET_ID, PacketType.ResponseValue, 'Chat: 1, Bob, (All) hi\n'),
-    );
+    // Chat arrives with id 54325 (captured from the same server).
+    server.sendRaw(encodePacket(54325, PacketType.ResponseValue, 'Chat: 1, Bob, (All) hi\n'));
     await new Promise((r) => setTimeout(r, 20));
     replyTo!();
 
@@ -281,7 +282,7 @@ describe('RconClient', () => {
     ]);
   });
 
-  it('never sends a command with the broadcast packet id', async () => {
+  it('never sends a command with a broadcast packet id', async () => {
     const ids: number[] = [];
     const server = await startServer({
       onCommand: (packet, socket) => {
@@ -294,11 +295,11 @@ describe('RconClient', () => {
     client.on('broadcast', (msg) => broadcasts.push(msg));
 
     await client.connect();
-    (client as unknown as { nextPacketId: number }).nextPacketId = BROADCAST_PACKET_ID - 1;
+    (client as unknown as { nextPacketId: number }).nextPacketId = BROADCAST_PACKET_ID_MIN - 1;
     expect(await client.send('a')).toBe('ok');
     expect(await client.send('b')).toBe('ok');
 
-    expect(ids).toEqual([BROADCAST_PACKET_ID - 1, BROADCAST_PACKET_ID + 1]);
+    expect(ids).toEqual([BROADCAST_PACKET_ID_MIN - 1, BROADCAST_PACKET_ID_MAX + 1]);
     expect(broadcasts).toEqual([]);
   });
 
