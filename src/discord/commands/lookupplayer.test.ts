@@ -4,10 +4,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig } from '../../config/index.js';
 import {
   PlayFabApiError,
+  PlayFabService,
   PlayFabTimeoutError,
   type PlayerProfile,
   type PlayerRankStats,
 } from '../../services/index.js';
+import { createFakeMordhauPlayFab } from '../../services/fixtures/mordhau-playfab.js';
 import type { OnlinePlayer } from '../../servers/index.js';
 import {
   createLookupPlayerCommand,
@@ -290,5 +292,42 @@ describe('/lookupplayer', () => {
 
     expect(text()).toContain('permission');
     expect(lookupPlayer).not.toHaveBeenCalled();
+  });
+});
+
+describe('/lookupplayer against PlayFab in client mode (#206)', () => {
+  function clientService() {
+    const playFab = createFakeMordhauPlayFab([
+      { playFabId: PLAYFAB_ID, displayName: 'SirKnight', steamId: STEAM_ID, teamfightMmr: 1450 },
+    ]);
+    return new PlayFabService({ playFabCustomId: 'custom-id', fetch: playFab.fetch });
+  }
+
+  it('shows the player for a PlayFab ID, with the Steam ID unknown', async () => {
+    const command = createLookupPlayerCommand({
+      service: clientService(),
+      manager: makeManager(),
+    });
+    const { ctx, text } = makeContext(PLAYFAB_ID);
+
+    await command.execute(ctx);
+
+    expect(text()).toContain('Name: SirKnight');
+    expect(text()).toContain(`PlayFab ID: \`${PLAYFAB_ID}\``);
+    expect(text()).toContain('Steam ID: unknown');
+    expect(text()).toContain('Teamfight MMR: 1450');
+    expect(text()).not.toContain('lookup failed');
+  });
+
+  it('shows the player for an online name', async () => {
+    const manager = makeManager({ players: { eu_1: [online(PLAYFAB_ID, 'SirKnight')] } });
+    const command = createLookupPlayerCommand({ service: clientService(), manager });
+    const { ctx, text } = makeContext('SirKnight');
+
+    await command.execute(ctx);
+
+    expect(text()).toContain('Name: SirKnight');
+    expect(text()).toContain(`PlayFab ID: \`${PLAYFAB_ID}\``);
+    expect(text()).not.toContain('lookup failed');
   });
 });
