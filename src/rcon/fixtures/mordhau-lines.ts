@@ -13,6 +13,7 @@ export const PLAYFAB_ID_A = '8DB047B901A3A6D0'; // 16-char PlayFab ID
 export const PLAYFAB_ID_B = '7443E1C34D59DDEC'; // 16-char PlayFab ID
 export const PLAYFAB_ID_15 = '909275ECE8FEDDB'; // 15-char PlayFab ID (documented legacy)
 export const STEAM_ID_C = '76561198012345678'; // 17-digit Steam64 ID
+export const PLAYFAB_ID_CAPTURED = '3FAE9A315322BDE9'; // From a live killfeed capture (#207)
 
 export const NASTY_NAME_ALL = '-evil (admin), player: killed';
 export const NASTY_NAME_PARENS = 'Sir (The) Knight, Jr.';
@@ -99,6 +100,18 @@ export const KILLFEED_FIXTURES = {
   killNameFirst: `Killfeed: 2026.12.14-18.35.00: SirGalahad (${PLAYFAB_ID_A}) killed KnightBob (${PLAYFAB_ID_B})`,
   killNameFirstNastyNames: `Killfeed: 2026.12.14-18.35.02: ${NASTY_NAME_KILLED} (${PLAYFAB_ID_A}) killed ${NASTY_NAME_ALL} (${PLAYFAB_ID_B})`,
   suicideNameFirst: `Killfeed: 2026.12.14-18.35.03: ${NASTY_NAME_ALL} (${PLAYFAB_ID_A}) committed suicide`,
+  // Bots have no ID: Mordhau leaves the ID slot empty, so the name follows a double space.
+  // Live capture (test run #1, #207, packet id 54323): a player kills the "Poobah Jr" bot.
+  killBotVictimCaptured: `Killfeed: 2026.12.18-22.13.19: ${PLAYFAB_ID_CAPTURED} (Fred Flintstone) killed  (Poobah Jr)`,
+  // Same empty-slot layout as the capture, for the other bot positions
+  killBotKiller: `Killfeed: 2026.12.18-22.14.02:  (Poobah Jr) killed ${PLAYFAB_ID_CAPTURED} (Fred Flintstone)`,
+  killBotKillsBot: 'Killfeed: 2026.12.18-22.14.30:  (Poobah Jr) killed  (Poobah Sr)',
+  suicideBot: 'Killfeed: 2026.12.18-22.15.00:  (Poobah Jr) committed suicide',
+  // A bot slot needs a name, and a present ID must still be a full ID
+  malformedBotEmptyName: `Killfeed: 2026.12.18-22.15.10: ${PLAYFAB_ID_CAPTURED} (Fred Flintstone) killed  ()`,
+  malformedBotSuicideEmptyName: 'Killfeed: 2026.12.18-22.15.11:  () committed suicide',
+  malformedBotKillerShortVictimId:
+    'Killfeed: 2026.12.18-22.15.12:  (Poobah Jr) killed 3FAE9A3153 (Fred Flintstone)',
   // No-ID lines (bots / unverified)
   killNoIds: 'Killfeed: 2026.12.14-18.35.05: BotArcher killed Peasant',
   suicideNoIds: 'Killfeed: Peasant committed suicide',
