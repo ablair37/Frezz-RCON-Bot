@@ -15,6 +15,18 @@ export const PacketType = {
 
 export type PacketTypeValue = (typeof PacketType)[keyof typeof PacketType];
 
+/**
+ * Packet id a real Mordhau server (Release 26) puts on `listen` broadcasts. They arrive as
+ * ResponseValue (type 0) packets with this id, not with `PacketType.Broadcast`, so command
+ * ids must never use it.
+ */
+export const BROADCAST_PACKET_ID = 54330;
+
+/** True for a Mordhau broadcast: the real wire shape (id 54330) or the Broadcast packet type. */
+export function isBroadcastPacket(packet: Pick<RconPacket, 'id' | 'type'>): boolean {
+  return packet.id === BROADCAST_PACKET_ID || packet.type === PacketType.Broadcast;
+}
+
 export interface RconPacket {
   id: number;
   type: number;
