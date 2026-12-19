@@ -294,6 +294,55 @@ function parsePunishmentDetails(rest: string | undefined): {
   return { targetName, durationMinutes, reason };
 }
 
+/** An RCON punishment notification that carries no identity for the issuer. */
+export interface ActorlessPunishment {
+  action: PunishmentAction;
+  targetId: string;
+  durationMinutes: number | null;
+  reason: string | null;
+}
+
+const ACTORLESS_KICK_RE =
+  /^Punishment:\s*Kicked player .+? \((?<target>[0-9A-Fa-f]{14,16})\)(?:,\s*reason:\s*(?<reason>.+?))?\.?$/;
+const ACTORLESS_APPLY_RE =
+  /^Punishment:\s*(?<verb>Banned|Muted) PlayFab ID (?<target>[0-9A-Fa-f]{14,16}),\s*duration:\s*(?<duration>\d+)(?:,\s*reason\s+(?<reason>.+?))?\.?$/;
+const ACTORLESS_REMOVE_RE =
+  /^Punishment:\s*(?<verb>Unbanned|Unmuted) PlayFab ID (?<target>[0-9A-Fa-f]{14,16})\.?$/;
+
+/** Parse only the observed actorless forms. This does not identify the sender. */
+export function parseActorlessPunishment(raw: string): ActorlessPunishment | null {
+  const line = normalizeLine(raw);
+  const kick = ACTORLESS_KICK_RE.exec(line)?.groups;
+  if (kick?.target) {
+    return {
+      action: 'kick',
+      targetId: kick.target.toUpperCase(),
+      durationMinutes: null,
+      reason: kick.reason?.trim() || null,
+    };
+  }
+  const apply = ACTORLESS_APPLY_RE.exec(line)?.groups;
+  if (apply?.target && apply.duration !== undefined) {
+    const durationMinutes = Number(apply.duration);
+    if (!Number.isSafeInteger(durationMinutes)) return null;
+    return {
+      action: apply.verb === 'Banned' ? 'ban' : 'mute',
+      targetId: apply.target.toUpperCase(),
+      durationMinutes,
+      reason: apply.reason?.trim() || null,
+    };
+  }
+  const remove = ACTORLESS_REMOVE_RE.exec(line)?.groups;
+  return remove?.target
+    ? {
+        action: remove.verb === 'Unbanned' ? 'unban' : 'unmute',
+        targetId: remove.target.toUpperCase(),
+        durationMinutes: null,
+        reason: null,
+      }
+    : null;
+}
+
 export function parsePunishmentBroadcast(raw: string): PunishmentBroadcastEvent | null {
   const line = normalizeLine(raw);
   const match = PUNISHMENT_ADMIN_RE.exec(line);

@@ -174,15 +174,19 @@ for the JSON. Unrecognized keys are rejected, so do not paste the legacy bot's c
 | `banLimits` | Overrides selected global human-moderation limits for this server. Unset values inherit. |
 | `ingameCommands` | Allowed canonical command names without `!`. An empty list permits none; command-specific admin checks still apply. |
 
-### Verify the punishment actor before moderation tests
+### Verify how the server reports moderation
 
 The example actor is deliberately a placeholder. Do not guess that it is the same as your
 Discord account. With the test server operator, make one controlled, temporary punishment
 through the test RCON connection and inspect that server's punishment broadcast. Record the
 bot actor name and any actor IDs actually present, undo the test punishment, then configure
-those values. If you cannot verify them, **omit `punishmentActor` and mark moderation,
-warn escalation and automated punishments BLOCKED**. The bot can start without it, but
-correlated punishment commands refuse to dispatch. A made-up actor is not a valid workaround.
+those values. If the broadcast has no actor, omit `punishmentActor` and set
+`rcon.actorlessPunishments: true` only after verifying that server's direct success responses
+for the commands being tested (for example, `Ban processed successfully`). An actorless broadcast
+is logged as an unattributed observation, even when it matches a recent command. It cannot confirm
+delivery, update admin attribution or trigger punishment sync. Check server state before retrying
+an unconfirmed action. Do not set both options. If neither mode can be verified, mark automated
+moderation and warn escalation BLOCKED; do not configure a made-up actor.
 
 ### Prepare a test teleport location
 
@@ -248,7 +252,7 @@ option. Use Discord's option picker for exact argument names and confirmation pr
 | `/stats` | Shows bot uptime, memory/CPU usage, gateway ping, commit hash and per-server connection status. |
 | `/lookupplayer` | Staff-only by default: look up a tester by PlayFab ID, Steam64 or online name and confirm PlayFab profile, rank stats and live admin status appear; a member without permission is denied. |
 | `/profile` | Operator views a tester's one-stop profile (identity/link, recent punishments, warns, AutoMod, playtime and alts). |
-| Discord `/kick` | With verified actor configured, kick the consenting non-admin tester: they disconnect, the command reports confirmed success, and a punishment report is recorded. |
+| Discord `/kick` | With a verified moderation reporting mode configured, kick the consenting non-admin tester: they disconnect, the command reports confirmed success, and a punishment report is recorded. |
 | Discord `/ban` | Apply a **one-minute** local test ban: joining is blocked and the report is recorded. Use `/unban` to clean up and confirm rejoining works. Do not enter `0`. |
 | Global `/global*` commands | **Needs two servers:** restore the `na_1` object and its `RCON_PASSWORD_NA_1` line (section 3, Configuration file) first. With both test servers configured, apply a **one-minute** `/globalban` (and `/globalmute`) with an unscoped bot-wide role, confirm delivery to eligible servers (skipping `ignoreGlobalPunishments: true`), and clean up with `/globalunban` / `/globalunmute`. Confirm a server-scoped role is denied. |
 | Global redelivery queue (#183) | **Needs two servers:** restore the `na_1` object and its `RCON_PASSWORD_NA_1` line (section 3, Configuration file) first. With `globalPunishments.retryQueue.enabled: true` (the default) and `logChannels.punishments` set on both, stop/disconnect the second test server during a short `/globalban`: confirm the online server receives the ban once and the offline server is queued; bring the second server back online and confirm bounded redelivery (no duplicate on server 1) and a resolution notice in that server's punishments channel, then `/globalunban` to clean up. |

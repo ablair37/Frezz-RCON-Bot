@@ -307,22 +307,29 @@ const serverSchema = z.strictObject({
   /** Stable id: lowercase letters, digits and underscores. Also names the RCON password env var. */
   id: z.string().regex(/^[a-z0-9_]+$/, 'must be lowercase letters, digits or underscores'),
   name: z.string().min(1),
-  rcon: z.strictObject({
-    host: z.string().min(1),
-    port: z.number().int().min(1).max(65535),
-    commandTimeoutMs: positiveInt.default(5000),
-    /** Verified actor from this server's bot-issued punishment broadcasts. */
-    punishmentActor: z
-      .strictObject({
-        name: z.string().trim().min(1).max(100),
-        playFabId: z
-          .string()
-          .regex(/^[0-9a-fA-F]{14,16}$/)
-          .optional(),
-        discordId: snowflake.optional(),
-      })
-      .optional(),
-  }),
+  rcon: z
+    .strictObject({
+      host: z.string().min(1),
+      port: z.number().int().min(1).max(65535),
+      commandTimeoutMs: positiveInt.default(5000),
+      /** Opt in only after verifying actorless observations and explicit command acknowledgments. */
+      actorlessPunishments: z.literal(true).optional(),
+      /** Verified actor from this server's bot-issued punishment broadcasts. */
+      punishmentActor: z
+        .strictObject({
+          name: z.string().trim().min(1).max(100),
+          playFabId: z
+            .string()
+            .regex(/^[0-9a-fA-F]{14,16}$/)
+            .optional(),
+          discordId: snowflake.optional(),
+        })
+        .optional(),
+    })
+    .refine((rcon) => !(rcon.actorlessPunishments && rcon.punishmentActor), {
+      message: 'Use either actorlessPunishments or a verified punishmentActor, not both',
+      path: ['actorlessPunishments'],
+    }),
 
   ignoreGlobalPunishments: z.boolean().default(false),
   adminListSaving: z.boolean().default(false),

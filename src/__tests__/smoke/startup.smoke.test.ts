@@ -17,7 +17,7 @@ import {
   PLAYFAB_ID_A,
   PLAYFAB_ID_B,
 } from '../../rcon/fixtures/mordhau-lines.js';
-import type { ServerPunishmentEvent } from '../../servers/index.js';
+import type { ServerActorlessPunishmentEvent, ServerPunishmentEvent } from '../../servers/index.js';
 import { FakeDiscordBoundary } from './fake-discord.js';
 import { FakeMordhauRconServer } from './fake-rcon-server.js';
 
@@ -70,7 +70,7 @@ describe('application startup smoke test', () => {
     }
   });
 
-  it('boots the real application against fake TCP RCON, MongoMemoryReplSet, and fake Discord and shuts down cleanly', async () => {
+  it.each([false, true])('startup (actorless=%s)', async (actorlessPunishments) => {
     const logger = pino({ level: 'silent' });
     const unhandledRejections: unknown[] = [];
     const onUnhandled = (reason: unknown): void => {
@@ -104,6 +104,7 @@ describe('application startup smoke test', () => {
 
     // 2. Two local TCP fake Mordhau RCON servers speaking the real wire protocol.
     const eu1 = new FakeMordhauRconServer({
+      actorlessPunishments,
       password: 'eu-smoke-password',
       initialPlayers: [{ playFabId: PLAYFAB_ID_B, name: 'Bob', ping: 42, team: 'Team 1' }],
       initialAdmins: [PLAYFAB_ID_15],
@@ -190,7 +191,9 @@ describe('application startup smoke test', () => {
             rcon: {
               host: '127.0.0.1',
               port: eu1.port,
-              punishmentActor: { name: 'RCON' },
+              ...(actorlessPunishments
+                ? { actorlessPunishments: true }
+                : { punishmentActor: { name: 'RCON' } }),
             },
             adminListSaving: true,
             saveAdminActivity: true,
@@ -413,7 +416,15 @@ describe('application startup smoke test', () => {
         sawKickEcho = true;
       }
     };
-    runtime.manager.on('punishment', onPunishmentEcho);
+    const onActorlessEcho = (payload: ServerActorlessPunishmentEvent): void => {
+      if (payload.serverId === 'eu_1' && payload.event.action === 'kick') {
+        expect(payload.event.targetId).toBe(PLAYFAB_ID_A);
+        expect(payload.correlation).toBe('possible_bot_echo');
+        sawKickEcho = true;
+      }
+    };
+    if (actorlessPunishments) runtime.manager.on('actorlessPunishment', onActorlessEcho);
+    else runtime.manager.on('punishment', onPunishmentEcho);
     try {
       const kickReply = await fakeDiscord.dispatchSlashCommand({
         commandName: 'kick',
@@ -442,6 +453,7 @@ describe('application startup smoke test', () => {
       await waitFor(() => sawKickEcho, 'RCON Punishment kick echo received by ServerManager');
     } finally {
       runtime.manager.off('punishment', onPunishmentEcho);
+      runtime.manager.off('actorlessPunishment', onActorlessEcho);
     }
 
     await runtime.drain();

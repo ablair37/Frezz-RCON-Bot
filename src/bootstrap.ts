@@ -124,11 +124,12 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
   for (const server of config.servers) {
     if (
       !server.rcon.punishmentActor &&
+      !server.rcon.actorlessPunishments &&
       (server.automod || config.warns.thresholds.some((step) => step.action !== 'message'))
     ) {
       logger.warn(
         { serverId: server.id },
-        'Missing punishmentActor: automated punishments will fail closed on this server',
+        'Missing punishmentActor or actorlessPunishments: automated punishments will fail closed on this server',
       );
     }
   }
@@ -149,7 +150,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       (server) =>
         server.logChannels.escalation &&
         server.logChannels.punishments &&
-        server.rcon.punishmentActor,
+        (server.rcon.punishmentActor || server.rcon.actorlessPunishments),
     ),
   };
   const pendingEscalations = new Set<Promise<boolean>>();
@@ -408,20 +409,26 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     postAudit: createPolicyWebhookPoster((channelId) => resolveWebhook(channelId)),
   });
   const policyNotifications = createPolicyNotifications(policy, logger);
+  const isActorless = (serverId: string) =>
+    config.servers.find((server) => server.id === serverId)?.rcon.actorlessPunishments === true;
   const getEchoAdmin = (serverId: string) => {
+    // Satisfy the caller interface without inventing an actor. The registrar below never stores this.
+    if (isActorless(serverId)) return { source: 'unknown' as const };
     const actor = config.servers.find((server) => server.id === serverId)?.rcon.punishmentActor;
     if (!actor)
       throw new Error('Configure the verified RCON punishment actor before enabling moderation');
     return { source: 'console' as const, ...actor };
   };
+  const registerNamedEcho = createGuardedEchoRegistrar({
+    registerExpectedEcho: (input) => punishments.registerExpectedEcho(input),
+    guard,
+    getEchoAdmin,
+  });
   const commandPunishments: DefaultInGameCommandOptions['moderation']['punishments'] = {
     recordPunishment: punishments.recordPunishment.bind(punishments),
     // Cancelling a rejected dispatch must clear the guard's note too (#149).
-    registerExpectedEcho: createGuardedEchoRegistrar({
-      registerExpectedEcho: (input) => punishments.registerExpectedEcho(input),
-      guard,
-      getEchoAdmin,
-    }),
+    registerExpectedEcho: (input) =>
+      isActorless(input.serverId) ? () => undefined : registerNamedEcho(input),
   };
   if (escalationConfig.servers.length) {
     const store = new MongoEscalationStore();

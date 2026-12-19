@@ -26,6 +26,7 @@ export {
   type OnlinePlayer,
   type RconClientFactory,
   type RconClientLike,
+  type ServerActorlessPunishmentEvent,
   type ServerAdminListDiffEvent,
   type ServerAdminListRecoveredEvent,
   type ServerAdminListStaleEvent,

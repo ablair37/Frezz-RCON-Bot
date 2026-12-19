@@ -12,6 +12,7 @@ export {
   RconDisconnectedError,
   RconError,
   RconProtocolError,
+  RconPunishmentUnconfirmedError,
   RconQueueFullError,
   RconTimeoutError,
 } from './errors.js';
@@ -25,6 +26,7 @@ export {
   type RconPacket,
 } from './packet.js';
 export {
+  parseActorlessPunishment,
   parseBroadcast,
   parseChatBroadcast,
   parseKillfeedBroadcast,
@@ -34,6 +36,7 @@ export {
   parsePlayerList,
   parsePunishmentBroadcast,
   parseServerInfo,
+  type ActorlessPunishment,
   type ChatBroadcastEvent,
   type KillfeedBroadcastEvent,
   type LoginAction,
