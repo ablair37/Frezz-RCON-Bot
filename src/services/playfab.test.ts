@@ -1200,6 +1200,50 @@ describe("Mordhau title's client profile constraints (#206)", () => {
     expect(profile).toMatchObject({ playFabId: PLAYFAB_16, name: 'SirKnight' });
     expect(playFab.endpoints).toContain('/Client/GetAccountInfo');
     expect(warn).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ playFabId: PLAYFAB_16, endpoint: '/Client/GetPlayerProfile' }),
+      'PlayFab rejected the profile view constraints; falling back to account info',
+    );
+  });
+
+  it('applies the same fallback when the Server API rejects the profile request', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>((input) => {
+      const url = requestUrl(input);
+      if (url.endsWith('/Server/GetPlayerProfile')) {
+        return Promise.resolve(
+          playFabError(
+            400,
+            1303,
+            'RequestViewConstraintParamsNotAllowed',
+            'Invalid view constraints',
+          ),
+        );
+      }
+      if (url.endsWith('/Server/GetUserAccountInfo')) {
+        return Promise.resolve(
+          playFabOk({
+            AccountInfo: {
+              TitleInfo: { DisplayName: 'SirKnight' },
+              SteamInfo: { SteamId: STEAM_1 },
+            },
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    const service = new PlayFabService({ playFabSecretKey: 'srv-key', fetch: fetchMock });
+
+    const profile = await service.lookupByPlayFabId(PLAYFAB_16);
+
+    expect(profile).toMatchObject({ playFabId: PLAYFAB_16, name: 'SirKnight', steamId: STEAM_1 });
+  });
+
+  it('reports "not found" when the profile is rejected and account info has no such player', async () => {
+    const playFab = createFakeMordhauPlayFab([], { allowedConstraints: {} });
+    const service = new PlayFabService({ playFabCustomId: 'bot-custom-id', fetch: playFab.fetch });
+
+    await expect(service.lookupByPlayFabId(PLAYFAB_16)).resolves.toBeNull();
+    expect(playFab.endpoints).toContain('/Client/GetAccountInfo');
   });
 
   it('fails, rather than reporting "not found", when a rejected profile leaves no name', async () => {

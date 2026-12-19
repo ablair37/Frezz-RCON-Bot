@@ -328,6 +328,8 @@ describe('/lookupplayer against PlayFab in client mode (#206)', () => {
 
     expect(text()).toContain('Name: SirKnight');
     expect(text()).toContain(`PlayFab ID: \`${PLAYFAB_ID}\``);
+    // The online list carries PlayFab IDs only, so there is no Steam ID to pass through.
+    expect(text()).toContain('Steam ID: unknown');
     expect(text()).not.toContain('lookup failed');
   });
 });
