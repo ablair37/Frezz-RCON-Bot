@@ -1444,6 +1444,43 @@ describe('global punishment review races', () => {
     await release;
     expect(t.sent.map((x) => x.command)).toEqual([`unban ${ID}`]);
   });
+  it('still sends an older sync when a newer release is refused by its precondition', async () => {
+    let releaseLookup!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    const t = setup({
+      cfg: { ...oneServer, globalPunishments: { perServerTimeoutMs: 1000 } },
+      activeLookup: {
+        activeUntil: async () => {
+          await waiting;
+          return null;
+        },
+      },
+    });
+    const sync = t.service.syncFromServer({
+      sourceServerId: 'eu1',
+      occurredAt: new Date(NOW - 1000),
+      action: 'ban',
+      playFabId: ID,
+      durationMinutes: 30,
+      admin: ADMIN,
+      idempotencyKey: 'old-sync',
+    });
+    await turn();
+    // An appeal whose ban changed before dispatch: refused, nothing sent.
+    const appeal = t.service.apply({
+      ...ban,
+      type: 'globalunban',
+      idempotencyKey: 'appeal',
+      precondition: () => Promise.reject(new Error('The global ban changed before dispatch')),
+    });
+    const refused = expect(appeal).rejects.toThrow('changed before dispatch');
+    releaseLookup();
+    expect((await sync)?.results[0]).toMatchObject({ serverId: 'eu2', outcome: 'ok' });
+    await refused;
+    expect(t.sent.map((x) => x.command)).toEqual([`ban ${ID} 30`]);
+  });
   it('uses persisted event order to reject an old sync after service recreation', async () => {
     fakePunishments([]);
     const t = setup({ cfg: oneServer, activeLookup: 'default' });

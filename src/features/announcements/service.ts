@@ -32,6 +32,9 @@ interface ServerRuntimeState {
   messages: string[];
   loadedFromStore: boolean;
   nextIndex: number;
+  /** Last `nextIndex` known to be stored; `null` when nothing was loaded or saved yet. */
+  persistedIndex: number | null;
+  rotationSaving: boolean;
   lastRandomIndex: number | null;
   timer: NodeJS.Timeout | null;
   mutationTail: Promise<unknown>;
@@ -44,6 +47,9 @@ interface ServerRuntimeState {
  * - Timers run only while the target server is connected, clear on disconnect, and resume
  *   without catch-up bursts.
  * - Live edits persist through `AnnouncementStore` before updating in-memory rotation state.
+ * - The sequential rotation position is saved best-effort so a restart resumes where it left
+ *   off; if it cannot be loaded or saved, the rotation keeps running in memory.
+ * - The `onJoin` cooldown is in memory only, so a restart can repeat one welcome.
  * - Shutdown stops all timers, detaches listeners, and awaits in-flight RCON sends with a bound.
  */
 export class AnnouncementService implements AnnouncementsServiceLike {
@@ -94,6 +100,8 @@ export class AnnouncementService implements AnnouncementsServiceLike {
         messages: [...resolved.messages],
         loadedFromStore: false,
         nextIndex: 0,
+        persistedIndex: null,
+        rotationSaving: false,
         lastRandomIndex: null,
         timer: null,
         mutationTail: Promise.resolve(),
@@ -109,7 +117,10 @@ export class AnnouncementService implements AnnouncementsServiceLike {
     }
 
     const serverIds = [...this.servers.keys()];
-    const saved = await this.store.getAll(serverIds);
+    const [saved, positions] = await Promise.all([
+      this.store.getAll(serverIds),
+      this.loadRotationPositions(serverIds),
+    ]);
     if (this.stopped) {
       return;
     }
@@ -123,9 +134,14 @@ export class AnnouncementService implements AnnouncementsServiceLike {
               state.messages = [...record.messages];
             }
             state.loadedFromStore = true;
-            state.nextIndex = 0;
             state.lastRandomIndex = null;
           }
+          const position = positions.get(state.serverId);
+          state.persistedIndex = position ?? null;
+          state.nextIndex =
+            position !== undefined && state.messages.length > 0
+              ? position % state.messages.length
+              : 0;
           return Promise.resolve();
         }),
       ),
@@ -141,6 +157,48 @@ export class AnnouncementService implements AnnouncementsServiceLike {
       if (state.config.enabled && this.isConnected(state.serverId)) {
         this.scheduleNextTick(state);
       }
+    }
+  }
+
+  private async loadRotationPositions(serverIds: readonly string[]): Promise<Map<string, number>> {
+    try {
+      return await this.store.getRotationPositions(serverIds);
+    } catch (error) {
+      this.logger?.warn(
+        { err: error },
+        'Failed to load announcement rotation positions; rotations start at the first message',
+      );
+      return new Map();
+    }
+  }
+
+  /** Saves the latest position in the background, one write per server at a time. */
+  private persistRotation(state: ServerRuntimeState): void {
+    if (!this.started || state.rotationSaving || state.nextIndex === state.persistedIndex) {
+      return;
+    }
+    state.rotationSaving = true;
+    void this.trackPromise(this.saveRotation(state));
+  }
+
+  private async saveRotation(state: ServerRuntimeState): Promise<void> {
+    try {
+      // Re-check after each write: the rotation may have moved while it was in flight.
+      while (state.nextIndex !== state.persistedIndex) {
+        const nextIndex = state.nextIndex;
+        try {
+          await this.store.saveRotationPosition(state.serverId, nextIndex);
+        } catch (error) {
+          this.logger?.warn(
+            { err: error, serverId: state.serverId },
+            'Failed to save announcement rotation position; rotation continues in memory',
+          );
+          return;
+        }
+        state.persistedIndex = nextIndex;
+      }
+    } finally {
+      state.rotationSaving = false;
     }
   }
 
@@ -254,6 +312,7 @@ export class AnnouncementService implements AnnouncementsServiceLike {
           state.lastRandomIndex -= 1;
         }
       }
+      this.persistRotation(state);
       return removed;
     });
   }
@@ -282,6 +341,7 @@ export class AnnouncementService implements AnnouncementsServiceLike {
       state.messages = next;
       state.nextIndex = Math.min(state.nextIndex, next.length - 1);
       state.lastRandomIndex = null;
+      this.persistRotation(state);
       return [...next];
     });
   }
@@ -458,6 +518,7 @@ export class AnnouncementService implements AnnouncementsServiceLike {
 
     if (shouldSend) {
       const selected = this.selectNextMessage(state);
+      this.persistRotation(state);
       if (selected !== null) {
         await this.dispatchSay(state.serverId, selected, 'scheduled');
       }

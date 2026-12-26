@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AnnouncementModel, InMemoryAnnouncementStore, MongoAnnouncementStore } from './index.js';
+import {
+  AnnouncementModel,
+  AnnouncementRotationModel,
+  InMemoryAnnouncementStore,
+  MongoAnnouncementStore,
+} from './index.js';
 
 describe('announcement stores', () => {
   it('stores and returns independent message copies in InMemoryAnnouncementStore', async () => {
@@ -16,6 +21,25 @@ describe('announcement stores', () => {
     const all = await store.getAll(['eu_1', 'na_1']);
     expect(all.get('eu_1')?.messages).toEqual(['Hello', 'World']);
     expect(all.has('na_1')).toBe(false);
+  });
+
+  it('keeps rotation positions separate from saved message lists in InMemoryAnnouncementStore', async () => {
+    const store = new InMemoryAnnouncementStore();
+    expect(await store.getRotationPositions(['eu_1'])).toEqual(new Map());
+
+    await store.saveRotationPosition('eu_1', 2);
+    await store.saveRotationPosition('eu_1', 1);
+
+    expect(await store.getRotationPositions(['eu_1', 'na_1'])).toEqual(new Map([['eu_1', 1]]));
+    // A saved position must not look like an admin-edited (empty) message list.
+    expect(await store.get('eu_1')).toBeNull();
+  });
+
+  it('defines server_announcement_rotations Mongoose collection with unique serverId index', () => {
+    expect(AnnouncementRotationModel.collection.name).toBe('server_announcement_rotations');
+    expect(AnnouncementRotationModel.schema.indexes()).toEqual(
+      expect.arrayContaining([[{ serverId: 1 }, expect.objectContaining({ unique: true })]]),
+    );
   });
 
   it('defines server_announcements Mongoose collection with unique serverId index', () => {
