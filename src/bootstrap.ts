@@ -67,6 +67,11 @@ import { ChatRelay } from './features/chatlog/index.js';
 import { defaultAdminIdentityService } from './features/identity/index.js';
 import { createKillstreakChannelSender, KillstreakTracker } from './features/killstreaks/index.js';
 import {
+  buildModWatchTargets,
+  formatModWatchAlert,
+  ModWatchService,
+} from './features/modwatch/index.js';
+import {
   createEscalationExecutor,
   EscalationService,
   MongoEscalationStore,
@@ -226,6 +231,17 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     playFabCustomId: config.env.PLAYFAB_CUSTOM_ID,
     steamApiKey: config.env.STEAM_API_KEY,
     cacheModel: PlayerCacheModel,
+    logger,
+  });
+  const modWatch = new ModWatchService({
+    targets: buildModWatchTargets(config.servers),
+    listServers: () => playfab.listGameServers(),
+    async notify(alert) {
+      await sendChannelMessage(discord.client, alert.channelId, {
+        content: formatModWatchAlert(alert, escapeMarkdown),
+        allowedMentions: { parse: [], roles: [...alert.pingRoleIds] },
+      });
+    },
     logger,
   });
   const transport = createEscalationTransport(escalationConfig, discord.client.rest);
@@ -637,6 +653,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     router,
     punishments,
     playfab,
+    modWatch,
     policy,
     policyStore,
     policyNotifications,
@@ -941,6 +958,9 @@ export function createApplication(
       cleanup.push({ name: 'status', stop: () => runtime.status.stop() });
       await runtime.status.start();
       checkRunning();
+      // Reads the PlayFab server listing only: no RCON, so it can start last and stop first.
+      cleanup.push({ name: 'mod watch', stop: () => runtime.modWatch.stop() });
+      runtime.modWatch.start();
       runtime.enableAppeals();
       logger.info({ servers: config.servers.map((server) => server.id) }, 'Frezz started');
     } catch (error) {
