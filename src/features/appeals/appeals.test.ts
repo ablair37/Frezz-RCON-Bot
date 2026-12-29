@@ -828,6 +828,63 @@ describe('review findings on #161 (service)', () => {
     expect(await h.service.reconcileTickets()).toBe(2);
     expect(h.deleteTicket.mock.calls).toEqual([[orphanNoRow], [orphanFailed]]);
   });
+
+  it('[C5] never deletes after its signal aborts, even when an in-flight read resolves late', async () => {
+    const h = harness();
+    const orphans = ['100000000000000050', '100000000000000051'];
+    h.listTickets.mockResolvedValue(
+      orphans.map((channelId, index) => ({
+        channelId,
+        appealId: `00000000-0000-4000-8000-00000000000${index}`,
+      })),
+    );
+    let release!: (row: Appeal | null) => void;
+    const get = vi.spyOn(h.store, 'get').mockImplementationOnce(
+      () =>
+        new Promise<Appeal | null>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const controller = new AbortController();
+    const reconciling = h.service.reconcileTickets(controller.signal);
+    await vi.waitFor(() => expect(get).toHaveBeenCalledOnce());
+    controller.abort();
+    // The late read says "unowned", but the deadline already passed: nothing may be deleted.
+    release(null);
+    expect(await reconciling).toBe(0);
+    expect(h.deleteTicket).not.toHaveBeenCalled();
+    expect(get).toHaveBeenCalledOnce();
+  });
+
+  it('[C5] starts no ticket listing when the signal is already aborted', async () => {
+    const h = harness();
+    const controller = new AbortController();
+    controller.abort();
+    expect(await h.service.reconcileTickets(controller.signal)).toBe(0);
+    expect(h.listTickets).not.toHaveBeenCalled();
+  });
+
+  it('[C5] reads no appeal row when aborted while listing tickets', async () => {
+    const h = harness();
+    let release!: (tickets: { channelId: string; appealId: string }[]) => void;
+    h.listTickets.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    const get = vi.spyOn(h.store, 'get');
+    const controller = new AbortController();
+    const reconciling = h.service.reconcileTickets(controller.signal);
+    await vi.waitFor(() => expect(h.listTickets).toHaveBeenCalledOnce());
+    controller.abort();
+    release([
+      { channelId: '100000000000000050', appealId: '00000000-0000-4000-8000-0000000000ad' },
+    ]);
+    expect(await reconciling).toBe(0);
+    expect(get).not.toHaveBeenCalled();
+    expect(h.deleteTicket).not.toHaveBeenCalled();
+  });
 });
 
 describe('approval unban executor (shared policy + PunishmentService)', () => {
