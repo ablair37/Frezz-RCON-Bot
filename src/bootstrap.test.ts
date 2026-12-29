@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { Client, type Interaction, type ModalBuilder } from 'discord.js';
 import mongoose from 'mongoose';
 import { pino } from 'pino';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createApplication,
   createRuntimeServices,
@@ -1184,6 +1184,11 @@ describe('production composition with external I/O stubbed', () => {
   describe('admin activity events during startup recovery (#125)', () => {
     const onlineId = '1122334455667788';
     const offlineId = 'AABBCCDDEEFF0011';
+    // Recovery splits rows at UTC midnight, so these cases must not depend on the real clock (#195).
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+    });
 
     function openRow(playFabId: string, startedAt: Date) {
       return {
@@ -1320,20 +1325,44 @@ describe('production composition with external I/O stubbed', () => {
       return rows;
     }
 
-    it('closes a recovered session when its server disconnects mid-recovery', async () => {
-      const startedAt = new Date(Date.now() - 60_000);
-      const { app, store, disconnectedAt } = setupRecovery(
-        // The online admin is recovered first; closing the stale row gives the disconnect a window.
-        [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
-        (live) => live.disconnect(),
-      );
-      await app.start();
-      const tracker = app.services!.admins.activity;
-      expect(tracker.getActiveSessions()).toEqual([]);
-      expect(await store.findOpenActivity()).toEqual([]);
-      const rows = await store.findActivityInRange('0000-00-00', '9999-99-99', 'eu_1');
-      expect(rows.find((row) => row.playFabId === onlineId)?.endedAt).toEqual(disconnectedAt);
-    });
+    it.each([
+      [
+        'at midday',
+        '2026-12-18T12:00:00Z',
+        [['2026-12-18T11:59:00.000Z', '2026-12-18T12:00:00.000Z']],
+      ],
+      // The session started at 23:59:16, so recovery splits it at midnight (#195).
+      [
+        '16 s after UTC midnight',
+        '2026-12-18T00:00:16Z',
+        [
+          ['2026-12-17T23:59:16.000Z', '2026-12-18T00:00:00.000Z'],
+          ['2026-12-18T00:00:00.000Z', '2026-12-18T00:00:16.000Z'],
+        ],
+      ],
+    ])(
+      'closes a recovered session when its server disconnects mid-recovery %s',
+      async (_, now, segments) => {
+        vi.setSystemTime(new Date(now));
+        const startedAt = new Date(Date.now() - 60_000);
+        const { app, store, disconnectedAt } = setupRecovery(
+          // The online admin is recovered first; closing the stale row gives the disconnect a window.
+          [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
+          (live) => live.disconnect(),
+        );
+        // Move past the disconnect so a session stamped with "now" instead of it fails.
+        vi.setSystemTime(disconnectedAt.getTime() + 5_000);
+        await app.start();
+        const tracker = app.services!.admins.activity;
+        expect(tracker.getActiveSessions()).toEqual([]);
+        expect(await store.findOpenActivity()).toEqual([]);
+        const rows = await expectNoOverlap(store);
+        expect(rows.at(-1)!.endedAt).toEqual(disconnectedAt);
+        expect(
+          rows.map((row) => [row.startedAt.toISOString(), row.endedAt!.toISOString()]),
+        ).toEqual(segments);
+      },
+    );
 
     it('closes a recovered session when the admin logs out mid-recovery', async () => {
       const startedAt = new Date(Date.now() - 60_000);
@@ -1352,6 +1381,8 @@ describe('production composition with external I/O stubbed', () => {
       const { app, store, disconnectedAt } = setupRecovery([openRow(onlineId, startedAt)], (live) =>
         live.disconnect(),
       );
+      // Move past the disconnect so a session stamped with "now" instead of it fails.
+      vi.setSystemTime(disconnectedAt.getTime() + 5_000);
       await app.start();
       expect(app.services!.admins.activity.getActiveSessions()).toEqual([]);
       expect(await store.findOpenActivity()).toEqual([]);
