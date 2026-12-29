@@ -266,6 +266,26 @@ while RCON remains open, within the application's existing four-second command d
 A late send completion cannot restart the scheduler. Servers with announcements disabled or
 omitted do not broadcast; admins can still manage their saved lists.
 
+## Mod watch
+
+A Mordhau server downloads its mods once, at boot. If that download fails (for example the host
+restarts the server before its network is ready), the server runs without mods until someone
+restarts it, and nothing on RCON says so. Per-server `servers[].modWatch` settings watch for it:
+
+- `enabled` (default `false`), `gamePort` and `expectedMods` (both required when enabled), and an
+  optional `gameHost`. `gameHost` and `gamePort` are the **game** address as the server browser
+  lists it (an IP, not the RCON port); `gameHost` defaults to `rcon.host`.
+- Every 5 minutes the bot reads Mordhau's PlayFab server listing (it needs `PLAYFAB_CUSTOM_ID`) and
+  compares the server's listed mod count with `expectedMods`.
+- After two checks in a row with fewer mods, it posts one alert in `serverDown.channel`, pinging
+  `serverDown.pingRoles`. Without a channel the alert is only logged (`mod_watch_alert`).
+- It alerts once per boot. It can alert again after the listing is healthy, or after the server's
+  listed run time drops (a restart).
+- A server missing from the listing, or a failed listing read, never alerts; `serverDown` covers
+  outages.
+
+The bot only alerts. It cannot restart a server.
+
 ## Startup smoke test
 
 Run `npm run smoke` (also executed in CI on every PR) to boot the real `createApplication` /

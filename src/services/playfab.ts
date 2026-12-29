@@ -137,6 +137,21 @@ const playFabCombinedInfoDataSchema = z.object({
   }),
 });
 
+// Lenient on purpose: the server browser listing is Mordhau's, not ours, and extra or missing
+// fields must not break the read.
+const playFabCurrentGamesDataSchema = z.object({
+  Games: z
+    .array(
+      z.object({
+        ServerIPV4Address: z.string().nullish(),
+        ServerPort: z.number().nullish(),
+        RunTime: z.number().nullish(),
+        Tags: z.record(z.string(), z.unknown()).nullish(),
+      }),
+    )
+    .optional(),
+});
+
 const steamSummariesResponseSchema = z.object({
   response: z
     .object({
@@ -268,6 +283,19 @@ export interface PlayerRankStats {
   teamfight: PlayerRankModeStats;
   duel: PlayerRankModeStats;
   casual: PlayerRankModeStats;
+}
+
+/** One dedicated server as shown in Mordhau's PlayFab server browser listing. */
+export interface GameServerListing {
+  /** Game (not RCON) address of the server. */
+  host: string;
+  port: number;
+  /** PlayFab `RunTime` for the game session; `null` when the listing omits it. */
+  runTime: number | null;
+  /** mod.io IDs from `Tags.Mods`; empty when the server lists no mods. */
+  modIds: string[];
+  /** `Tags.IsModded`; `null` when the listing omits it. */
+  isModded: boolean | null;
 }
 
 export interface PlayFabLogger {
@@ -716,6 +744,51 @@ export class PlayFabService {
 
     const stats = await promise;
     return stats ? cloneRankStats(stats) : null;
+  }
+
+  /**
+   * Reads Mordhau's server browser listing (`/Client/GetCurrentGames`). Never cached: callers
+   * want the live state. Needs `playFabCustomId`, because the listing is a Client API call.
+   */
+  async listGameServers(): Promise<GameServerListing[]> {
+    const endpoint = '/Client/GetCurrentGames';
+    if (!this.playFabCustomId) {
+      throw new PlayFabConfigError(
+        'The server listing needs playFabCustomId (PLAYFAB_CUSTOM_ID): it is a Client API call',
+      );
+    }
+    const data = await this.clientPlayFabPost(endpoint, {});
+    const parsed = playFabCurrentGamesDataSchema.safeParse(data);
+    if (!parsed.success || !parsed.data.Games) {
+      throw new PlayFabApiError(endpoint, `PlayFab ${endpoint} returned an invalid server listing`);
+    }
+    const listings: GameServerListing[] = [];
+    for (const game of parsed.data.Games) {
+      const host = asNonEmptyString(game.ServerIPV4Address);
+      const port = game.ServerPort;
+      if (!host || typeof port !== 'number') continue;
+      const rawMods = game.Tags?.Mods;
+      const rawModded = game.Tags?.IsModded;
+      listings.push({
+        host,
+        port,
+        runTime: typeof game.RunTime === 'number' ? game.RunTime : null,
+        modIds:
+          typeof rawMods === 'string'
+            ? rawMods
+                .split(',')
+                .map((id) => id.trim())
+                .filter((id) => id.length > 0)
+            : [],
+        isModded:
+          typeof rawModded === 'string'
+            ? rawModded.trim().toLowerCase() === 'true'
+            : typeof rawModded === 'boolean'
+              ? rawModded
+              : null,
+      });
+    }
+    return listings;
   }
 
   /** Looks up a single player by canonical 14-16 char hexadecimal PlayFab ID. */
@@ -1708,7 +1781,14 @@ export class PlayFabService {
     if (this.playFabSecretKey) {
       return this.rawPlayFabPost(endpoint, body, { 'X-SecretKey': this.playFabSecretKey });
     }
+    return this.clientPlayFabPost(endpoint, body);
+  }
 
+  /** Session-ticket (Client API) request with one re-login on an expired ticket. */
+  private async clientPlayFabPost(
+    endpoint: string,
+    body: Record<string, unknown>,
+  ): Promise<unknown> {
     const ticket = await this.ensureClientSessionTicket();
     try {
       return await this.rawPlayFabPost(endpoint, body, { 'X-Authorization': ticket });

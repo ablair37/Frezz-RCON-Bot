@@ -167,6 +167,12 @@
         "channel": "100000000000000011",
         "pingRoles": ["100000000000000002"]
       },
+      "modWatch": {
+        "enabled": false,
+        "gameHost": "203.0.113.10",
+        "gamePort": 7777,
+        "expectedMods": 18
+      },
       "logChannels": {
         "chat": "100000000000000012",
         "punishments": "100000000000000013",

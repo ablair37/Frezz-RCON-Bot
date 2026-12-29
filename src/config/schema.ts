@@ -388,6 +388,30 @@ const serverSchema = z.strictObject({
     })
     .prefault({}),
 
+  /**
+   * Alerts (in `serverDown.channel`, pinging `serverDown.pingRoles`) when the server browser
+   * lists this server with fewer mods than expected, i.e. it booted without its mods (#212).
+   */
+  modWatch: z
+    .strictObject({
+      enabled: z.boolean().default(false),
+      /** Game (not RCON) IP as the server browser lists it; defaults to `rcon.host`. */
+      gameHost: z.string().min(1).optional(),
+      /** Game (not RCON) port. */
+      gamePort: z.number().int().min(1).max(65535).optional(),
+      /** Alert when the listing shows fewer mods than this. */
+      expectedMods: positiveInt.optional(),
+    })
+    .refine((watch) => !watch.enabled || watch.gamePort !== undefined, {
+      message: 'gamePort is required when the mod watch is enabled',
+      path: ['gamePort'],
+    })
+    .refine((watch) => !watch.enabled || watch.expectedMods !== undefined, {
+      message: 'expectedMods is required when the mod watch is enabled',
+      path: ['expectedMods'],
+    })
+    .optional(),
+
   logChannels: z
     .strictObject({
       chat: snowflake.optional(),

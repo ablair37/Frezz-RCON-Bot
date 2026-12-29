@@ -24,6 +24,7 @@ export {
   normalizePlayFabId,
   normalizeSteamId64,
   parsePlayerId,
+  type GameServerListing,
   type ParsedPlayerId,
   type PlayFabLogger,
   type PlayFabServiceOptions,
