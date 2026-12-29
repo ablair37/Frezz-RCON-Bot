@@ -31,9 +31,15 @@ export function isBroadcastPacketId(id: number): boolean {
   return id >= BROADCAST_PACKET_ID_MIN && id <= BROADCAST_PACKET_ID_MAX;
 }
 
-/** True for a Mordhau broadcast: a broadcast-range id (real wire shape) or the Broadcast type. */
+/**
+ * True for a Mordhau broadcast: a ResponseValue packet with a broadcast-range id (real wire
+ * shape), or the Broadcast type. Other packet types keep their own handling whatever their id.
+ */
 export function isBroadcastPacket(packet: Pick<RconPacket, 'id' | 'type'>): boolean {
-  return isBroadcastPacketId(packet.id) || packet.type === PacketType.Broadcast;
+  return (
+    packet.type === PacketType.Broadcast ||
+    (packet.type === PacketType.ResponseValue && isBroadcastPacketId(packet.id))
+  );
 }
 
 export interface RconPacket {

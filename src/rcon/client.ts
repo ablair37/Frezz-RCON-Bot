@@ -407,7 +407,7 @@ export class RconClient extends EventEmitter<RconClientEvents> {
   }
 
   private dispatchPacket(socket: Socket, packet: RconPacket): void {
-    // Route Mordhau broadcasts by their fixed ids (real servers send type 0, ids 54325-54330) or by the
+    // Route Mordhau broadcasts by their fixed ids (real servers send type 0, ids 54321-54330) or by the
     // Broadcast type, never by "any unknown id": other stray replies stay unhandled.
     if (isBroadcastPacket(packet)) {
       const cleaned = packet.body.toString('utf8').replace(/[\r\n]+$/, '');

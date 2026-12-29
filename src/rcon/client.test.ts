@@ -246,7 +246,7 @@ describe('RconClient', () => {
     expect(broadcasts).toEqual(['Chat: 123, Alice, (All) hello world']);
   });
 
-  it('emits real Mordhau broadcasts (ResponseValue, ids 54325-54330), even while a command is in flight', async () => {
+  it('emits real Mordhau broadcasts (ResponseValue, ids 54321-54330), even while a command is in flight', async () => {
     let replyTo: (() => void) | null = null;
     const server = await startServer({
       onCommand: (packet, socket) => {
@@ -282,6 +282,21 @@ describe('RconClient', () => {
     ]);
   });
 
+  it('leaves a non-ResponseValue packet with a broadcast id to its own handler', async () => {
+    const server = await startServer();
+    const client = makeClient(server.port);
+    const broadcasts: string[] = [];
+    const unhandled: Array<{ id: number; type: number }> = [];
+    client.on('broadcast', (msg) => broadcasts.push(msg));
+    client.on('unhandledPacket', ({ id, type }) => unhandled.push({ id, type }));
+
+    await client.connect();
+    server.sendRaw(encodePacket(BROADCAST_PACKET_ID, PacketType.AuthResponse, 'not a broadcast'));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(broadcasts).toEqual([]);
+    expect(unhandled).toEqual([{ id: BROADCAST_PACKET_ID, type: PacketType.AuthResponse }]);
+  });
   it('never sends a command with a broadcast packet id', async () => {
     const ids: number[] = [];
     const server = await startServer({
