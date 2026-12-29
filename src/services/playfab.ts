@@ -137,20 +137,54 @@ const playFabCombinedInfoDataSchema = z.object({
   }),
 });
 
-// Lenient on purpose: the server browser listing is Mordhau's, not ours, and extra or missing
-// fields must not break the read.
+// Lenient on purpose: the server browser listing is Mordhau's, not ours. Entries are read one by
+// one, so a single odd entry is skipped instead of failing the whole listing.
 const playFabCurrentGamesDataSchema = z.object({
-  Games: z
-    .array(
-      z.object({
-        ServerIPV4Address: z.string().nullish(),
-        ServerPort: z.number().nullish(),
-        RunTime: z.number().nullish(),
-        Tags: z.record(z.string(), z.unknown()).nullish(),
-      }),
-    )
-    .optional(),
+  Games: z.array(z.unknown()).optional(),
 });
+
+/** Accepts a finite number or a numeric string (PlayFab tags are strings). */
+function asFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value !== 'string' || value.trim() === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** Mod IDs from `Tags.Mods`: a comma-separated string, or a list of strings/numbers. */
+function parseModIds(value: unknown): string[] {
+  const parts: unknown[] =
+    typeof value === 'string' ? value.split(',') : Array.isArray(value) ? value : [];
+  return parts
+    .map((part) => (typeof part === 'number' ? String(part) : typeof part === 'string' ? part : ''))
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+}
+
+function parseGameListing(raw: unknown): GameServerListing | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const game = raw as Record<string, unknown>;
+  const host = asNonEmptyString(game.ServerIPV4Address);
+  const port = asFiniteNumber(game.ServerPort);
+  if (!host || port === null) return null;
+  const tags =
+    typeof game.Tags === 'object' && game.Tags !== null
+      ? (game.Tags as Record<string, unknown>)
+      : {};
+  const rawModded = tags.IsModded;
+  return {
+    host,
+    port,
+    runTime: asFiniteNumber(game.RunTime),
+    modIds: parseModIds(tags.Mods),
+    isModded:
+      typeof rawModded === 'string'
+        ? rawModded.trim().toLowerCase() === 'true'
+        : typeof rawModded === 'boolean'
+          ? rawModded
+          : null,
+  };
+}
 
 const steamSummariesResponseSchema = z.object({
   response: z
@@ -764,29 +798,8 @@ export class PlayFabService {
     }
     const listings: GameServerListing[] = [];
     for (const game of parsed.data.Games) {
-      const host = asNonEmptyString(game.ServerIPV4Address);
-      const port = game.ServerPort;
-      if (!host || typeof port !== 'number') continue;
-      const rawMods = game.Tags?.Mods;
-      const rawModded = game.Tags?.IsModded;
-      listings.push({
-        host,
-        port,
-        runTime: typeof game.RunTime === 'number' ? game.RunTime : null,
-        modIds:
-          typeof rawMods === 'string'
-            ? rawMods
-                .split(',')
-                .map((id) => id.trim())
-                .filter((id) => id.length > 0)
-            : [],
-        isModded:
-          typeof rawModded === 'string'
-            ? rawModded.trim().toLowerCase() === 'true'
-            : typeof rawModded === 'boolean'
-              ? rawModded
-              : null,
-      });
+      const listing = parseGameListing(game);
+      if (listing) listings.push(listing);
     }
     return listings;
   }

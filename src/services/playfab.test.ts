@@ -1186,6 +1186,28 @@ describe('Server listing (GetCurrentGames)', () => {
     ]);
   });
 
+  it('skips an odd entry instead of failing the listing, and reads other field shapes', async () => {
+    const { fetchMock } = listingFetch({
+      Games: [
+        'not an object',
+        null,
+        { ServerIPV4Address: '203.0.113.7', ServerPort: 'seven', Tags: { Mods: '1' } },
+        { ServerIPV4Address: '203.0.113.8', ServerPort: '7737', RunTime: '90', Tags: 'odd' },
+        {
+          ServerIPV4Address: '203.0.113.9',
+          ServerPort: 7737,
+          Tags: { Mods: [1001, ' 1002 ', ''] },
+        },
+      ],
+    });
+    const service = new PlayFabService({ playFabCustomId: 'custom', fetch: fetchMock });
+
+    await expect(service.listGameServers()).resolves.toEqual([
+      { host: '203.0.113.8', port: 7737, runTime: 90, modIds: [], isModded: null },
+      { host: '203.0.113.9', port: 7737, runTime: null, modIds: ['1001', '1002'], isModded: null },
+    ]);
+  });
+
   it('reads the listing live every time and logs in again on an expired ticket', async () => {
     const { fetchMock, counts } = listingFetch({ Games: [] }, { expireFirstTicket: true });
     const service = new PlayFabService({ playFabCustomId: 'custom', fetch: fetchMock });

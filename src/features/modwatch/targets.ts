@@ -1,25 +1,31 @@
 import type { ServerFileConfig } from '../../config/index.js';
 import type { ModWatchAlert, ModWatchTarget } from './service.js';
 
-type ModWatchServerConfig = Pick<ServerFileConfig, 'id' | 'name' | 'modWatch' | 'serverDown'> & {
-  rcon: Pick<ServerFileConfig['rcon'], 'host'>;
-};
+type ModWatchServerConfig = Pick<ServerFileConfig, 'id' | 'name' | 'modWatch' | 'serverDown'>;
 
 /** Builds the watch list from config: one target per server with `modWatch.enabled`. */
 export function buildModWatchTargets(servers: readonly ModWatchServerConfig[]): ModWatchTarget[] {
   const targets: ModWatchTarget[] = [];
   for (const server of servers) {
     const watch = server.modWatch;
-    // Absent means off. The schema requires both when enabled; the check also narrows the types.
-    if (!watch?.enabled || watch.gamePort === undefined || watch.expectedMods === undefined)
+    const channelId = server.serverDown.channel;
+    // Absent means off. The schema requires all of these when enabled; the check also narrows
+    // the types and keeps a server that cannot be matched or alerted on off the watch list.
+    if (
+      !watch?.enabled ||
+      watch.gameHost === undefined ||
+      watch.gamePort === undefined ||
+      watch.expectedMods === undefined ||
+      !channelId
+    )
       continue;
     targets.push({
       serverId: server.id,
       serverName: server.name,
-      host: watch.gameHost ?? server.rcon.host,
+      host: watch.gameHost,
       port: watch.gamePort,
       expectedMods: watch.expectedMods,
-      channelId: server.serverDown.channel ?? null,
+      channelId,
       pingRoleIds: [...server.serverDown.pingRoles],
     });
   }

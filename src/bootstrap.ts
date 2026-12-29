@@ -237,10 +237,12 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     targets: buildModWatchTargets(config.servers),
     listServers: () => playfab.listGameServers(),
     async notify(alert) {
-      await sendChannelMessage(discord.client, alert.channelId, {
+      const sent = await sendChannelMessage(discord.client, alert.channelId, {
         content: formatModWatchAlert(alert, escapeMarkdown),
         allowedMentions: { parse: [], roles: [...alert.pingRoleIds] },
       });
+      // Not posted means not delivered: reject so the watch retries instead of going quiet.
+      if (!sent) throw new Error(`Mod watch alert for ${alert.serverId} was not posted`);
     },
     logger,
   });

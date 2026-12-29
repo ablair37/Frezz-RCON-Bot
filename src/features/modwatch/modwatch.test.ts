@@ -202,7 +202,6 @@ describe('buildModWatchTargets', () => {
   const server = {
     id: 'dc',
     name: 'Duels DC',
-    rcon: { host: '203.0.113.4' },
     serverDown: {
       afterMinutes: 5,
       channel: '100000000000000011',
@@ -215,20 +214,19 @@ describe('buildModWatchTargets', () => {
     expect(buildModWatchTargets([{ ...server, modWatch: undefined }])).toEqual([]);
   });
 
-  it('uses the RCON host unless a game host is set', () => {
-    const modWatch = { enabled: true, gamePort: 7737, expectedMods: 18 };
+  const modWatch = { enabled: true, gameHost: '203.0.113.4', gamePort: 7737, expectedMods: 18 };
+
+  it('builds a target from the game address and the serverDown channel and roles', () => {
     expect(buildModWatchTargets([{ ...server, modWatch }])).toEqual([dc]);
-    expect(
-      buildModWatchTargets([{ ...server, modWatch: { ...modWatch, gameHost: '198.51.100.9' } }]),
-    ).toEqual([{ ...dc, host: '198.51.100.9' }]);
   });
 
-  it('has no channel when serverDown.channel is not set', () => {
-    const modWatch = { enabled: true, gamePort: 7737, expectedMods: 18 };
-    const [target] = buildModWatchTargets([
-      { ...server, serverDown: { afterMinutes: 5, pingRoles: [] }, modWatch },
-    ]);
-    expect(target).toMatchObject({ channelId: null, pingRoleIds: [] });
+  it('never watches a server it could not match or alert on', () => {
+    expect(
+      buildModWatchTargets([
+        { ...server, modWatch: { ...modWatch, gameHost: undefined } },
+        { ...server, serverDown: { afterMinutes: 5, pingRoles: [] }, modWatch },
+      ]),
+    ).toEqual([]);
   });
 });
 
@@ -238,7 +236,7 @@ describe('formatModWatchAlert', () => {
     serverName: 'Duels *DC*',
     expectedMods: 18,
     foundMods: 0,
-    channelId: null,
+    channelId: '100000000000000011',
     pingRoleIds: ['1', '2'],
   };
 

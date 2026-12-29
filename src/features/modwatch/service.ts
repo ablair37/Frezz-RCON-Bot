@@ -9,12 +9,12 @@ export const DEFAULT_MOD_WATCH_CONFIRM_CHECKS = 2;
 export interface ModWatchTarget {
   serverId: string;
   serverName: string;
-  /** Game (not RCON) address, as the server browser lists it. */
+  /** Game (not RCON) public IPv4 address, as the server browser lists it. */
   host: string;
   port: number;
   /** Alert when the listing shows fewer mods than this. */
   expectedMods: number;
-  channelId: string | null;
+  channelId: string;
   pingRoleIds: readonly string[];
 }
 
@@ -23,7 +23,7 @@ export interface ModWatchAlert {
   serverName: string;
   expectedMods: number;
   foundMods: number;
-  channelId: string | null;
+  channelId: string;
   pingRoleIds: readonly string[];
 }
 

@@ -272,13 +272,15 @@ A Mordhau server downloads its mods once, at boot. If that download fails (for e
 restarts the server before its network is ready), the server runs without mods until someone
 restarts it, and nothing on RCON says so. Per-server `servers[].modWatch` settings watch for it:
 
-- `enabled` (default `false`), `gamePort` and `expectedMods` (both required when enabled), and an
-  optional `gameHost`. `gameHost` and `gamePort` are the **game** address as the server browser
-  lists it (an IP, not the RCON port); `gameHost` defaults to `rcon.host`.
+- `enabled` (default `false`), plus `gameHost`, `gamePort` and `expectedMods`, all required when
+  enabled. `gameHost` and `gamePort` are the **game** address as the server browser lists it: the
+  server's public IPv4 address and game port, not the RCON address. `serverDown.channel` is also
+  required when enabled, because the alert is posted there.
 - Every 5 minutes the bot reads Mordhau's PlayFab server listing (it needs `PLAYFAB_CUSTOM_ID`) and
   compares the server's listed mod count with `expectedMods`.
 - After two checks in a row with fewer mods, it posts one alert in `serverDown.channel`, pinging
-  `serverDown.pingRoles`. Without a channel the alert is only logged (`mod_watch_alert`).
+  `serverDown.pingRoles`, and logs `mod_watch_alert`. An alert that could not be posted is retried
+  on the next check.
 - It alerts once per boot. It can alert again after the listing is healthy, or after the server's
   listed run time drops (a restart).
 - A server missing from the listing, or a failed listing read, never alerts; `serverDown` covers
