@@ -90,7 +90,10 @@ logged again. A global ban or mute takes one moderation policy admission for all
 When enabled, startup creates the appeals lock index before Discord login. An index failure
 stops startup so the database guards cannot be bypassed. After login the bot ensures the
 pinned panel exists and reconciles orphan ticket channels; failures in either Discord step
-are logged and startup continues. Appeal controls become available after startup completes.
+are logged and startup continues. Both steps share a 30-second startup deadline: if they take
+longer, a warning is logged, startup continues, and reconciliation stops after its current
+step, so the next startup deletes any orphans that remain. A stop request ends them the same
+way. Appeal controls become available after startup completes.
 Disabled controls receive an explicit unavailable reply. During shutdown, new interactions
 are refused and accepted interactions share the existing four-second command drain before
 RCON, Discord and MongoDB close. If that deadline expires, check the saved appeal and live

@@ -2177,6 +2177,104 @@ describe('ban appeals startup', () => {
     await decision;
   });
 
+  /** 50 orphan tickets (the category cap); each Mongo read and Discord delete takes 4 s. */
+  function slowTickets(h: ReturnType<typeof configure>) {
+    const channels = Array.from({ length: 50 }, (_, index) => {
+      const suffix = String(index).padStart(2, '0');
+      return {
+        id: `1000000000000001${suffix}`,
+        parent_id: category,
+        topic: `Ban appeal ${id.slice(0, -2)}${suffix}`,
+      };
+    });
+    h.get.mockImplementation((route: string) =>
+      Promise.resolve(route.includes('/pins') ? { items: [] } : channels),
+    );
+    const read = vi
+      .spyOn(MongoAppealStore.prototype, 'get')
+      .mockImplementation(
+        () => new Promise<Appeal | null>((resolve) => setTimeout(() => resolve(null), 4000)),
+      );
+    h.remove.mockImplementation(
+      () =>
+        new Promise<void>((resolve) =>
+          setTimeout(() => {
+            h.order.push('appeal:delete');
+            resolve();
+          }, 4000),
+        ),
+    );
+    return read;
+  }
+
+  it('bounds slow ticket reconciliation with an aggregate startup deadline', async () => {
+    const h = configure();
+    const read = slowTickets(h);
+    const warn = vi.spyOn(logger, 'warn');
+    vi.useFakeTimers();
+    let started = false;
+    const starting = h.app.start().then(() => {
+      started = true;
+    });
+    // Serially, 50 tickets would hold RCON, AdminGuard and AutoMod back for ~400 s.
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(started).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_001);
+    expect(started).toBe(true);
+    await starting;
+    const runtime = h.app.services!;
+    expect(runtime.manager.start).toHaveBeenCalledOnce();
+    expect(runtime.status.start).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ deadlineMs: 30_000 }),
+      expect.stringContaining('deadline'),
+    );
+    const ready = button();
+    await handler()(ready as unknown as Interaction);
+    expect(ready.showModal).toHaveBeenCalledOnce();
+    // Reads at 0/8/16/24 s and deletes at 4/12/20/28 s; the delete in flight at 30 s may land,
+    // but nothing new is read or deleted after the deadline.
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(h.remove).toHaveBeenCalledTimes(4);
+  });
+
+  it('stops housekeeping on a stop request: controls never open and dependencies close within the bound', async () => {
+    const h = configure();
+    const read = slowTickets(h);
+    vi.useFakeTimers();
+    const starting = h.app.start();
+    const failed = expect(starting).rejects.toThrow('Application stopped during startup');
+    // At 6 s the first read is done and its delete is in flight until 8 s.
+    await vi.advanceTimersByTimeAsync(6_000);
+    let stopped = false;
+    const stopping = h.app.stop().then(() => {
+      stopped = true;
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(stopped).toBe(true);
+    await Promise.all([failed, stopping]);
+    const runtime = h.app.services!;
+    expect(runtime.relay.start).not.toHaveBeenCalled();
+    expect(runtime.manager.start).not.toHaveBeenCalled();
+    expect(runtime.status.start).not.toHaveBeenCalled();
+    const late = button();
+    await handler()(late as unknown as Interaction);
+    expect(late.showModal).not.toHaveBeenCalled();
+    expect(late.reply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining('starting or stopping') as unknown,
+      }),
+    );
+    // The in-flight delete settles before Discord and MongoDB close; nothing starts after.
+    expect(h.order.indexOf('appeal:delete')).toBeLessThan(h.order.indexOf('discord:stop'));
+    expect(h.order.indexOf('discord:stop')).toBeLessThan(h.order.indexOf('db:stop'));
+    expect(h.deps.disconnect).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(read).toHaveBeenCalledOnce();
+    expect(h.remove).toHaveBeenCalledOnce();
+  });
+
   describe('global ban approval through the shared global unban path (#117 slice c)', () => {
     const ok = () => Promise.resolve('Command processed successfully');
     /** Starts the runtime with a GLOBAL ban appeal; eu_2's reply (or offline state) varies. */

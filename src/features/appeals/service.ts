@@ -658,12 +658,19 @@ export class AppealService {
   /**
    * Delete ticket channels no appeal row owns: a creation that finished after the bot gave up
    * or restarted. Run once after login; returns how many were deleted.
+   *
+   * Once `signal` aborts, no further read or delete starts: a read that resolves late never
+   * leads to a delete, because the row it returned may no longer be current. A delete already
+   * sent before the abort may still land; the next startup checks the remaining tickets.
    */
-  async reconcileTickets(): Promise<number> {
-    if (!this.options.listTickets || !this.options.deleteTicket) return 0;
+  async reconcileTickets(signal?: AbortSignal): Promise<number> {
+    if (!this.options.listTickets || !this.options.deleteTicket || signal?.aborted) return 0;
     let removed = 0;
-    for (const { channelId, appealId } of await appealBound(this.options.listTickets(), 15_000)) {
+    const tickets = await appealBound(this.options.listTickets(), 15_000);
+    for (const { channelId, appealId } of tickets) {
+      if (signal?.aborted) break;
       const appeal = await appealBound(this.options.store.get(appealId));
+      if (signal?.aborted) break;
       if (appeal?.ticket?.channelId === channelId) continue;
       // Possibly still being created by a request in flight right now.
       if (appeal?.status === 'opening' && !this.stale(appeal.date, STALE_OPENING_MS)) continue;
