@@ -260,16 +260,72 @@ describe('killstreak Discord runtime reports', () => {
     'keeps the other announcement path when %s fails',
     async (failed) => {
       const h = await killstreakRuntime();
-      if (failed === 'Discord') h.send.mockRejectedValue(new Error('Discord unavailable'));
-      else h.rcon.mockRejectedValue(new Error('RCON unavailable'));
+      const error = new Error(`${failed} unavailable`);
+      const logged = vi.spyOn(logger, 'error');
+      if (failed === 'Discord') h.send.mockRejectedValue(error);
+      else h.rcon.mockRejectedValue(error);
       h.runtime.manager.emit('killfeed', killstreakEvent());
       await nextTurn();
       await h.runtime.drain();
       expect(h.send).toHaveBeenCalledOnce();
       expect(h.rcon).toHaveBeenCalledWith('eu_1', 'say First blood: Alice!');
+      expect(logged).toHaveBeenCalledOnce();
+      if (failed === 'Discord')
+        expect(logged).toHaveBeenCalledWith(
+          { err: error, service: 'killstreak report' },
+          'Runtime event handler failed',
+        );
       await expect(h.app.stop()).resolves.toBeUndefined();
     },
   );
+
+  it('sends the next in-game announcement from the same kill while Discord is held', async () => {
+    const h = await killstreakRuntime((config) => {
+      config.killstreaks.messages = { '1': 'Kill {player}' };
+    });
+    for (let i = 0; i < 5; i++) {
+      h.runtime.manager.emit('killfeed', killstreakEvent());
+      await nextTurn();
+      await h.runtime.drain();
+    }
+    let release!: () => void;
+    h.send.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    try {
+      h.runtime.manager.emit('killfeed', killstreakEvent('eu_1', true));
+      await nextTurn();
+      // Bob's milestone report is still pending. His next in-game line must not wait.
+      expect(h.rcon.mock.calls.filter(([, command]) => command.startsWith('say '))).toEqual([
+        ['eu_1', 'say Kill Alice'],
+        ['eu_1', 'say Kill Bob'],
+        ['eu_1', "say Bob ended Alice's 5 kill streak!"],
+      ]);
+      expect(h.send).toHaveBeenCalledWith({
+        content: 'EU 1: Kill Bob',
+        allowedMentions: { parse: [] },
+      });
+    } finally {
+      release();
+      await h.runtime.drain();
+    }
+  });
+
+  it('escapes hostile player names and disables mentions through the runtime transport', async () => {
+    const h = await killstreakRuntime();
+    const event = killstreakEvent();
+    event.event.killerName = '@everyone **x** <@123456789012345678>';
+    h.runtime.manager.emit('killfeed', event);
+    await nextTurn();
+    await h.runtime.drain();
+    expect(h.fetch).toHaveBeenCalledWith('100000000000000088');
+    expect(h.send).toHaveBeenCalledExactlyOnceWith({
+      content: 'EU 1: First blood: @\u200beveryone \\*\\*x\\*\\* <@\u200b123456789012345678>!',
+      allowedMentions: { parse: [] },
+    });
+  });
 
   it('drains an accepted report before stopping Discord and stops new killfeed intake', async () => {
     const h = await killstreakRuntime((config) => {
@@ -309,13 +365,13 @@ describe('killstreak Discord runtime reports', () => {
     }
     expect(h.send).toHaveBeenCalledOnce();
     let release!: () => void;
-    h.send.mockReturnValueOnce(
-      new Promise<void>((resolve) => {
-        release = resolve;
+    h.rcon.mockReturnValueOnce(
+      new Promise<string>((resolve) => {
+        release = () => resolve('OK');
       }),
     );
     try {
-      // This event has a milestone, then an ended-streak announcement after it settles.
+      // Hold the in-game milestone so the ended-streak continuation resumes after stop.
       h.runtime.manager.emit('killfeed', killstreakEvent('eu_1', true));
       await nextTurn();
       expect(h.send).toHaveBeenCalledTimes(2);
