@@ -12,6 +12,7 @@ import {
   PLAYFAB_ID_15,
   PLAYFAB_ID_A,
   PLAYFAB_ID_B,
+  PLAYFAB_ID_CAPTURED,
   PLAYERLIST_FIXTURES,
   PUNISHMENT_FIXTURES,
   SERVER_INFO_FIXTURES,
@@ -530,6 +531,62 @@ describe('parseBroadcast — Killfeed', () => {
       type: 'unknown',
       raw: KILLFEED_FIXTURES.malformed,
     });
+  });
+
+  it('parses bot (empty ID) killers, victims and suicides with a null ID and the name kept', () => {
+    expect(parseBroadcast(KILLFEED_FIXTURES.killBotVictimCaptured)).toEqual({
+      type: 'killfeed',
+      suicide: false,
+      killerId: PLAYFAB_ID_CAPTURED,
+      killerName: 'Fred Flintstone',
+      victimId: null,
+      victimName: 'Poobah Jr',
+      timestamp: '2026.12.18-22.13.19',
+      raw: KILLFEED_FIXTURES.killBotVictimCaptured,
+    });
+
+    expect(parseBroadcast(KILLFEED_FIXTURES.killBotKiller)).toEqual({
+      type: 'killfeed',
+      suicide: false,
+      killerId: null,
+      killerName: 'Poobah Jr',
+      victimId: PLAYFAB_ID_CAPTURED,
+      victimName: 'Fred Flintstone',
+      timestamp: '2026.12.18-22.14.02',
+      raw: KILLFEED_FIXTURES.killBotKiller,
+    });
+
+    expect(parseBroadcast(KILLFEED_FIXTURES.killBotKillsBot)).toEqual({
+      type: 'killfeed',
+      suicide: false,
+      killerId: null,
+      killerName: 'Poobah Jr',
+      victimId: null,
+      victimName: 'Poobah Sr',
+      timestamp: '2026.12.18-22.14.30',
+      raw: KILLFEED_FIXTURES.killBotKillsBot,
+    });
+
+    expect(parseBroadcast(KILLFEED_FIXTURES.suicideBot)).toEqual({
+      type: 'killfeed',
+      suicide: true,
+      killerId: null,
+      killerName: null,
+      victimId: null,
+      victimName: 'Poobah Jr',
+      timestamp: '2026.12.18-22.15.00',
+      raw: KILLFEED_FIXTURES.suicideBot,
+    });
+  });
+
+  it('rejects bot lines with an empty name or a short ID in the other slot', () => {
+    for (const raw of [
+      KILLFEED_FIXTURES.malformedBotEmptyName,
+      KILLFEED_FIXTURES.malformedBotSuicideEmptyName,
+      KILLFEED_FIXTURES.malformedBotKillerShortVictimId,
+    ]) {
+      expect(parseBroadcast(raw)).toEqual({ type: 'unknown', raw });
+    }
   });
 
   it('handles trailing CR/LF/NULs and unrecognized prefixes safely', () => {

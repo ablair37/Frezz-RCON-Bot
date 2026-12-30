@@ -1,10 +1,12 @@
 import { EventEmitter } from 'node:events';
 import { pino } from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type {
-  KillfeedBroadcastEvent,
-  MatchStateBroadcastEvent,
-  NormalizedMatchState,
+import { KILLFEED_FIXTURES } from '../../rcon/fixtures/mordhau-lines.js';
+import {
+  parseBroadcast,
+  type KillfeedBroadcastEvent,
+  type MatchStateBroadcastEvent,
+  type NormalizedMatchState,
 } from '../../rcon/index.js';
 import type {
   ServerKillfeedEvent,
@@ -362,6 +364,48 @@ describe('KillstreakTracker bot-kill handling', () => {
     expect(tracker.findPlayer('eu_1', 'Alice')?.streak).toBe(0);
     expect(tracker.getServerSnapshot('eu_1')?.players).toEqual([]);
     expect(sent.map((m) => m.message)).toEqual(['First blood: Alice!']);
+  });
+
+  it('ends a human streak on a parsed bot kill and fires the ended-streak report when countBotKills is true', async () => {
+    const parsed = (raw: string): ServerKillfeedEvent => {
+      const event = parseBroadcast(raw);
+      expect(event.type).toBe('killfeed');
+      return killPayload('eu_1', event as KillfeedBroadcastEvent);
+    };
+    const sent: string[] = [];
+    const report = vi.fn().mockResolvedValue(undefined);
+    const tracker = new KillstreakTracker({
+      servers: [server('eu_1', { countBotKills: true })],
+      messages: {},
+      sender: (_serverId, message) => {
+        sent.push(message);
+      },
+      report,
+    });
+
+    // The live capture: Fred Flintstone kills the Poobah Jr bot, five times.
+    for (let i = 0; i < 5; i += 1) {
+      await tracker.handleKillfeed(parsed(KILLFEED_FIXTURES.killBotVictimCaptured));
+    }
+    expect(tracker.findPlayer('eu_1', 'Fred Flintstone')?.streak).toBe(5);
+
+    // Bot-vs-bot kills and bot suicides never create a player row or touch the streak.
+    await tracker.handleKillfeed(parsed(KILLFEED_FIXTURES.killBotKillsBot));
+    await tracker.handleKillfeed(parsed(KILLFEED_FIXTURES.suicideBot));
+    expect(tracker.getServerSnapshot('eu_1')?.players).toEqual([
+      expect.objectContaining({ name: 'Fred Flintstone', streak: 5 }),
+    ]);
+
+    sent.length = 0;
+    report.mockClear();
+    await tracker.handleKillfeed(parsed(KILLFEED_FIXTURES.killBotKiller));
+    expect(tracker.findPlayer('eu_1', 'Fred Flintstone')?.streak).toBe(0);
+    expect(tracker.getServerSnapshot('eu_1')?.players).toEqual([]);
+    expect(tracker.getServerSnapshot('eu_1')?.matchKills).toBe(5);
+    expect(sent).toEqual(["Poobah Jr ended Fred Flintstone's 5 kill streak!"]);
+    expect(report.mock.calls).toEqual([
+      ['eu_1', "Poobah Jr ended Fred Flintstone's 5 kill streak!"],
+    ]);
   });
 
   it('is safe when killer or victim IDs and names are null or both are bots', async () => {
