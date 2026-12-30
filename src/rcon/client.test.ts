@@ -1,6 +1,9 @@
 import { Socket, createServer, type AddressInfo, type Server } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  BROADCAST_PACKET_ID,
+  BROADCAST_PACKET_ID_MAX,
+  BROADCAST_PACKET_ID_MIN,
   PacketDecoder,
   PacketType,
   RconAuthError,
@@ -241,6 +244,78 @@ describe('RconClient', () => {
 
     await new Promise((r) => setTimeout(r, 30));
     expect(broadcasts).toEqual(['Chat: 123, Alice, (All) hello world']);
+  });
+
+  it('emits real Mordhau broadcasts (ResponseValue, ids 54321-54330), even while a command is in flight', async () => {
+    let replyTo: (() => void) | null = null;
+    const server = await startServer({
+      onCommand: (packet, socket) => {
+        replyTo = () =>
+          socket.write(encodePacket(packet.id, PacketType.ResponseValue, 'ok:playerlist'));
+      },
+    });
+    const client = makeClient(server.port);
+    const broadcasts: string[] = [];
+    client.on('broadcast', (msg) => broadcasts.push(msg));
+
+    await client.connect();
+    // Exact shape captured from a Release 26 server (see #203).
+    server.sendRaw(
+      encodePacket(
+        BROADCAST_PACKET_ID,
+        PacketType.ResponseValue,
+        'Punishment: Kicked player Fred (3FAE9A315322BDE9), reason: test.\n',
+      ),
+    );
+
+    const pending = client.send('playerlist');
+    await new Promise((r) => setTimeout(r, 20));
+    // Chat arrives with id 54325 (captured from the same server).
+    server.sendRaw(encodePacket(54325, PacketType.ResponseValue, 'Chat: 1, Bob, (All) hi\n'));
+    await new Promise((r) => setTimeout(r, 20));
+    replyTo!();
+
+    expect(await pending).toBe('ok:playerlist');
+    expect(broadcasts).toEqual([
+      'Punishment: Kicked player Fred (3FAE9A315322BDE9), reason: test.',
+      'Chat: 1, Bob, (All) hi',
+    ]);
+  });
+
+  it('leaves a non-ResponseValue packet with a broadcast id to its own handler', async () => {
+    const server = await startServer();
+    const client = makeClient(server.port);
+    const broadcasts: string[] = [];
+    const unhandled: Array<{ id: number; type: number }> = [];
+    client.on('broadcast', (msg) => broadcasts.push(msg));
+    client.on('unhandledPacket', ({ id, type }) => unhandled.push({ id, type }));
+
+    await client.connect();
+    server.sendRaw(encodePacket(BROADCAST_PACKET_ID, PacketType.AuthResponse, 'not a broadcast'));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(broadcasts).toEqual([]);
+    expect(unhandled).toEqual([{ id: BROADCAST_PACKET_ID, type: PacketType.AuthResponse }]);
+  });
+  it('never sends a command with a broadcast packet id', async () => {
+    const ids: number[] = [];
+    const server = await startServer({
+      onCommand: (packet, socket) => {
+        ids.push(packet.id);
+        socket.write(encodePacket(packet.id, PacketType.ResponseValue, 'ok'));
+      },
+    });
+    const client = makeClient(server.port);
+    const broadcasts: string[] = [];
+    client.on('broadcast', (msg) => broadcasts.push(msg));
+
+    await client.connect();
+    (client as unknown as { nextPacketId: number }).nextPacketId = BROADCAST_PACKET_ID_MIN - 1;
+    expect(await client.send('a')).toBe('ok');
+    expect(await client.send('b')).toBe('ok');
+
+    expect(ids).toEqual([BROADCAST_PACKET_ID_MIN - 1, BROADCAST_PACKET_ID_MAX + 1]);
+    expect(broadcasts).toEqual([]);
   });
 
   it('drops and reconnects on per-command timeout', async () => {
