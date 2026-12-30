@@ -1,4 +1,4 @@
-import { RconProtocolError } from './errors.js';
+﻿import { RconProtocolError } from './errors.js';
 
 /**
  * Source RCON packet types plus Mordhau's broadcast type.
@@ -14,6 +14,33 @@ export const PacketType = {
 } as const;
 
 export type PacketTypeValue = (typeof PacketType)[keyof typeof PacketType];
+
+/**
+ * Packet ids a real Mordhau server (Release 26) puts on `listen` broadcasts. They arrive as
+ * ResponseValue (type 0) packets, not with `PacketType.Broadcast`, and each `listen` channel
+ * has its own id. Captured so far: matchstate 54321, killfeed 54323, chat 54325, login 54326,
+ * punishment 54330.
+ * Command ids must never fall in this range.
+ */
+export const BROADCAST_PACKET_ID_MIN = 54321;
+export const BROADCAST_PACKET_ID_MAX = 54330;
+/** Id captured on punishment broadcasts. */
+export const BROADCAST_PACKET_ID = 54330;
+
+export function isBroadcastPacketId(id: number): boolean {
+  return id >= BROADCAST_PACKET_ID_MIN && id <= BROADCAST_PACKET_ID_MAX;
+}
+
+/**
+ * True for a Mordhau broadcast: a ResponseValue packet with a broadcast-range id (real wire
+ * shape), or the Broadcast type. Other packet types keep their own handling whatever their id.
+ */
+export function isBroadcastPacket(packet: Pick<RconPacket, 'id' | 'type'>): boolean {
+  return (
+    packet.type === PacketType.Broadcast ||
+    (packet.type === PacketType.ResponseValue && isBroadcastPacketId(packet.id))
+  );
+}
 
 export interface RconPacket {
   id: number;
