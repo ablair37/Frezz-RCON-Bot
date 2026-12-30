@@ -42,6 +42,42 @@ const PLAYFAB_NOT_FOUND_NAMES: Record<string, true> = {
   PlayerNotFound: true,
   UserNotFound: true,
 };
+const PLAYFAB_VIEW_CONSTRAINT_CODES: Record<number, true> = {
+  1303: true, // RequestViewConstraintParamsNotAllowed
+};
+const PLAYFAB_VIEW_CONSTRAINT_NAMES: Record<string, true> = {
+  RequestViewConstraintParamsNotAllowed: true,
+};
+/**
+ * `/Client/GetPlayerProfile` constraints. A client session may only ask for the fields the
+ * title's client profile settings allow; Mordhau's title allows DisplayName, Created and
+ * BannedUntil, and PlayFab rejects the whole request if any other field is asked for.
+ * Linked accounts (Steam ID) and avatar are therefore never requested in client mode.
+ */
+const CLIENT_PROFILE_CONSTRAINTS = { ShowDisplayName: true } as const;
+/** `/Server/GetPlayerProfile` constraints: the Server API is not bound by client profile settings. */
+const SERVER_PROFILE_CONSTRAINTS = {
+  ShowDisplayName: true,
+  ShowLinkedAccounts: true,
+  ShowAvatarUrl: true,
+} as const;
+
+function isPlayFabNotFound(err: unknown): boolean {
+  return (
+    err instanceof PlayFabApiError &&
+    ((err.errorCode !== undefined && PLAYFAB_NOT_FOUND_CODES[err.errorCode] === true) ||
+      (err.apiError !== undefined && PLAYFAB_NOT_FOUND_NAMES[err.apiError] === true))
+  );
+}
+
+function isPlayFabViewConstraintError(err: unknown): err is PlayFabApiError {
+  return (
+    err instanceof PlayFabApiError &&
+    ((err.errorCode !== undefined && PLAYFAB_VIEW_CONSTRAINT_CODES[err.errorCode] === true) ||
+      (err.apiError !== undefined && PLAYFAB_VIEW_CONSTRAINT_NAMES[err.apiError] === true))
+  );
+}
+
 const PLAYFAB_AUTH_ERROR_CODES: Record<number, true> = {
   1014: true, // InvalidSessionTicket
   1027: true, // ExpiredSessionTicket
@@ -1635,15 +1671,12 @@ export class PlayFabService {
     let steamId: string | undefined = knownSteamId;
     const platformIds: PlatformId[] = [{ platform: 'playfab', id: playFabId }];
     let sawLinkedAccounts = false;
+    let rejectedConstraints: PlayFabApiError | undefined;
 
     try {
       const data = await this.playFabPost(profileEndpoint, {
         PlayFabId: playFabId,
-        ProfileConstraints: {
-          ShowDisplayName: true,
-          ShowLinkedAccounts: true,
-          ShowAvatarUrl: true,
-        },
+        ProfileConstraints: isServerMode ? SERVER_PROFILE_CONSTRAINTS : CLIENT_PROFILE_CONSTRAINTS,
       });
       const parsed = playFabProfileDataSchema.safeParse(data);
       const pp = parsed.success ? parsed.data.PlayerProfile : undefined;
@@ -1670,14 +1703,15 @@ export class PlayFabService {
         }
       }
     } catch (err) {
-      if (
-        err instanceof PlayFabApiError &&
-        ((err.errorCode !== undefined && PLAYFAB_NOT_FOUND_CODES[err.errorCode] === true) ||
-          (err.apiError !== undefined && PLAYFAB_NOT_FOUND_NAMES[err.apiError] === true))
-      ) {
-        return null;
-      }
-      throw err;
+      if (isPlayFabNotFound(err)) return null;
+      // A title that forbids a requested profile field fails the whole request; the account
+      // info fallback below can still supply the name, so one field never fails the lookup.
+      if (!isPlayFabViewConstraintError(err)) throw err;
+      this.logger?.warn(
+        { err, playFabId, endpoint: profileEndpoint },
+        'PlayFab rejected the profile view constraints; falling back to account info',
+      );
+      rejectedConstraints = err;
     }
 
     // Fall back to GetAccountInfo / GetUserAccountInfo when DisplayName is absent or
@@ -1708,11 +1742,7 @@ export class PlayFabService {
           }
         }
       } catch (err) {
-        if (
-          err instanceof PlayFabApiError &&
-          ((err.errorCode !== undefined && PLAYFAB_NOT_FOUND_CODES[err.errorCode] === true) ||
-            (err.apiError !== undefined && PLAYFAB_NOT_FOUND_NAMES[err.apiError] === true))
-        ) {
+        if (isPlayFabNotFound(err)) {
           if (!name) return null;
         } else if (!name) {
           // If we already got a valid name from GetPlayerProfile, keep it rather than failing.
@@ -1720,6 +1750,10 @@ export class PlayFabService {
         }
       }
     }
+
+    // The profile request was rejected and account info had no name either: that is a
+    // failed lookup, not a missing player.
+    if (!name && rejectedConstraints) throw rejectedConstraints;
 
     return {
       playFabId,

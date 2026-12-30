@@ -147,6 +147,15 @@ const KILLFEED_KILL_ID_FIRST_RE = new RegExp(
 const KILLFEED_KILL_NAME_FIRST_RE = new RegExp(
   `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?:(?<killerName>.*?)\\s+)?\\((?<killerId>${HEX_OR_STEAM_ID_PATTERN})\\)\\s+killed\\s+(?:(?<victimName>.*?)\\s+)?\\((?<victimId>${HEX_OR_STEAM_ID_PATTERN})\\)$`,
 );
+// Bots have no ID: Mordhau leaves the ID slot empty but keeps its spacing, e.g.
+// `<ID> (<Name>) killed  (<Bot>)` (captured live, #207). Either slot may be empty here.
+// Tried only after every pattern above, so a line with both IDs parses exactly as before.
+const KILLFEED_KILL_BOT_RE = new RegExp(
+  `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?:(?<killerId>${HEX_OR_STEAM_ID_PATTERN})\\s+)?\\((?<killerName>.*)\\)\\s+killed\\s+(?:(?<victimId>${HEX_OR_STEAM_ID_PATTERN})\\s+)?\\((?<victimName>.*)\\)$`,
+);
+const KILLFEED_SUICIDE_BOT_RE = new RegExp(
+  `^Killfeed:\\s*${TIMESTAMP_PATTERN}\\((?<victimName>.*)\\)\\s+committed\\s+suicide$`,
+);
 const KILLFEED_SUICIDE_NO_ID_RE = new RegExp(
   `^Killfeed:\\s*${TIMESTAMP_PATTERN}(?<victimName>.+?)\\s+committed\\s+suicide$`,
 );
@@ -432,6 +441,38 @@ export function parseKillfeedBroadcast(raw: string): KillfeedBroadcastEvent | nu
         raw: line,
       };
     }
+  }
+
+  // Bot (empty-ID) slots: a slot without an ID must still carry a name, or the line is malformed.
+  const killBot = KILLFEED_KILL_BOT_RE.exec(line);
+  if (killBot?.groups) {
+    const { killerId, killerName = '', victimId, victimName = '', timestamp } = killBot.groups;
+    if ((killerId || killerName.trim()) && (victimId || victimName.trim())) {
+      return {
+        type: 'killfeed',
+        suicide: false,
+        killerName,
+        killerId: killerId ?? null,
+        victimName,
+        victimId: victimId ?? null,
+        timestamp: timestamp ?? null,
+        raw: line,
+      };
+    }
+  }
+
+  const suicideBot = KILLFEED_SUICIDE_BOT_RE.exec(line);
+  if (suicideBot?.groups?.victimName?.trim()) {
+    return {
+      type: 'killfeed',
+      suicide: true,
+      killerName: null,
+      killerId: null,
+      victimName: suicideBot.groups.victimName,
+      victimId: null,
+      timestamp: suicideBot.groups.timestamp ?? null,
+      raw: line,
+    };
   }
 
   // Only allow the no-ID fallback when the line contains no parenthesized `(...)` groups;

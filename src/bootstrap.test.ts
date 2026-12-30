@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { Client, type Interaction, type ModalBuilder } from 'discord.js';
 import mongoose from 'mongoose';
 import { pino } from 'pino';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createApplication,
   createRuntimeServices,
@@ -260,16 +260,72 @@ describe('killstreak Discord runtime reports', () => {
     'keeps the other announcement path when %s fails',
     async (failed) => {
       const h = await killstreakRuntime();
-      if (failed === 'Discord') h.send.mockRejectedValue(new Error('Discord unavailable'));
-      else h.rcon.mockRejectedValue(new Error('RCON unavailable'));
+      const error = new Error(`${failed} unavailable`);
+      const logged = vi.spyOn(logger, 'error');
+      if (failed === 'Discord') h.send.mockRejectedValue(error);
+      else h.rcon.mockRejectedValue(error);
       h.runtime.manager.emit('killfeed', killstreakEvent());
       await nextTurn();
       await h.runtime.drain();
       expect(h.send).toHaveBeenCalledOnce();
       expect(h.rcon).toHaveBeenCalledWith('eu_1', 'say First blood: Alice!');
+      expect(logged).toHaveBeenCalledOnce();
+      if (failed === 'Discord')
+        expect(logged).toHaveBeenCalledWith(
+          { err: error, service: 'killstreak report' },
+          'Runtime event handler failed',
+        );
       await expect(h.app.stop()).resolves.toBeUndefined();
     },
   );
+
+  it('sends the next in-game announcement from the same kill while Discord is held', async () => {
+    const h = await killstreakRuntime((config) => {
+      config.killstreaks.messages = { '1': 'Kill {player}' };
+    });
+    for (let i = 0; i < 5; i++) {
+      h.runtime.manager.emit('killfeed', killstreakEvent());
+      await nextTurn();
+      await h.runtime.drain();
+    }
+    let release!: () => void;
+    h.send.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    try {
+      h.runtime.manager.emit('killfeed', killstreakEvent('eu_1', true));
+      await nextTurn();
+      // Bob's milestone report is still pending. His next in-game line must not wait.
+      expect(h.rcon.mock.calls.filter(([, command]) => command.startsWith('say '))).toEqual([
+        ['eu_1', 'say Kill Alice'],
+        ['eu_1', 'say Kill Bob'],
+        ['eu_1', "say Bob ended Alice's 5 kill streak!"],
+      ]);
+      expect(h.send).toHaveBeenCalledWith({
+        content: 'EU 1: Kill Bob',
+        allowedMentions: { parse: [] },
+      });
+    } finally {
+      release();
+      await h.runtime.drain();
+    }
+  });
+
+  it('escapes hostile player names and disables mentions through the runtime transport', async () => {
+    const h = await killstreakRuntime();
+    const event = killstreakEvent();
+    event.event.killerName = '@everyone **x** <@123456789012345678>';
+    h.runtime.manager.emit('killfeed', event);
+    await nextTurn();
+    await h.runtime.drain();
+    expect(h.fetch).toHaveBeenCalledWith('100000000000000088');
+    expect(h.send).toHaveBeenCalledExactlyOnceWith({
+      content: 'EU 1: First blood: @\u200beveryone \\*\\*x\\*\\* <@\u200b123456789012345678>!',
+      allowedMentions: { parse: [] },
+    });
+  });
 
   it('drains an accepted report before stopping Discord and stops new killfeed intake', async () => {
     const h = await killstreakRuntime((config) => {
@@ -309,13 +365,13 @@ describe('killstreak Discord runtime reports', () => {
     }
     expect(h.send).toHaveBeenCalledOnce();
     let release!: () => void;
-    h.send.mockReturnValueOnce(
-      new Promise<void>((resolve) => {
-        release = resolve;
+    h.rcon.mockReturnValueOnce(
+      new Promise<string>((resolve) => {
+        release = () => resolve('OK');
       }),
     );
     try {
-      // This event has a milestone, then an ended-streak announcement after it settles.
+      // Hold the in-game milestone so the ended-streak continuation resumes after stop.
       h.runtime.manager.emit('killfeed', killstreakEvent('eu_1', true));
       await nextTurn();
       expect(h.send).toHaveBeenCalledTimes(2);
@@ -1184,6 +1240,11 @@ describe('production composition with external I/O stubbed', () => {
   describe('admin activity events during startup recovery (#125)', () => {
     const onlineId = '1122334455667788';
     const offlineId = 'AABBCCDDEEFF0011';
+    // Recovery splits rows at UTC midnight, so these cases must not depend on the real clock (#195).
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+    });
 
     function openRow(playFabId: string, startedAt: Date) {
       return {
@@ -1320,20 +1381,44 @@ describe('production composition with external I/O stubbed', () => {
       return rows;
     }
 
-    it('closes a recovered session when its server disconnects mid-recovery', async () => {
-      const startedAt = new Date(Date.now() - 60_000);
-      const { app, store, disconnectedAt } = setupRecovery(
-        // The online admin is recovered first; closing the stale row gives the disconnect a window.
-        [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
-        (live) => live.disconnect(),
-      );
-      await app.start();
-      const tracker = app.services!.admins.activity;
-      expect(tracker.getActiveSessions()).toEqual([]);
-      expect(await store.findOpenActivity()).toEqual([]);
-      const rows = await store.findActivityInRange('0000-00-00', '9999-99-99', 'eu_1');
-      expect(rows.find((row) => row.playFabId === onlineId)?.endedAt).toEqual(disconnectedAt);
-    });
+    it.each([
+      [
+        'at midday',
+        '2026-12-18T12:00:00Z',
+        [['2026-12-18T11:59:00.000Z', '2026-12-18T12:00:00.000Z']],
+      ],
+      // The session started at 23:59:16, so recovery splits it at midnight (#195).
+      [
+        '16 s after UTC midnight',
+        '2026-12-18T00:00:16Z',
+        [
+          ['2026-12-17T23:59:16.000Z', '2026-12-18T00:00:00.000Z'],
+          ['2026-12-18T00:00:00.000Z', '2026-12-18T00:00:16.000Z'],
+        ],
+      ],
+    ])(
+      'closes a recovered session when its server disconnects mid-recovery %s',
+      async (_, now, segments) => {
+        vi.setSystemTime(new Date(now));
+        const startedAt = new Date(Date.now() - 60_000);
+        const { app, store, disconnectedAt } = setupRecovery(
+          // The online admin is recovered first; closing the stale row gives the disconnect a window.
+          [openRow(onlineId, startedAt), openRow(offlineId, startedAt)],
+          (live) => live.disconnect(),
+        );
+        // Move past the disconnect so a session stamped with "now" instead of it fails.
+        vi.setSystemTime(disconnectedAt.getTime() + 5_000);
+        await app.start();
+        const tracker = app.services!.admins.activity;
+        expect(tracker.getActiveSessions()).toEqual([]);
+        expect(await store.findOpenActivity()).toEqual([]);
+        const rows = await expectNoOverlap(store);
+        expect(rows.at(-1)!.endedAt).toEqual(disconnectedAt);
+        expect(
+          rows.map((row) => [row.startedAt.toISOString(), row.endedAt!.toISOString()]),
+        ).toEqual(segments);
+      },
+    );
 
     it('closes a recovered session when the admin logs out mid-recovery', async () => {
       const startedAt = new Date(Date.now() - 60_000);
@@ -1352,6 +1437,8 @@ describe('production composition with external I/O stubbed', () => {
       const { app, store, disconnectedAt } = setupRecovery([openRow(onlineId, startedAt)], (live) =>
         live.disconnect(),
       );
+      // Move past the disconnect so a session stamped with "now" instead of it fails.
+      vi.setSystemTime(disconnectedAt.getTime() + 5_000);
       await app.start();
       expect(app.services!.admins.activity.getActiveSessions()).toEqual([]);
       expect(await store.findOpenActivity()).toEqual([]);
@@ -2175,6 +2262,104 @@ describe('ban appeals startup', () => {
     expect(review).toHaveBeenCalledOnce();
     release('Decision completed');
     await decision;
+  });
+
+  /** 50 orphan tickets (the category cap); each Mongo read and Discord delete takes 4 s. */
+  function slowTickets(h: ReturnType<typeof configure>) {
+    const channels = Array.from({ length: 50 }, (_, index) => {
+      const suffix = String(index).padStart(2, '0');
+      return {
+        id: `1000000000000001${suffix}`,
+        parent_id: category,
+        topic: `Ban appeal ${id.slice(0, -2)}${suffix}`,
+      };
+    });
+    h.get.mockImplementation((route: string) =>
+      Promise.resolve(route.includes('/pins') ? { items: [] } : channels),
+    );
+    const read = vi
+      .spyOn(MongoAppealStore.prototype, 'get')
+      .mockImplementation(
+        () => new Promise<Appeal | null>((resolve) => setTimeout(() => resolve(null), 4000)),
+      );
+    h.remove.mockImplementation(
+      () =>
+        new Promise<void>((resolve) =>
+          setTimeout(() => {
+            h.order.push('appeal:delete');
+            resolve();
+          }, 4000),
+        ),
+    );
+    return read;
+  }
+
+  it('bounds slow ticket reconciliation with an aggregate startup deadline', async () => {
+    const h = configure();
+    const read = slowTickets(h);
+    const warn = vi.spyOn(logger, 'warn');
+    vi.useFakeTimers();
+    let started = false;
+    const starting = h.app.start().then(() => {
+      started = true;
+    });
+    // Serially, 50 tickets would hold RCON, AdminGuard and AutoMod back for ~400 s.
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(started).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_001);
+    expect(started).toBe(true);
+    await starting;
+    const runtime = h.app.services!;
+    expect(runtime.manager.start).toHaveBeenCalledOnce();
+    expect(runtime.status.start).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ deadlineMs: 30_000 }),
+      expect.stringContaining('deadline'),
+    );
+    const ready = button();
+    await handler()(ready as unknown as Interaction);
+    expect(ready.showModal).toHaveBeenCalledOnce();
+    // Reads at 0/8/16/24 s and deletes at 4/12/20/28 s; the delete in flight at 30 s may land,
+    // but nothing new is read or deleted after the deadline.
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(h.remove).toHaveBeenCalledTimes(4);
+  });
+
+  it('stops housekeeping on a stop request: controls never open and dependencies close within the bound', async () => {
+    const h = configure();
+    const read = slowTickets(h);
+    vi.useFakeTimers();
+    const starting = h.app.start();
+    const failed = expect(starting).rejects.toThrow('Application stopped during startup');
+    // At 6 s the first read is done and its delete is in flight until 8 s.
+    await vi.advanceTimersByTimeAsync(6_000);
+    let stopped = false;
+    const stopping = h.app.stop().then(() => {
+      stopped = true;
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(stopped).toBe(true);
+    await Promise.all([failed, stopping]);
+    const runtime = h.app.services!;
+    expect(runtime.relay.start).not.toHaveBeenCalled();
+    expect(runtime.manager.start).not.toHaveBeenCalled();
+    expect(runtime.status.start).not.toHaveBeenCalled();
+    const late = button();
+    await handler()(late as unknown as Interaction);
+    expect(late.showModal).not.toHaveBeenCalled();
+    expect(late.reply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining('starting or stopping') as unknown,
+      }),
+    );
+    // The in-flight delete settles before Discord and MongoDB close; nothing starts after.
+    expect(h.order.indexOf('appeal:delete')).toBeLessThan(h.order.indexOf('discord:stop'));
+    expect(h.order.indexOf('discord:stop')).toBeLessThan(h.order.indexOf('db:stop'));
+    expect(h.deps.disconnect).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(read).toHaveBeenCalledOnce();
+    expect(h.remove).toHaveBeenCalledOnce();
   });
 
   describe('global ban approval through the shared global unban path (#117 slice c)', () => {

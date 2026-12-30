@@ -17,6 +17,7 @@ import {
   parsePlayerId,
   type PlayerCacheModelLike,
 } from './index.js';
+import { createFakeMordhauPlayFab } from './fixtures/mordhau-playfab.js';
 
 const PLAYFAB_16 = '8DB047B901A3A6D0';
 const PLAYFAB_15 = '909275ECE8FEDDB';
@@ -1245,5 +1246,135 @@ describe('Server listing (GetCurrentGames)', () => {
 
     await expect(service.listGameServers()).rejects.toBeInstanceOf(PlayFabConfigError);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("Mordhau title's client profile constraints (#206)", () => {
+  const knight = { playFabId: PLAYFAB_16, displayName: 'SirKnight', steamId: STEAM_1 };
+
+  it('asks a client session only for the display name, so a lookup by PlayFab ID succeeds', async () => {
+    const playFab = createFakeMordhauPlayFab([knight]);
+    const service = new PlayFabService({ playFabCustomId: 'bot-custom-id', fetch: playFab.fetch });
+
+    const profile = await service.lookupByPlayFabId(PLAYFAB_16);
+
+    expect(playFab.profileConstraints).toEqual([{ ShowDisplayName: true }]);
+    expect(profile).toMatchObject({ playFabId: PLAYFAB_16, name: 'SirKnight' });
+    // Linked accounts and avatar are forbidden to clients, so Steam ID and avatar are unknown.
+    expect(profile?.steamId).toBeUndefined();
+    expect(profile?.avatarUrl).toBeUndefined();
+  });
+
+  it('keeps the Steam ID it was looked up by in client mode', async () => {
+    const playFab = createFakeMordhauPlayFab([knight]);
+    const service = new PlayFabService({ playFabCustomId: 'bot-custom-id', fetch: playFab.fetch });
+
+    const profile = await service.lookupPlayer(STEAM_1);
+
+    expect(profile).toMatchObject({ playFabId: PLAYFAB_16, steamId: STEAM_1, name: 'SirKnight' });
+  });
+
+  it('still asks the Server API for linked accounts and avatar', async () => {
+    const constraints: unknown[] = [];
+    const fetchMock = vi.fn<typeof globalThis.fetch>((input, init) => {
+      const url = requestUrl(input);
+      if (url.endsWith('/Server/GetPlayerProfile')) {
+        constraints.push(requestJson<{ ProfileConstraints: unknown }>(init).ProfileConstraints);
+        return Promise.resolve(
+          playFabOk({
+            PlayerProfile: {
+              DisplayName: 'SirKnight',
+              AvatarUrl: 'https://example.com/knight.png',
+              LinkedAccounts: [{ Platform: 'Steam', PlatformUserId: STEAM_1 }],
+            },
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    const service = new PlayFabService({ playFabSecretKey: 'srv-key', fetch: fetchMock });
+
+    const profile = await service.lookupByPlayFabId(PLAYFAB_16);
+
+    expect(constraints).toEqual([
+      { ShowDisplayName: true, ShowLinkedAccounts: true, ShowAvatarUrl: true },
+    ]);
+    expect(profile).toMatchObject({
+      name: 'SirKnight',
+      steamId: STEAM_1,
+      avatarUrl: 'https://example.com/knight.png',
+    });
+  });
+
+  it('falls back to account info for the name when the title rejects the profile request', async () => {
+    const playFab = createFakeMordhauPlayFab([knight], { allowedConstraints: {} });
+    const warn = vi.fn();
+    const service = new PlayFabService({
+      playFabCustomId: 'bot-custom-id',
+      fetch: playFab.fetch,
+      logger: { warn },
+    });
+
+    const profile = await service.lookupByPlayFabId(PLAYFAB_16);
+
+    expect(profile).toMatchObject({ playFabId: PLAYFAB_16, name: 'SirKnight' });
+    expect(playFab.endpoints).toContain('/Client/GetAccountInfo');
+    expect(warn).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ playFabId: PLAYFAB_16, endpoint: '/Client/GetPlayerProfile' }),
+      'PlayFab rejected the profile view constraints; falling back to account info',
+    );
+  });
+
+  it('applies the same fallback when the Server API rejects the profile request', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>((input) => {
+      const url = requestUrl(input);
+      if (url.endsWith('/Server/GetPlayerProfile')) {
+        return Promise.resolve(
+          playFabError(
+            400,
+            1303,
+            'RequestViewConstraintParamsNotAllowed',
+            'Invalid view constraints',
+          ),
+        );
+      }
+      if (url.endsWith('/Server/GetUserAccountInfo')) {
+        return Promise.resolve(
+          playFabOk({
+            AccountInfo: {
+              TitleInfo: { DisplayName: 'SirKnight' },
+              SteamInfo: { SteamId: STEAM_1 },
+            },
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+    const service = new PlayFabService({ playFabSecretKey: 'srv-key', fetch: fetchMock });
+
+    const profile = await service.lookupByPlayFabId(PLAYFAB_16);
+
+    expect(profile).toMatchObject({ playFabId: PLAYFAB_16, name: 'SirKnight', steamId: STEAM_1 });
+  });
+
+  it('reports "not found" when the profile is rejected and account info has no such player', async () => {
+    const playFab = createFakeMordhauPlayFab([], { allowedConstraints: {} });
+    const service = new PlayFabService({ playFabCustomId: 'bot-custom-id', fetch: playFab.fetch });
+
+    await expect(service.lookupByPlayFabId(PLAYFAB_16)).resolves.toBeNull();
+    expect(playFab.endpoints).toContain('/Client/GetAccountInfo');
+  });
+
+  it('fails, rather than reporting "not found", when a rejected profile leaves no name', async () => {
+    const playFab = createFakeMordhauPlayFab([{ playFabId: PLAYFAB_16, displayName: '' }], {
+      allowedConstraints: {},
+    });
+    const service = new PlayFabService({ playFabCustomId: 'bot-custom-id', fetch: playFab.fetch });
+
+    const lookup = service.lookupByPlayFabId(PLAYFAB_16);
+
+    await expect(lookup).rejects.toBeInstanceOf(PlayFabApiError);
+    await expect(lookup).rejects.toMatchObject({ errorCode: 1303 });
   });
 });
