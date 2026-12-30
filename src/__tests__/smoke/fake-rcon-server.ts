@@ -5,7 +5,13 @@ import {
   PLAYFAB_ID_B,
   SERVER_INFO_FIXTURES,
 } from '../../rcon/fixtures/mordhau-lines.js';
-import { encodePacket, PacketDecoder, PacketType, type RconPacket } from '../../rcon/index.js';
+import {
+  BROADCAST_PACKET_ID,
+  encodePacket,
+  PacketDecoder,
+  PacketType,
+  type RconPacket,
+} from '../../rcon/index.js';
 
 export interface FakeMordhauServerOptions {
   password: string;
@@ -121,8 +127,9 @@ export class FakeMordhauRconServer {
     this.players.delete(playFabId.toUpperCase());
   }
 
-  broadcast(line: string, id = 0): void {
-    const frame = encodePacket(id, PacketType.Broadcast, line);
+  /** Sends a `listen` broadcast in the real Release 26 wire shape: ResponseValue, id 54330 (#203). */
+  broadcast(line: string): void {
+    const frame = encodePacket(BROADCAST_PACKET_ID, PacketType.ResponseValue, line);
     for (const socket of this.sockets) {
       if (!socket.destroyed) {
         socket.write(frame);
