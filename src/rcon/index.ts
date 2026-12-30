@@ -16,11 +16,16 @@ export {
   RconTimeoutError,
 } from './errors.js';
 export {
+  BROADCAST_PACKET_ID,
+  BROADCAST_PACKET_ID_MAX,
+  BROADCAST_PACKET_ID_MIN,
   DEFAULT_MAX_PACKET_LENGTH,
   MIN_PACKET_LENGTH,
   PacketDecoder,
   PacketType,
   encodePacket,
+  isBroadcastPacket,
+  isBroadcastPacketId,
   type PacketTypeValue,
   type RconPacket,
 } from './packet.js';
