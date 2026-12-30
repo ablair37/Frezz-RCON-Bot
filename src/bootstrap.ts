@@ -113,6 +113,13 @@ import {
 } from './bootstrap-discord.js';
 import { createAppealGlobalUnban } from './bootstrap-global.js';
 
+/**
+ * Appeal panel and ticket reconciliation run after login and before RCON, AdminGuard and AutoMod
+ * start; reconciling the 50-ticket category cap against a degraded Discord or MongoDB could
+ * otherwise hold them back for minutes (#180).
+ */
+const APPEAL_HOUSEKEEPING_DEADLINE_MS = 30_000;
+
 /** Construct the production graph without opening connections. */
 export function createRuntimeServices(config: AppConfig, logger: Logger) {
   const pending = new Set<Promise<unknown>>();
@@ -668,17 +675,62 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
     async initializeAppeals() {
       if (appeals) await AppealModel.createIndexes();
     },
-    async startAppeals() {
-      if (!appealTransport || !appeals) return;
+    /**
+     * Pin the panel and delete orphaned tickets, within one aggregate startup deadline. At the
+     * deadline or a stop request, startup moves on; reconciliation starts no further read or
+     * delete, and its in-flight step is tracked so shutdown drains it before Discord and MongoDB
+     * close.
+     */
+    async startAppeals(stop: AbortSignal) {
+      if (!appealTransport || !appeals || stop.aborted) return;
+      const transport = appealTransport;
+      const service = appeals;
+      const cutShort = new AbortController();
+      const housekeeping = (async () => {
+        try {
+          await transport.ensurePanel();
+        } catch (error) {
+          logger.warn({ err: error }, 'Appeal panel setup failed; startup will continue');
+        }
+        if (cutShort.signal.aborted) return;
+        try {
+          const removed = await service.reconcileTickets(cutShort.signal);
+          logger.info(
+            { removed, complete: !cutShort.signal.aborted },
+            cutShort.signal.aborted
+              ? 'Appeal ticket reconciliation stopped early; the next startup checks the remaining tickets'
+              : 'Appeal ticket reconciliation finished',
+          );
+        } catch (error) {
+          logger.warn({ err: error }, 'Appeal ticket reconciliation failed; startup will continue');
+        }
+      })();
+      const onStop = () => cutShort.abort('stop');
+      stop.addEventListener('abort', onStop, { once: true });
+      const deadline = setTimeout(
+        () => cutShort.abort('deadline'),
+        APPEAL_HOUSEKEEPING_DEADLINE_MS,
+      );
       try {
-        await appealTransport.ensurePanel();
-      } catch (error) {
-        logger.warn({ err: error }, 'Appeal panel setup failed; startup will continue');
+        await Promise.race([
+          housekeeping,
+          new Promise<void>((resolve) =>
+            cutShort.signal.addEventListener('abort', () => resolve(), { once: true }),
+          ),
+        ]);
+      } finally {
+        clearTimeout(deadline);
+        stop.removeEventListener('abort', onStop);
       }
-      try {
-        await appeals.reconcileTickets();
-      } catch (error) {
-        logger.warn({ err: error }, 'Appeal ticket reconciliation failed; startup will continue');
+      if (!cutShort.signal.aborted) return;
+      track(housekeeping, 'appeal housekeeping');
+      if (cutShort.signal.reason === 'deadline') {
+        logger.warn(
+          { deadlineMs: APPEAL_HOUSEKEEPING_DEADLINE_MS },
+          'Appeal housekeeping passed its startup deadline; startup continues and ticket reconciliation stops after its current step',
+        );
+      } else {
+        logger.info('Appeal housekeeping stopped by shutdown');
       }
     },
     enableAppeals() {
@@ -820,6 +872,8 @@ export function createApplication(
   let starting: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let stopRequested = false;
+  // Ends startup housekeeping early so a stop request does not wait out its deadline.
+  const stopSignal = new AbortController();
   let services: ReturnType<typeof createRuntimeServices> | undefined;
   function checkRunning() {
     if (stopRequested) throw new Error('Application stopped during startup');
@@ -876,7 +930,7 @@ export function createApplication(
       checkRunning();
       await runtime.discord.start();
       checkRunning();
-      await runtime.startAppeals();
+      await runtime.startAppeals(stopSignal.signal);
       checkRunning();
       cleanup.push({
         name: 'policy notifications',
@@ -962,6 +1016,7 @@ export function createApplication(
     },
     stop(): Promise<void> {
       stopRequested = true;
+      stopSignal.abort();
       return (stopping ??= (async () => {
         await starting?.catch(() => undefined);
         await clean();
