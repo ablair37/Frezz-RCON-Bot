@@ -400,4 +400,18 @@ describe('appeal ticket transport', () => {
     expect(await t.ensurePanel()).toEqual({ channelId: PANEL, messageId: '100000000000000099' });
     expect(t.rest.post).toHaveBeenCalledTimes(1);
   });
+
+  it('posts no panel when its signal aborts after the pins read', async () => {
+    const t = transport();
+    const controller = new AbortController();
+    let release!: (pins: unknown) => void;
+    t.rest.get.mockReturnValueOnce(new Promise((resolve) => (release = resolve)));
+    const ensuring = t.ensurePanel(controller.signal);
+    expect(t.rest.get).toHaveBeenCalledOnce();
+    controller.abort();
+    release({ items: [], has_more: false });
+    expect(await ensuring).toBeUndefined();
+    expect(t.rest.post).not.toHaveBeenCalled();
+    expect(t.rest.put).not.toHaveBeenCalled();
+  });
 });

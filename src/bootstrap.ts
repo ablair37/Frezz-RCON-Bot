@@ -687,7 +687,7 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       const cutShort = new AbortController();
       const housekeeping = (async () => {
         try {
-          await transport.ensurePanel();
+          await transport.ensurePanel(cutShort.signal);
         } catch (error) {
           logger.warn({ err: error }, 'Appeal panel setup failed; startup will continue');
         }
