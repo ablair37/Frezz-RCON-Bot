@@ -24,6 +24,7 @@ import {
   LISTEN_CHANNELS,
   ServerManager,
   type RconClientLike,
+  type ServerActorlessPunishmentEvent,
   type ServerAdminListDiffEvent,
   type ServerAdminListRecoveredEvent,
   type ServerAdminListStaleEvent,
@@ -342,6 +343,92 @@ describe('ServerManager', () => {
     expect(errors.map((e) => e.context)).toEqual(['listen:punishment', 'listen:killfeed']);
 
     await manager.stop();
+  });
+
+  it('keeps actorless punishment observations separate from attributed events and direct replies', async () => {
+    const base = makeServerConfig({ id: 'eu_1', name: 'EU #1' });
+    const other = makeServerConfig({ id: 'eu_2', name: 'EU #2' });
+    const enablesActorless = (server: ServerConfig): ServerConfig => ({
+      ...server,
+      rcon: { ...server.rcon, actorlessPunishments: true },
+    });
+    const clients = new Map<string, FakeRconClient>();
+    const manager = new ServerManager({
+      servers: [enablesActorless(base), enablesActorless(other)],
+      refreshIntervalMs: 0,
+      clientFactory: (opts, cfg) => {
+        const fake = new FakeRconClient(opts);
+        clients.set(cfg.id, fake);
+        return fake;
+      },
+    });
+    try {
+      await manager.start();
+      await flushMicrotasks();
+      const fake = clients.get(base.id)!;
+      const fakeOther = clients.get(other.id)!;
+      const observed = vi.fn<(payload: ServerActorlessPunishmentEvent) => void>();
+      const attributed = vi.fn();
+      const dispatched = vi.fn();
+      manager.on('actorlessPunishment', observed);
+      manager.on('punishment', attributed);
+      const line = 'Punishment: Banned PlayFab ID ' + PLAYFAB_A + ', duration: 1, reason fixture.';
+      fake.simulateBroadcast(line);
+      expect(observed).toHaveBeenLastCalledWith(
+        expect.objectContaining({ correlation: 'unknown' }),
+      );
+      fake.responder = (_cmd, options) => {
+        options?.onDispatched?.();
+        fakeOther.simulateBroadcast(line);
+        fake.simulateBroadcast(line.replace('duration: 1', 'duration: 2'));
+        fake.simulateBroadcast(line);
+        return 'Ban processed successfully';
+      };
+      await expect(
+        manager.send(base.id, 'ban ' + PLAYFAB_A + ' 1 fixture', { onDispatched: dispatched }),
+      ).resolves.toBe('Ban processed successfully');
+      expect(dispatched).toHaveBeenCalledOnce();
+      expect(observed.mock.calls.map(([e]) => [e.serverId, e.correlation])).toEqual([
+        [base.id, 'unknown'],
+        [other.id, 'unknown'],
+        [base.id, 'unknown'],
+        [base.id, 'possible_bot_echo'],
+      ]);
+      expect(attributed).not.toHaveBeenCalled();
+
+      for (const refusal of ['Ban failed: invalid player', 'Player not found.\0']) {
+        fake.responder = (_cmd, options) => {
+          options?.onDispatched?.();
+          return refusal;
+        };
+        await expect(manager.send(base.id, 'ban ' + PLAYFAB_A + ' 1 fixture')).resolves.toBe(
+          refusal,
+        );
+        fake.simulateBroadcast(line);
+        expect(observed).toHaveBeenLastCalledWith(
+          expect.objectContaining({ correlation: 'unknown' }),
+        );
+      }
+
+      for (const unclear of ['', 'OK', 'Ban failed.\nBan processed successfully.']) {
+        fake.responder = (_cmd, options) => {
+          options?.onDispatched?.();
+          return unclear;
+        };
+        await expect(
+          manager.send(base.id, 'ban ' + PLAYFAB_A + ' 1 fixture'),
+        ).rejects.toMatchObject({
+          name: 'RconPunishmentUnconfirmedError',
+        });
+        fake.simulateBroadcast(line);
+        expect(observed).toHaveBeenLastCalledWith(
+          expect.objectContaining({ correlation: 'unknown' }),
+        );
+      }
+      expect(attributed).not.toHaveBeenCalled();
+    } finally {
+      await manager.stop();
+    }
   });
 
   it('parses broadcasts into strongly typed per-server events and updates live state incrementally', async () => {

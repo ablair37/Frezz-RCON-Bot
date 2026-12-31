@@ -5,7 +5,10 @@ import {
   RconAuthError,
   RconClient,
   RconDisconnectedError,
+  RconPunishmentUnconfirmedError,
+  parseActorlessPunishment,
   parseBroadcast,
+  type ActorlessPunishment,
   parsePlayerList,
   parseServerInfo,
   type NormalizedMatchState,
@@ -13,6 +16,7 @@ import {
   type RconClientState,
   type SendOptions,
 } from '../rcon/index.js';
+import { isActorlessPunishmentAcknowledged } from '../rcon/punishment-response.js';
 import {
   DEFAULT_ADMIN_LIST_MAX_SINGLE_PACKET_BYTES,
   isAliveFailureResponse,
@@ -37,6 +41,22 @@ export const DEFAULT_ADMIN_REFRESH_RETRY_MS = 5_000;
 export const DEFAULT_ADMIN_STALE_ALERT_FAILURES = 3;
 export const DEFAULT_ADMIN_STALE_ALERT_AFTER_MS = 60_000;
 export const DEFAULT_ADMIN_ERROR_LOG_INTERVAL_MS = 60_000;
+
+const ACTORLESS_ECHO_WINDOW_MS = 30_000;
+const MAX_ACTORLESS_ECHOES = 128;
+const ACTORLESS_ACTION_RE = /^(ban|mute|unban|unmute|kick)(?:[ \t]+|$)/i;
+const ACTORLESS_TARGET_RE = /^([0-9a-f]{14,16})(?:[ \t]+(\d+)(?=[ \t]|$))?(?=[ \t]|$)/i;
+
+// Only return refusal wording recognized by both Discord moderation and whitelist callers.
+// Empty, unrecognized, or contradictory replies must still be treated as unconfirmed.
+const ACTORLESS_REFUSAL_RE =
+  /\b(unknown\s+command|invalid|failed|error|not\s+connected|not\s+found|no\s+such|no\s+player)\b/i;
+const ACTORLESS_SUCCESS_WORDING_RE = /\b(processed\s+successfully|succeeded)\b/i;
+
+type ActorlessExpectation = Pick<ActorlessPunishment, 'action' | 'targetId' | 'durationMinutes'> & {
+  expiresAt: number;
+  generation: number;
+};
 
 const DEFAULT_TIMERS: TimerScheduler = {
   now: () => Date.now(),
@@ -79,6 +99,7 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
   private hasConnectedOnce = false;
   private connected = false;
   private authGeneration = 0;
+  private actorlessEchoes: ActorlessExpectation[] = [];
 
   private map: string | null = null;
   private gamemode: string | null = null;
@@ -283,7 +304,81 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
     if (this.stopping || !this.started) {
       return Promise.reject(new RconDisconnectedError(`Server "${this.config.id}" is not started`));
     }
-    return this.client.send(command, options);
+    const actionMatch = this.config.rcon.actorlessPunishments
+      ? ACTORLESS_ACTION_RE.exec(command.trimStart())
+      : null;
+    if (!actionMatch) return this.client.send(command, options);
+
+    const action = actionMatch[1]!.toLowerCase() as ActorlessPunishment['action'];
+    const target = ACTORLESS_TARGET_RE.exec(command.trimStart().slice(actionMatch[0].length));
+    const durationMinutes = action === 'ban' || action === 'mute' ? Number(target?.[2]) : null;
+    let expectation: ActorlessExpectation | undefined;
+    return this.client
+      .send(command, {
+        ...options,
+        onDispatched: () => {
+          this.pruneActorlessEchoes();
+          if (target?.[1] && (durationMinutes === null || Number.isSafeInteger(durationMinutes))) {
+            expectation = {
+              action,
+              targetId: target[1].toUpperCase(),
+              durationMinutes,
+              expiresAt: this.timers.now() + ACTORLESS_ECHO_WINDOW_MS,
+              generation: this.authGeneration,
+            };
+            if (this.actorlessEchoes.length >= MAX_ACTORLESS_ECHOES) this.actorlessEchoes.shift();
+            this.actorlessEchoes.push(expectation);
+          }
+          options?.onDispatched?.();
+        },
+      })
+      .then((reply) => {
+        if (!isActorlessPunishmentAcknowledged(action, reply)) {
+          if (ACTORLESS_REFUSAL_RE.test(reply) && !ACTORLESS_SUCCESS_WORDING_RE.test(reply)) {
+            if (expectation)
+              this.actorlessEchoes = this.actorlessEchoes.filter((e) => e !== expectation);
+            return reply;
+          }
+          throw new RconPunishmentUnconfirmedError();
+        }
+        return reply;
+      })
+      .catch((error: unknown) => {
+        if (expectation)
+          this.actorlessEchoes = this.actorlessEchoes.filter((e) => e !== expectation);
+        throw error;
+      });
+  }
+
+  private pruneActorlessEchoes(): void {
+    const now = this.timers.now();
+    this.actorlessEchoes = this.actorlessEchoes.filter(
+      (e) => e.generation === this.authGeneration && e.expiresAt > now,
+    );
+  }
+
+  private observeActorlessPunishment(event: ActorlessPunishment): void {
+    this.pruneActorlessEchoes();
+    const { action, targetId, durationMinutes } = event;
+    const possible = this.actorlessEchoes.filter(
+      (e) =>
+        e.action === action && e.targetId === targetId && e.durationMinutes === durationMinutes,
+    );
+    const match = possible.length === 1 ? possible[0] : undefined;
+    if (match) this.actorlessEchoes = this.actorlessEchoes.filter((e) => e !== match);
+
+    // A matching line is only an observation, never attribution or proof of delivery.
+    const correlation = match ? 'possible_bot_echo' : 'unknown';
+    this.logger?.info(
+      { action, targetId, durationMinutes, correlation },
+      'Observed actorless RCON punishment',
+    );
+    this.emitSafe('actorlessPunishment', {
+      serverId: this.config.id,
+      serverName: this.config.name,
+      event,
+      correlation,
+    });
   }
 
   /**
@@ -869,8 +964,13 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
         });
         break;
 
-      case 'unknown':
+      case 'unknown': {
+        const actorless = this.config.rcon.actorlessPunishments
+          ? parseActorlessPunishment(raw)
+          : null;
+        if (actorless) this.observeActorlessPunishment(actorless);
         break;
+      }
     }
   }
 

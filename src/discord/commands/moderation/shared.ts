@@ -397,6 +397,13 @@ export async function sendChecked(
         message: `${safeText(server.name)} did not answer in time. Nothing was recorded; check before retrying.`,
       };
     }
+    if (name === 'RconPunishmentUnconfirmedError') {
+      return {
+        ok: false,
+        message:
+          'The server did not confirm the action. Nothing was recorded; check before retrying.',
+      };
+    }
     if (sendErrorMeansNotRun(error)) {
       return {
         ok: false,

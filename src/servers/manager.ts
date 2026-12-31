@@ -185,6 +185,9 @@ export class ServerManager extends EventEmitter<ServerManagerEvents> {
     connection.on('login', (payload) => this.emitSafe('login', payload));
     connection.on('logout', (payload) => this.emitSafe('logout', payload));
     connection.on('punishment', (payload) => this.emitSafe('punishment', payload));
+    connection.on('actorlessPunishment', (payload) =>
+      this.emitSafe('actorlessPunishment', payload),
+    );
     connection.on('matchstate', (payload) => this.emitSafe('matchstate', payload));
     connection.on('killfeed', (payload) => this.emitSafe('killfeed', payload));
     connection.on('rawBroadcast', (payload) => this.emitSafe('rawBroadcast', payload));
