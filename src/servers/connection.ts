@@ -47,6 +47,12 @@ const MAX_ACTORLESS_ECHOES = 128;
 const ACTORLESS_ACTION_RE = /^(ban|mute|unban|unmute|kick)(?:[ \t]+|$)/i;
 const ACTORLESS_TARGET_RE = /^([0-9a-f]{14,16})(?:[ \t]+(\d+)(?=[ \t]|$))?(?=[ \t]|$)/i;
 
+// Only return refusal wording recognized by both Discord moderation and whitelist callers.
+// Empty, unrecognized, or contradictory replies must still be treated as unconfirmed.
+const ACTORLESS_REFUSAL_RE =
+  /\b(unknown\s+command|invalid|failed|error|not\s+connected|not\s+found|no\s+such|no\s+player)\b/i;
+const ACTORLESS_SUCCESS_WORDING_RE = /\b(processed\s+successfully|succeeded)\b/i;
+
 type ActorlessExpectation = Pick<ActorlessPunishment, 'action' | 'targetId' | 'durationMinutes'> & {
   expiresAt: number;
   generation: number;
@@ -328,6 +334,11 @@ export class ServerConnection extends EventEmitter<ServerManagerEvents> {
       })
       .then((reply) => {
         if (!isActorlessPunishmentAcknowledged(action, reply)) {
+          if (ACTORLESS_REFUSAL_RE.test(reply) && !ACTORLESS_SUCCESS_WORDING_RE.test(reply)) {
+            if (expectation)
+              this.actorlessEchoes = this.actorlessEchoes.filter((e) => e !== expectation);
+            return reply;
+          }
           throw new RconPunishmentUnconfirmedError();
         }
         return reply;

@@ -1,6 +1,9 @@
+import { EventEmitter } from 'node:events';
 import { destinationState, type DestinationReceipt } from './destination-state.js';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { PunishmentModel } from '../../db/models/index.js';
+import { configSchema } from '../../config/index.js';
+import { ServerManager } from '../../servers/index.js';
 import {
   GlobalPunishmentService,
   MongoActivePunishmentLookup,
@@ -17,7 +20,7 @@ import {
   type GlobalServerManagerLike,
   type SyncInput,
 } from './global.js';
-import { RconTimeoutError, type SendOptions } from '../../rcon/index.js';
+import { RconTimeoutError, type RconClientEvents, type SendOptions } from '../../rcon/index.js';
 import { ModerationPolicy } from './policy.js';
 import type { ModerationPolicyStore, PolicyAuditEvent } from './policy-types.js';
 import { PUNISHMENT_FIXTURES, PLAYFAB_ID_B } from '../../rcon/fixtures/mordhau-lines.js';
@@ -714,6 +717,94 @@ describe('per-server applied outcomes and the default active-punishment lookup',
       admin: ADMIN,
     });
     expect(t.records[0]?.appliedServerIds).toEqual(['eu1', 'na2']);
+  });
+
+  it('does not record a refused actorless global ban or block a subsequent shorter ban', async () => {
+    fakePunishments([]);
+    const cfg = configSchema.parse({
+      discord: { guildId: '100000000000000001' },
+      servers: [
+        {
+          id: 'eu1',
+          name: 'EU 1',
+          rcon: { host: '127.0.0.1', port: 27020, actorlessPunishments: true },
+        },
+      ],
+    });
+    const server = cfg.servers[0]!;
+    const emitter = new EventEmitter<RconClientEvents>();
+    const sent: string[] = [];
+    const refusal = 'Ban failed: invalid player';
+    const client = Object.assign(emitter, {
+      state: 'authenticated' as const,
+      isConnected: true,
+      connect: () => {
+        emitter.emit('authenticated');
+        return Promise.resolve();
+      },
+      disconnect: () => Promise.resolve(),
+      send: (command: string, options?: SendOptions) => {
+        if (command.startsWith('ban ')) {
+          options?.onDispatched?.();
+          sent.push(command);
+          return Promise.resolve(sent.length === 1 ? refusal : 'Ban processed successfully');
+        }
+        if (command === 'adminlist' || command === 'playerlist') return Promise.resolve('');
+        if (command === 'info') return Promise.resolve('Map: Grad\nGameMode: Duel');
+        return Promise.resolve('Listening');
+      },
+    });
+    const manager = new ServerManager({
+      servers: [{ ...server, rcon: { ...server.rcon, password: 'fixture' } }],
+      refreshIntervalMs: 0,
+      clientFactory: () => client,
+    });
+    const recordPunishment = vi.fn().mockResolvedValue({
+      duplicate: false,
+      adminActionRecorded: true,
+      punishment: {},
+    });
+    const service = new GlobalPunishmentService({
+      config: {
+        ...config,
+        servers: [server],
+        globalPunishments: { perServerTimeoutMs: 500, maxConcurrency: 1 },
+      },
+      manager,
+      recorder: { recordPunishment, registerExpectedEcho: vi.fn() },
+      now: () => NOW,
+    });
+    const ban = {
+      type: 'globalban' as const,
+      idempotencyKey: KEY,
+      playFabId: ID,
+      durationMinutes: 0,
+      admin: ADMIN,
+    };
+    try {
+      await manager.start();
+      const refused = await service.apply(ban);
+      expect(refused).toMatchObject({ succeeded: 0, failed: 1, uncertain: 0, recorded: false });
+      expect(refused.results[0]).toMatchObject({ outcome: 'failed', detail: refusal });
+      expect(refused.results[0]?.uncertain).toBeUndefined();
+      expect(recordPunishment).not.toHaveBeenCalled();
+      expect(
+        await new MongoActivePunishmentLookup(() => NOW).activeUntil(ID, server.id, 'ban'),
+      ).toBeNull();
+
+      const shorter = await service.apply({
+        ...ban,
+        idempotencyKey: 'shorter',
+        durationMinutes: 60,
+      });
+      expect(shorter).toMatchObject({ succeeded: 1, failed: 0, uncertain: 0, recorded: true });
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toMatch(new RegExp('^ban ' + ID + ' 60(?: |$)'));
+      expect(recordPunishment).toHaveBeenCalledTimes(1);
+    } finally {
+      await service.flush();
+      await manager.stop();
+    }
   });
 
   it('uses MongoActivePunishmentLookup by default and fails closed when it throws', async () => {

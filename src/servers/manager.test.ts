@@ -396,17 +396,35 @@ describe('ServerManager', () => {
       ]);
       expect(attributed).not.toHaveBeenCalled();
 
-      fake.responder = (_cmd, options) => {
-        options?.onDispatched?.();
-        return 'OK';
-      };
-      await expect(manager.send(base.id, 'ban ' + PLAYFAB_A + ' 1 fixture')).rejects.toMatchObject({
-        name: 'RconPunishmentUnconfirmedError',
-      });
-      fake.simulateBroadcast(line);
-      expect(observed).toHaveBeenLastCalledWith(
-        expect.objectContaining({ correlation: 'unknown' }),
-      );
+      for (const refusal of ['Ban failed: invalid player', 'Player not found.\0']) {
+        fake.responder = (_cmd, options) => {
+          options?.onDispatched?.();
+          return refusal;
+        };
+        await expect(manager.send(base.id, 'ban ' + PLAYFAB_A + ' 1 fixture')).resolves.toBe(
+          refusal,
+        );
+        fake.simulateBroadcast(line);
+        expect(observed).toHaveBeenLastCalledWith(
+          expect.objectContaining({ correlation: 'unknown' }),
+        );
+      }
+
+      for (const unclear of ['', 'OK', 'Ban failed.\nBan processed successfully.']) {
+        fake.responder = (_cmd, options) => {
+          options?.onDispatched?.();
+          return unclear;
+        };
+        await expect(
+          manager.send(base.id, 'ban ' + PLAYFAB_A + ' 1 fixture'),
+        ).rejects.toMatchObject({
+          name: 'RconPunishmentUnconfirmedError',
+        });
+        fake.simulateBroadcast(line);
+        expect(observed).toHaveBeenLastCalledWith(
+          expect.objectContaining({ correlation: 'unknown' }),
+        );
+      }
       expect(attributed).not.toHaveBeenCalled();
     } finally {
       await manager.stop();
