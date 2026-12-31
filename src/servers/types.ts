@@ -1,6 +1,7 @@
 import type { Logger } from 'pino';
 import type { ServerConfig } from '../config/index.js';
 import type {
+  ActorlessPunishment,
   ChatBroadcastEvent,
   KillfeedBroadcastEvent,
   LoginBroadcastEvent,
@@ -129,6 +130,11 @@ export interface ServerPunishmentEvent extends ServerEventBase {
   event: PunishmentBroadcastEvent;
 }
 
+export interface ServerActorlessPunishmentEvent extends ServerEventBase {
+  event: ActorlessPunishment;
+  correlation: 'possible_bot_echo' | 'unknown';
+}
+
 export interface ServerMatchStateEvent extends ServerEventBase {
   event: MatchStateBroadcastEvent;
   previousState: NormalizedMatchState | null;
@@ -200,6 +206,7 @@ export interface ServerManagerEvents {
   login: [payload: ServerLoginEvent];
   logout: [payload: ServerLogoutEvent];
   punishment: [payload: ServerPunishmentEvent];
+  actorlessPunishment: [payload: ServerActorlessPunishmentEvent];
   matchstate: [payload: ServerMatchStateEvent];
   killfeed: [payload: ServerKillfeedEvent];
   rawBroadcast: [payload: ServerRawBroadcastEvent];

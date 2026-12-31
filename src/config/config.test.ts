@@ -75,6 +75,16 @@ describe('parseConfig', () => {
     });
   });
 
+  it('opts into actorless moderation only without a named actor', () => {
+    const raw = minimalConfig();
+    const rcon = { host: '127.0.0.1', port: 27020, actorlessPunishments: true };
+    const server = { id: 'eu_1', name: 'EU 1', rcon };
+    raw.servers = [server];
+    expect(parseConfig(raw, validEnv).servers[0]?.rcon.actorlessPunishments).toBe(true);
+    raw.servers = [{ ...server, rcon: { ...rcon, punishmentActor: { name: 'RCON' } } }];
+    expect(problemsFor(raw)).toEqual([expect.stringContaining('Use either actorlessPunishments')]);
+  });
+
   it('accepts config.example.json', () => {
     const raw: unknown = JSON.parse(readFileSync('config.example.json', 'utf8'));
     const config = parseConfig(raw, { ...validEnv, RCON_PASSWORD_NA_1: 'na-secret' });

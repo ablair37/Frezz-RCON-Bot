@@ -15,6 +15,7 @@ import {
 
 export interface FakeMordhauServerOptions {
   password: string;
+  actorlessPunishments?: boolean;
   /** Initial `info` command reply. Defaults to `SERVER_INFO_FIXTURES.standard`. */
   infoResponse?: string;
   /** Initial `getmatchduration` reply. Defaults to `MATCH_DURATION_FIXTURES.documentedThereAreRemaining`. */
@@ -39,6 +40,7 @@ export class FakeMordhauRconServer {
   private readonly infoResponse: string;
   private readonly matchDurationResponse: string;
   private readonly password: string;
+  private readonly actorlessPunishments: boolean;
 
   public port = 0;
   public authCount = 0;
@@ -47,6 +49,7 @@ export class FakeMordhauRconServer {
 
   constructor(options: FakeMordhauServerOptions) {
     this.password = options.password;
+    this.actorlessPunishments = options.actorlessPunishments ?? false;
     this.infoResponse = options.infoResponse ?? SERVER_INFO_FIXTURES.standard;
     this.matchDurationResponse =
       options.matchDurationResponse ?? MATCH_DURATION_FIXTURES.documentedThereAreRemaining;
@@ -221,7 +224,17 @@ export class FakeMordhauRconServer {
       const spaceIdx = rest.indexOf(' ');
       const targetId = (spaceIdx === -1 ? rest : rest.slice(0, spaceIdx)).toUpperCase();
       const reason = spaceIdx === -1 ? '' : rest.slice(spaceIdx + 1).trim();
+      const targetName = this.players.get(targetId)?.name ?? 'Fixture player';
       this.players.delete(targetId);
+      if (this.actorlessPunishments) {
+        const reasonPart = reason ? ', reason: ' + reason : '';
+        queueMicrotask(() => {
+          this.broadcast(
+            'Punishment: Kicked player ' + targetName + ' (' + targetId + ')' + reasonPart + '.',
+          );
+        });
+        return 'Kick succeeded.';
+      }
 
       // Emit the real Mordhau RCON punishment broadcast echo asynchronously after the reply.
       const reasonPart = reason ? ` (Reason: ${reason})` : '';
