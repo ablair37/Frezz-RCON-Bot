@@ -6,7 +6,8 @@ import type { AppConfig } from '../../config/index.js';
 import { CommandRegistry } from '../../discord/commands/registry.js';
 import type { CommandContext } from '../../discord/commands/types.js';
 import { createInteractionHandler } from '../../discord/router.js';
-import type { PlayerProfile } from '../../services/playfab.js';
+import { createFakeMordhauPlayFab } from '../../services/fixtures/mordhau-playfab.js';
+import { PlayFabService, type PlayerProfile } from '../../services/playfab.js';
 import { createProfileCommand } from './command.js';
 import { createProfileSources, type ProfileSourceDeps } from './sources.js';
 import type { ProfileSources } from './types.js';
@@ -487,5 +488,24 @@ describe('profile alt matching', () => {
       recentSeconds: 900,
       recentDays: 30,
     });
+  });
+});
+
+describe('/profile identity against PlayFab in client mode (#206)', () => {
+  it('shows the PlayFab name, with the Steam ID unknown rather than unavailable', async () => {
+    const playFab = createFakeMordhauPlayFab([{ playFabId: PLAYFAB, displayName: 'SirKnight' }]);
+    const playfab = new PlayFabService({ playFabCustomId: 'custom-id', fetch: playFab.fetch });
+    const real = createProfileSources({ playfab } as unknown as ProfileSourceDeps);
+    const sources = fullSources({ identity: (playFabId) => real.identity(playFabId) });
+    const ctx = context(PLAYFAB);
+
+    await createProfileCommand({ sources: () => sources, pick: vi.fn(), now: () => now }).execute(
+      ctx,
+    );
+
+    const identity = field(embedOf(ctx), 'Identity');
+    expect(identity).toContain('Name: SirKnight');
+    expect(identity).not.toContain('Name and past names: unavailable');
+    expect(identity).toContain('Steam ID: Unknown');
   });
 });

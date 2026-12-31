@@ -356,9 +356,8 @@ export function createRuntimeServices(config: AppConfig, logger: Logger) {
       // Also gates continuations of an event whose earlier announcement was still pending.
       if (!acceptingCommands) return;
       const task = Promise.resolve(reportKillstreak(serverId, message));
-      // The tracker logs transport failures independently of the in-game sender.
-      track(task, 'killstreak report', false, false);
-      return task;
+      // Track and log Discord delivery for shutdown without delaying later in-game lines.
+      track(task, 'killstreak report');
     },
     logger,
   });
