@@ -284,10 +284,14 @@ restarts it, and nothing on RCON says so. Per-server `servers[].modWatch` settin
 - After two checks in a row with fewer mods, it posts one alert in `serverDown.channel`, pinging
   `serverDown.pingRoles`, and logs `mod_watch_alert`. An alert that could not be posted is retried
   on the next check.
-- It alerts once per boot. It can alert again after the listing is healthy, or after the server's
-  listed run time drops (a restart).
-- A server missing from the listing, or a failed listing read, never alerts; `serverDown` covers
-  outages.
+- It alerts once per server boot. It can alert again after the listing is healthy, or after the
+  server's listed run time drops (a restart).
+- The count is kept in memory only. If the bot itself restarts while a server is still missing
+  its mods, the alert is posted again two checks later.
+- A server missing from the listing, a failed listing read, or a listing entry that does not say
+  which mods the server runs never alerts; `serverDown` covers outages. "No mods" is read only
+  from an entry with a mod list, or with no mod list and `IsModded` false, which is how Mordhau
+  lists a server without mods.
 
 The bot only alerts. It cannot restart a server.
 

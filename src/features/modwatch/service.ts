@@ -71,6 +71,11 @@ export class ModWatchService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private running: Promise<void> | null = null;
   private stopped = false;
+  private signalStop: () => void = () => undefined;
+  /** Resolves when `stop()` is called, so a check never holds shutdown up on a slow read. */
+  private readonly stopSignal = new Promise<void>((resolve) => {
+    this.signalStop = resolve;
+  });
 
   constructor(options: ModWatchOptions) {
     this.targets = options.targets;
@@ -93,14 +98,21 @@ export class ModWatchService {
     void this.checkNow();
   }
 
-  /** Stops the periodic check and waits for a check that is already running. */
+  /**
+   * Stops the periodic check. A check that is waiting on the server listing is abandoned at once,
+   * and no alert is sent after this is called, so a slow PlayFab read cannot use up the shutdown
+   * budget that later cleanup steps need.
+   */
   async stop(): Promise<void> {
     this.stopped = true;
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;
     }
-    await this.running;
+    this.signalStop();
+    // Resolves promptly: the listing wait is raced against the stop signal, and an alert that is
+    // already being delivered is not waited for either.
+    await Promise.race([this.running, this.stopSignal]);
   }
 
   /** Runs one check. Joins the check already running instead of starting a second one. */
@@ -113,13 +125,19 @@ export class ModWatchService {
   }
 
   private async check(): Promise<void> {
-    let listings: GameServerListing[];
+    let listings: GameServerListing[] | undefined;
     try {
-      listings = await this.listServers();
+      const read = this.listServers();
+      // If stop() wins the race the read is abandoned; its late failure must not go unhandled.
+      read.catch(() => undefined);
+      listings = await Promise.race([read, this.stopSignal.then(() => undefined)]);
     } catch (err) {
+      if (this.stopped) return;
       this.logger?.warn({ err }, 'Mod watch: server listing read failed; skipping this check');
       return;
     }
+    // Stopped while the read was in flight: judge nothing and alert nobody.
+    if (this.stopped || listings === undefined) return;
     // One server's alert failure must not stop the others from being checked.
     await Promise.all(this.targets.map((target) => this.checkTarget(target, listings)));
   }
@@ -159,6 +177,15 @@ export class ModWatchService {
     }
     state.lastRunTime = listing.runTime ?? state.lastRunTime;
 
+    if (listing.modIds === null) {
+      // The listing entry did not say what mods it runs: unknown is not "no mods".
+      this.logger?.debug?.(
+        { serverId: target.serverId },
+        'Mod watch: listing entry has no readable mod list; skipping',
+      );
+      return;
+    }
+
     const foundMods = listing.modIds.length;
     if (foundMods >= target.expectedMods) {
       state.shortStreak = 0;
@@ -167,7 +194,7 @@ export class ModWatchService {
     }
 
     state.shortStreak += 1;
-    if (state.alerted || state.shortStreak < this.confirmChecks) return;
+    if (state.alerted || state.shortStreak < this.confirmChecks || this.stopped) return;
 
     state.alerted = true;
     const alert: ModWatchAlert = {

@@ -178,6 +178,73 @@ describe('ModWatchService', () => {
     expect(listServers).toHaveBeenCalledTimes(3);
   });
 
+  it('never counts an entry with no readable mod list as short', async () => {
+    const t = setup({ confirmChecks: 1 });
+    await t.check([listing({ modIds: null, isModded: null })]);
+    await t.check([listing({ modIds: null, isModded: null, runTime: 900 })]);
+    expect(t.alerts).toEqual([]);
+    // It does not clear a real count either.
+    const two = setup();
+    await two.check([listing({ modIds: [] })]);
+    await two.check([listing({ modIds: null })]);
+    await two.check([listing({ modIds: [] })]);
+    expect(two.alerts).toHaveLength(1);
+  });
+
+  it('stops at once while the listing read is hanging, and ignores its late result', async () => {
+    let finishRead: (listings: GameServerListing[]) => void = () => undefined;
+    const listServers = vi.fn(
+      () =>
+        new Promise<GameServerListing[]>((resolve) => {
+          finishRead = resolve;
+        }),
+    );
+    const notify = vi.fn(() => Promise.resolve());
+    const service = new ModWatchService({ targets: [dc], listServers, notify, confirmChecks: 1 });
+    service.start();
+    expect(listServers).toHaveBeenCalledTimes(1);
+
+    // The read never answers. stop() must still resolve: a timeout here is the regression.
+    await service.stop();
+
+    // The read finishes during shutdown with a mod-less listing: no alert after stop().
+    finishRead([listing({ modIds: [] })]);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('does not report a read that fails after stop()', async () => {
+    let failRead: (err: Error) => void = () => undefined;
+    const warn = vi.fn();
+    const service = new ModWatchService({
+      targets: [dc],
+      listServers: () =>
+        new Promise<GameServerListing[]>((_resolve, reject) => {
+          failRead = reject;
+        }),
+      notify: () => Promise.resolve(),
+      logger: { warn },
+    });
+    service.start();
+    await service.stop();
+    failRead(new Error('aborted'));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('does not wait for an alert that is still being delivered when stopped', async () => {
+    const notify = vi.fn(() => new Promise<void>(() => undefined));
+    const service = new ModWatchService({
+      targets: [dc],
+      listServers: () => Promise.resolve([listing({ modIds: [] })]),
+      notify,
+      confirmChecks: 1,
+    });
+    service.start();
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
+    await service.stop();
+  });
+
   it('never starts a timer when nothing is watched', async () => {
     vi.useFakeTimers();
     const listServers = vi.fn(() => Promise.resolve([]));

@@ -187,10 +187,14 @@ function asFiniteNumber(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-/** Mod IDs from `Tags.Mods`: a comma-separated string, or a list of strings/numbers. */
-function parseModIds(value: unknown): string[] {
-  const parts: unknown[] =
-    typeof value === 'string' ? value.split(',') : Array.isArray(value) ? value : [];
+/**
+ * Mod IDs from `Tags.Mods`: a comma-separated string, or a list of strings/numbers. Any other
+ * shape is `null` (unknown), which is not the same as an empty list.
+ */
+function parseModIds(value: unknown): string[] | null {
+  const parts: unknown[] | null =
+    typeof value === 'string' ? value.split(',') : Array.isArray(value) ? value : null;
+  if (parts === null) return null;
   return parts
     .map((part) => (typeof part === 'number' ? String(part) : typeof part === 'string' ? part : ''))
     .map((id) => id.trim())
@@ -204,22 +208,26 @@ function parseGameListing(raw: unknown): GameServerListing | null {
   const port = asFiniteNumber(game.ServerPort);
   if (!host || port === null) return null;
   const tags =
-    typeof game.Tags === 'object' && game.Tags !== null
+    typeof game.Tags === 'object' && game.Tags !== null && !Array.isArray(game.Tags)
       ? (game.Tags as Record<string, unknown>)
       : {};
   const rawModded = tags.IsModded;
-  return {
-    host,
-    port,
-    runTime: asFiniteNumber(game.RunTime),
-    modIds: parseModIds(tags.Mods),
-    isModded:
-      typeof rawModded === 'string'
-        ? rawModded.trim().toLowerCase() === 'true'
-        : typeof rawModded === 'boolean'
-          ? rawModded
-          : null,
-  };
+  const isModded =
+    typeof rawModded === 'string'
+      ? rawModded.trim().toLowerCase() === 'true'
+      : typeof rawModded === 'boolean'
+        ? rawModded
+        : null;
+  // A server with no mods is listed with no `Mods` tag and `IsModded: "false"` (live listing,
+  // 2026-12-31: 316 of 467 entries). Only that reads as "no mods"; a missing `Mods` tag without
+  // it, or unreadable tags, is unknown.
+  const modIds =
+    tags.Mods === undefined || tags.Mods === null
+      ? isModded === false
+        ? []
+        : null
+      : parseModIds(tags.Mods);
+  return { host, port, runTime: asFiniteNumber(game.RunTime), modIds, isModded };
 }
 
 const steamSummariesResponseSchema = z.object({
@@ -362,8 +370,12 @@ export interface GameServerListing {
   port: number;
   /** PlayFab `RunTime` for the game session; `null` when the listing omits it. */
   runTime: number | null;
-  /** mod.io IDs from `Tags.Mods`; empty when the server lists no mods. */
-  modIds: string[];
+  /**
+   * mod.io IDs from `Tags.Mods`. Empty when the server lists no mods (Mordhau sends no `Mods` tag
+   * and `IsModded: "false"` for those). `null` when the entry does not say either way: `Tags` or
+   * `Mods` unreadable, or `Mods` absent without `IsModded` being false.
+   */
+  modIds: string[] | null;
   /** `Tags.IsModded`; `null` when the listing omits it. */
   isModded: boolean | null;
 }

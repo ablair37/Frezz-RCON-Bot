@@ -1183,7 +1183,43 @@ describe('Server listing (GetCurrentGames)', () => {
         isModded: true,
       },
       { host: '203.0.113.5', port: 7777, runTime: null, modIds: [], isModded: false },
-      { host: '203.0.113.6', port: 7778, runTime: null, modIds: [], isModded: null },
+      { host: '203.0.113.6', port: 7778, runTime: null, modIds: null, isModded: null },
+    ]);
+  });
+
+  it('reads "no mods" only from an entry that says so, and unknown otherwise', async () => {
+    const entry = (port: number, tags: unknown) => ({
+      ServerIPV4Address: '203.0.113.20',
+      ServerPort: port,
+      ...(tags === undefined ? {} : { Tags: tags }),
+    });
+    const { fetchMock } = listingFetch({
+      Games: [
+        // How Mordhau lists a server without mods: no Mods tag, IsModded "false".
+        entry(1, { IsModded: 'false' }),
+        entry(2, { IsModded: 'true', Mods: '' }),
+        // Unknown: nothing readable says which mods the server runs.
+        entry(3, undefined),
+        entry(4, []),
+        entry(5, {}),
+        entry(6, { IsModded: 'true' }),
+        entry(7, { IsModded: 'false', Mods: 42 }),
+        entry(8, { IsModded: 'false', Mods: { a: 1 } }),
+      ],
+    });
+    const service = new PlayFabService({ playFabCustomId: 'custom', fetch: fetchMock });
+
+    const listings = await service.listGameServers();
+
+    expect(listings.map((listing) => [listing.port, listing.modIds])).toEqual([
+      [1, []],
+      [2, []],
+      [3, null],
+      [4, null],
+      [5, null],
+      [6, null],
+      [7, null],
+      [8, null],
     ]);
   });
 
@@ -1204,7 +1240,7 @@ describe('Server listing (GetCurrentGames)', () => {
     const service = new PlayFabService({ playFabCustomId: 'custom', fetch: fetchMock });
 
     await expect(service.listGameServers()).resolves.toEqual([
-      { host: '203.0.113.8', port: 7737, runTime: 90, modIds: [], isModded: null },
+      { host: '203.0.113.8', port: 7737, runTime: 90, modIds: null, isModded: null },
       { host: '203.0.113.9', port: 7737, runTime: null, modIds: ['1001', '1002'], isModded: null },
     ]);
   });
