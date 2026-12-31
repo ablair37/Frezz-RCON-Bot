@@ -36,7 +36,7 @@ const STEAM_ID64_MAX = 76561202255233023n;
 
 /** Detects error replies from RCON commands used for rollback. */
 const RCON_FAILURE_RE =
-  /\b(unknown\s+command|invalid|failed|failure|error|not\s+connected|not\s+authenticated|permission\s+denied|access\s+denied|denied|not\s+found|no\s+such|not\s+an?\s+admin|not\s+banned|not\s+muted|forbidden|unauthorized)\b/i;
+  /\b(unknown\s+command|invalid|failed|failure|error|not\s+connected|not\s+authenticated|permission\s+denied|access\s+denied|denied|not\s+found|no\s+such|no\s+player|not\s+an?\s+admin|not\s+banned|not\s+muted|forbidden|unauthorized)\b/i;
 
 export function isAdminGuardCommandFailureResponse(response: string): boolean {
   const trimmed = response.replace(/\0+$/g, '').trim();
