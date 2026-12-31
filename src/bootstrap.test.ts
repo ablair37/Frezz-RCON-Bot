@@ -2362,6 +2362,24 @@ describe('ban appeals startup', () => {
     expect(h.remove).toHaveBeenCalledOnce();
   });
 
+  it('posts no panel when a stop request lands during the pins read (#198)', async () => {
+    const h = configure();
+    let release!: (pins: { items: unknown[] }) => void;
+    h.get.mockImplementationOnce(
+      () =>
+        new Promise<{ items: unknown[] }>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const failed = expect(h.app.start()).rejects.toThrow('Application stopped during startup');
+    await vi.waitFor(() => expect(h.get).toHaveBeenCalledOnce());
+    const stopping = h.app.stop();
+    release({ items: [] });
+    await Promise.all([failed, stopping]);
+    expect(h.post).not.toHaveBeenCalled();
+    expect(h.put).not.toHaveBeenCalled();
+  });
+
   describe('global ban approval through the shared global unban path (#117 slice c)', () => {
     const ok = () => Promise.resolve('Command processed successfully');
     /** Starts the runtime with a GLOBAL ban appeal; eu_2's reply (or offline state) varies. */

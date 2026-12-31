@@ -86,8 +86,11 @@ export function createAppealTransport(
   /** The bot's own user id (client.user.id once logged in); given view access to tickets. */
   botUserId: () => string | undefined,
 ) {
-  /** Post and pin the "Appeal a ban" panel unless a pinned one already exists. */
-  async function ensurePanel(): Promise<MessageLocation> {
+  /**
+   * Post and pin the "Appeal a ban" panel unless a pinned one already exists. Returns undefined,
+   * posting nothing, if `signal` aborted before the post; a post already sent is still pinned.
+   */
+  async function ensurePanel(signal?: AbortSignal): Promise<MessageLocation | undefined> {
     const channelId = config.appeals.channel;
     if (!config.appeals.enabled || !channelId) throw new Error('Appeals are not configured');
     const pins = (await appealBound(
@@ -99,6 +102,7 @@ export function createAppealTransport(
         JSON.stringify(pin.message.components ?? []).includes(`"${APPEAL_OPEN_ID}"`),
     );
     if (existing) return { channelId, messageId: existing.message.id };
+    if (signal?.aborted) return undefined;
     const message = (await appealBound(
       rest.post(Routes.channelMessages(channelId), {
         body: {
