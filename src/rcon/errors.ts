@@ -30,6 +30,13 @@ export class RconDisconnectedError extends RconError {
   }
 }
 
+export class RconPunishmentUnconfirmedError extends RconError {
+  constructor() {
+    super('The server did not explicitly confirm the punishment; check before retrying');
+    this.name = 'RconPunishmentUnconfirmedError';
+  }
+}
+
 /** Thrown when the remote peer sends a malformed or oversized RCON frame, or a command violates wire constraints. */
 export class RconProtocolError extends RconError {
   constructor(message: string) {

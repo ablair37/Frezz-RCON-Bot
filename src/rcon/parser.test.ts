@@ -18,7 +18,13 @@ import {
   SERVER_INFO_FIXTURES,
   STEAM_ID_C,
 } from './fixtures/mordhau-lines.js';
-import { parseBroadcast, parseMatchDuration, parsePlayerList, parseServerInfo } from './parser.js';
+import {
+  parseActorlessPunishment,
+  parseBroadcast,
+  parseMatchDuration,
+  parsePlayerList,
+  parseServerInfo,
+} from './parser.js';
 
 describe('parseBroadcast — Login', () => {
   it('parses documented name-first join and leave lines without swapping alphanumeric names for IDs', () => {
@@ -755,5 +761,37 @@ describe('parseMatchDuration', () => {
     expect(parseMatchDuration(MATCH_DURATION_FIXTURES.unparseableNoMatch)).toBeNull();
     expect(parseMatchDuration(MATCH_DURATION_FIXTURES.unparseableGarbage)).toBeNull();
     expect(parseMatchDuration(MATCH_DURATION_FIXTURES.empty)).toBeNull();
+  });
+});
+
+describe('parseActorlessPunishment', () => {
+  it.each([
+    ['Banned', 'ban', ', duration: 1, reason test: one, two.', 1, 'test: one, two'],
+    ['Muted', 'mute', ', duration: 1.', 1, null],
+    ['Unbanned', 'unban', '', null, null],
+    ['Unmuted', 'unmute', '.', null, null],
+  ])('parses %s without inventing an actor', (verb, action, suffix, durationMinutes, reason) => {
+    expect(
+      parseActorlessPunishment('Punishment: ' + verb + ' PlayFab ID ' + PLAYFAB_ID_B + suffix),
+    ).toEqual({ action, targetId: PLAYFAB_ID_B, durationMinutes, reason });
+  });
+
+  it('parses an actorless kick with punctuation in the player name', () => {
+    expect(
+      parseActorlessPunishment(
+        'Punishment: Kicked player Fred (Jr) (' + PLAYFAB_ID_B + '), reason: offline check.',
+      ),
+    ).toEqual({
+      action: 'kick',
+      targetId: PLAYFAB_ID_B,
+      durationMinutes: null,
+      reason: 'offline check',
+    });
+  });
+
+  it('leaves named actors and uncaptured formats to other parsers', () => {
+    expect(parseActorlessPunishment(PUNISHMENT_FIXTURES.rconAdmin)).toBeNull();
+    expect(parseActorlessPunishment('Punishment: Kicked PlayFab ID ' + PLAYFAB_ID_B)).toBeNull();
+    expect(parseActorlessPunishment('Punishment: Muted PlayFab ID ' + PLAYFAB_ID_B)).toBeNull();
   });
 });

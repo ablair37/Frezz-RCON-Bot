@@ -1,5 +1,17 @@
 export type PunishmentResponseAction = 'ban' | 'kick' | 'mute' | 'unban' | 'unmute' | 'kill';
 
+/** Exact direct acknowledgments used in actorless mode. Broadcasts are never replies. */
+export function isActorlessPunishmentAcknowledged(
+  action: Exclude<PunishmentResponseAction, 'kill'>,
+  response: string,
+): boolean {
+  const reply = response.replace(/\0+$/g, '').trim().replace(/[.!]$/, '').toLowerCase();
+  return (
+    reply === action + ' processed successfully' ||
+    (action === 'kick' && (reply === 'kick succeeded' || reply === 'command succeeded'))
+  );
+}
+
 /** Legacy Rcon.ts acknowledgements. Unknown timed replies never imply success. */
 export function isConfirmedPunishmentResponse(
   action: PunishmentResponseAction,

@@ -307,22 +307,29 @@ const serverSchema = z.strictObject({
   /** Stable id: lowercase letters, digits and underscores. Also names the RCON password env var. */
   id: z.string().regex(/^[a-z0-9_]+$/, 'must be lowercase letters, digits or underscores'),
   name: z.string().min(1),
-  rcon: z.strictObject({
-    host: z.string().min(1),
-    port: z.number().int().min(1).max(65535),
-    commandTimeoutMs: positiveInt.default(5000),
-    /** Verified actor from this server's bot-issued punishment broadcasts. */
-    punishmentActor: z
-      .strictObject({
-        name: z.string().trim().min(1).max(100),
-        playFabId: z
-          .string()
-          .regex(/^[0-9a-fA-F]{14,16}$/)
-          .optional(),
-        discordId: snowflake.optional(),
-      })
-      .optional(),
-  }),
+  rcon: z
+    .strictObject({
+      host: z.string().min(1),
+      port: z.number().int().min(1).max(65535),
+      commandTimeoutMs: positiveInt.default(5000),
+      /** Opt in only after verifying actorless observations and explicit command acknowledgments. */
+      actorlessPunishments: z.literal(true).optional(),
+      /** Verified actor from this server's bot-issued punishment broadcasts. */
+      punishmentActor: z
+        .strictObject({
+          name: z.string().trim().min(1).max(100),
+          playFabId: z
+            .string()
+            .regex(/^[0-9a-fA-F]{14,16}$/)
+            .optional(),
+          discordId: snowflake.optional(),
+        })
+        .optional(),
+    })
+    .refine((rcon) => !(rcon.actorlessPunishments && rcon.punishmentActor), {
+      message: 'Use either actorlessPunishments or a verified punishmentActor, not both',
+      path: ['actorlessPunishments'],
+    }),
 
   ignoreGlobalPunishments: z.boolean().default(false),
   adminListSaving: z.boolean().default(false),
@@ -387,6 +394,34 @@ const serverSchema = z.strictObject({
       pingRoles: z.array(snowflake).default([]),
     })
     .prefault({}),
+
+  /**
+   * Alerts (in `serverDown.channel`, pinging `serverDown.pingRoles`) when the server browser
+   * lists this server with fewer mods than expected, i.e. it booted without its mods (#212).
+   */
+  modWatch: z
+    .strictObject({
+      enabled: z.boolean().default(false),
+      /** Game (not RCON) public IPv4 address, as the server browser lists it. */
+      gameHost: z.ipv4().optional(),
+      /** Game (not RCON) port. */
+      gamePort: z.number().int().min(1).max(65535).optional(),
+      /** Alert when the listing shows fewer mods than this. */
+      expectedMods: positiveInt.optional(),
+    })
+    .refine((watch) => !watch.enabled || watch.gameHost !== undefined, {
+      message: 'gameHost is required when the mod watch is enabled',
+      path: ['gameHost'],
+    })
+    .refine((watch) => !watch.enabled || watch.gamePort !== undefined, {
+      message: 'gamePort is required when the mod watch is enabled',
+      path: ['gamePort'],
+    })
+    .refine((watch) => !watch.enabled || watch.expectedMods !== undefined, {
+      message: 'expectedMods is required when the mod watch is enabled',
+      path: ['expectedMods'],
+    })
+    .optional(),
 
   logChannels: z
     .strictObject({
@@ -485,6 +520,13 @@ export const configSchema = z
       }
       ids.add(server.id);
       names.add(server.name);
+      if (server.modWatch?.enabled && !server.serverDown.channel) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['servers', index, 'serverDown', 'channel'],
+          message: 'is required when the mod watch is enabled (its alerts are posted there)',
+        });
+      }
     });
     const roleNames = new Set<string>();
     config.discord.roles.forEach((r, roleIndex) => {

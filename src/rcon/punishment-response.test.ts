@@ -1,5 +1,8 @@
 import { expect, it } from 'vitest';
-import { isConfirmedPunishmentResponse } from './punishment-response.js';
+import {
+  isActorlessPunishmentAcknowledged,
+  isConfirmedPunishmentResponse,
+} from './punishment-response.js';
 
 it.each([
   ['kick', 'Command succeeded.', true],
@@ -18,4 +21,18 @@ it.each([
   ['ban', 'Unknown command\nRequest processed successfully.', false],
 ] as const)('classifies %s reply %j as confirmed=%s', (action, reply, expected) => {
   expect(isConfirmedPunishmentResponse(action, reply)).toBe(expected);
+});
+
+it.each([
+  ['ban', 'Ban processed successfully', true],
+  ['mute', 'Mute processed successfully.\0', true],
+  ['unban', 'Unban processed successfully.', true],
+  ['unmute', 'Unmute processed successfully.', true],
+  ['kick', 'Kick succeeded.', true],
+  ['kick', 'Command succeeded.', true],
+  ['ban', 'Mute processed successfully.', false],
+  ['mute', '', false],
+  ['unmute', 'OK', false],
+] as const)('requires an explicit actorless-mode %s reply (%j): %s', (action, reply, expected) => {
+  expect(isActorlessPunishmentAcknowledged(action, reply)).toBe(expected);
 });
