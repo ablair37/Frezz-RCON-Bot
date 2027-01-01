@@ -269,6 +269,32 @@ while RCON remains open, within the application's existing four-second command d
 A late send completion cannot restart the scheduler. Servers with announcements disabled or
 omitted do not broadcast; admins can still manage their saved lists.
 
+## Mod watch
+
+A Mordhau server downloads its mods once, at boot. If that download fails (for example the host
+restarts the server before its network is ready), the server runs without mods until someone
+restarts it, and nothing on RCON says so. Per-server `servers[].modWatch` settings watch for it:
+
+- `enabled` (default `false`), plus `gameHost`, `gamePort` and `expectedMods`, all required when
+  enabled. `gameHost` and `gamePort` are the **game** address as the server browser lists it: the
+  server's public IPv4 address and game port, not the RCON address. `serverDown.channel` is also
+  required when enabled, because the alert is posted there.
+- Every 5 minutes the bot reads Mordhau's PlayFab server listing (it needs `PLAYFAB_CUSTOM_ID`) and
+  compares the server's listed mod count with `expectedMods`.
+- After two checks in a row with fewer mods, it posts one alert in `serverDown.channel`, pinging
+  `serverDown.pingRoles`, and logs `mod_watch_alert`. An alert that could not be posted is retried
+  on the next check.
+- It alerts once per server boot. It can alert again after the listing is healthy, or after the
+  server's listed run time drops (a restart).
+- The count is kept in memory only. If the bot itself restarts while a server is still missing
+  its mods, the alert is posted again two checks later.
+- A server missing from the listing, a failed listing read, or a listing entry that does not say
+  which mods the server runs never alerts; `serverDown` covers outages. "No mods" is read only
+  from an entry with a mod list, or with no mod list and `IsModded` false, which is how Mordhau
+  lists a server without mods.
+
+The bot only alerts. It cannot restart a server.
+
 ## Startup smoke test
 
 Run `npm run smoke` (also executed in CI on every PR) to boot the real `createApplication` /

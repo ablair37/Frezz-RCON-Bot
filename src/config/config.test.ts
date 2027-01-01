@@ -257,6 +257,35 @@ describe('parseConfig', () => {
     ]);
   });
 
+  it('requires a game port and mod count when the mod watch is enabled', () => {
+    const server = { id: 'eu_1', name: 'EU 1', rcon: { host: 'h', port: 1 } };
+    const raw = minimalConfig();
+
+    expect(parseConfig(raw, validEnv).servers[0]!.modWatch).toBeUndefined();
+
+    raw.servers = [{ ...server, modWatch: { enabled: true } }];
+    expect(problemsFor(raw)).toEqual([
+      'config.json servers[0].modWatch.gameHost: gameHost is required when the mod watch is enabled',
+      'config.json servers[0].modWatch.gamePort: gamePort is required when the mod watch is enabled',
+      'config.json servers[0].modWatch.expectedMods: expectedMods is required when the mod watch is enabled',
+      'config.json servers[0].serverDown.channel: is required when the mod watch is enabled (its alerts are posted there)',
+    ]);
+
+    const modWatch = { enabled: true, gameHost: '203.0.113.4', gamePort: 7777, expectedMods: 18 };
+    raw.servers = [{ ...server, modWatch }];
+    expect(problemsFor(raw)).toEqual([
+      'config.json servers[0].serverDown.channel: is required when the mod watch is enabled (its alerts are posted there)',
+    ]);
+
+    const serverDown = { channel: '100000000000000011' };
+    raw.servers = [{ ...server, serverDown, modWatch: { ...modWatch, gameHost: 'localhost' } }];
+    expect(problemsFor(raw)).toHaveLength(1);
+    expect(problemsFor(raw)[0]).toMatch(/^config\.json servers\[0\]\.modWatch\.gameHost: /);
+
+    raw.servers = [{ ...server, serverDown, modWatch }];
+    expect(parseConfig(raw, validEnv).servers[0]!.modWatch).toEqual(modWatch);
+  });
+
   it('checks threshold durations and sorts the ladder', () => {
     const bad = minimalConfig();
     bad.warns = {

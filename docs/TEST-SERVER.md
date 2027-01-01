@@ -170,6 +170,7 @@ for the JSON. Unrecognized keys are rejected, so do not paste the legacy bot's c
 | `mapVote.threshold`, `maps` | Fraction of online players needed to start voting; use map names supported by your test server. |
 | `announcements.enabled`, `intervalMinutes`, `order`, `messages`, `onJoin`, `onMatchStart`, `sendWhenEmpty` | Scheduled in-game `say` broadcasts and rotating MOTD (#158/#186). Use a short `intervalMinutes` (e.g. `1`) when testing; once edited via `/announcements`, saved MongoDB messages replace `config.json`'s `messages`. Scheduled and `onMatchStart` broadcasts are skipped while 0 players are online unless `sendWhenEmpty` is `true`; the example ships `enabled: true` with sample text, so edit it first. |
 | `serverDown.afterMinutes`, `channel`, `pingRoles` | Delay, destination and optional pings for server-down notifications. |
+| `modWatch.enabled`, `gameHost`, `gamePort`, `expectedMods` | Optional alert when the server is listed with fewer mods than expected. Uses the game (not RCON) public IPv4 address and port, needs `PLAYFAB_CUSTOM_ID`, and posts in `serverDown.channel`. See "Mod watch" in `docs/STARTUP.md`. |
 | `logChannels` | Channel IDs in the table above. Omit a key to disable that delivery destination. Escalation requires both punishments and escalation channels. |
 | `banLimits` | Overrides selected global human-moderation limits for this server. Unset values inherit. |
 | `ingameCommands` | Allowed canonical command names without `!`. An empty list permits none; command-specific admin checks still apply. |

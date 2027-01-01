@@ -1129,6 +1129,162 @@ describe('Player rank statistics lookup', () => {
   });
 });
 
+describe('Server listing (GetCurrentGames)', () => {
+  function listingFetch(games: unknown, options: { expireFirstTicket?: boolean } = {}) {
+    let logins = 0;
+    let listCalls = 0;
+    const fetchMock = vi.fn<typeof globalThis.fetch>((input, init) => {
+      const url = requestUrl(input);
+      if (url.endsWith('/Client/LoginWithCustomID')) {
+        logins += 1;
+        return Promise.resolve(playFabOk({ SessionTicket: `ticket-${logins}` }));
+      }
+      if (url.endsWith('/Client/GetCurrentGames')) {
+        listCalls += 1;
+        const headers = new Headers(init?.headers);
+        if (options.expireFirstTicket && headers.get('X-Authorization') === 'ticket-1') {
+          return Promise.resolve(
+            playFabError(401, 1027, 'ExpiredSessionTicket', 'Session ticket expired'),
+          );
+        }
+        return Promise.resolve(playFabOk(games));
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+    return { fetchMock, counts: () => ({ logins, listCalls }) };
+  }
+
+  it('maps each listed server to its address, run time and mod IDs', async () => {
+    const { fetchMock } = listingFetch({
+      Games: [
+        {
+          ServerIPV4Address: '203.0.113.4',
+          ServerPort: 7737,
+          RunTime: 4210,
+          Tags: { IsModded: 'true', Mods: '1001, 1002,1003', ServerName: 'Duels' },
+        },
+        {
+          ServerIPV4Address: '203.0.113.5',
+          ServerPort: 7777,
+          Tags: { IsModded: 'false', Mods: '' },
+        },
+        { ServerIPV4Address: '203.0.113.6', ServerPort: 7778, RunTime: null, Tags: null },
+        { ServerPort: 7779, Tags: { Mods: '1' } },
+      ],
+    });
+    const service = new PlayFabService({ playFabCustomId: 'custom', fetch: fetchMock });
+
+    await expect(service.listGameServers()).resolves.toEqual([
+      {
+        host: '203.0.113.4',
+        port: 7737,
+        runTime: 4210,
+        modIds: ['1001', '1002', '1003'],
+        isModded: true,
+      },
+      { host: '203.0.113.5', port: 7777, runTime: null, modIds: [], isModded: false },
+      { host: '203.0.113.6', port: 7778, runTime: null, modIds: null, isModded: null },
+    ]);
+  });
+
+  it('reads "no mods" only from an entry that says so, and unknown otherwise', async () => {
+    const entry = (port: number, tags: unknown) => ({
+      ServerIPV4Address: '203.0.113.20',
+      ServerPort: port,
+      ...(tags === undefined ? {} : { Tags: tags }),
+    });
+    const { fetchMock } = listingFetch({
+      Games: [
+        // How Mordhau lists a server without mods: no Mods tag, IsModded "false".
+        entry(1, { IsModded: 'false' }),
+        entry(2, { IsModded: 'true', Mods: '' }),
+        // Unknown: nothing readable says which mods the server runs.
+        entry(3, undefined),
+        entry(4, []),
+        entry(5, {}),
+        entry(6, { IsModded: 'true' }),
+        entry(7, { IsModded: 'false', Mods: 42 }),
+        entry(8, { IsModded: 'false', Mods: { a: 1 } }),
+      ],
+    });
+    const service = new PlayFabService({ playFabCustomId: 'custom', fetch: fetchMock });
+
+    const listings = await service.listGameServers();
+
+    expect(listings.map((listing) => [listing.port, listing.modIds])).toEqual([
+      [1, []],
+      [2, []],
+      [3, null],
+      [4, null],
+      [5, null],
+      [6, null],
+      [7, null],
+      [8, null],
+    ]);
+  });
+
+  it('skips an odd entry instead of failing the listing, and reads other field shapes', async () => {
+    const { fetchMock } = listingFetch({
+      Games: [
+        'not an object',
+        null,
+        { ServerIPV4Address: '203.0.113.7', ServerPort: 'seven', Tags: { Mods: '1' } },
+        { ServerIPV4Address: '203.0.113.8', ServerPort: '7737', RunTime: '90', Tags: 'odd' },
+        {
+          ServerIPV4Address: '203.0.113.9',
+          ServerPort: 7737,
+          Tags: { Mods: [1001, ' 1002 ', ''] },
+        },
+      ],
+    });
+    const service = new PlayFabService({ playFabCustomId: 'custom', fetch: fetchMock });
+
+    await expect(service.listGameServers()).resolves.toEqual([
+      { host: '203.0.113.8', port: 7737, runTime: 90, modIds: null, isModded: null },
+      { host: '203.0.113.9', port: 7737, runTime: null, modIds: ['1001', '1002'], isModded: null },
+    ]);
+  });
+
+  it('reads the listing live every time and logs in again on an expired ticket', async () => {
+    const { fetchMock, counts } = listingFetch({ Games: [] }, { expireFirstTicket: true });
+    const service = new PlayFabService({ playFabCustomId: 'custom', fetch: fetchMock });
+
+    await expect(service.listGameServers()).resolves.toEqual([]);
+    await expect(service.listGameServers()).resolves.toEqual([]);
+    expect(counts()).toEqual({ logins: 2, listCalls: 3 });
+  });
+
+  it('throws on a failed or malformed listing instead of reporting no servers', async () => {
+    const malformed = listingFetch({ Games: 'nope' });
+    await expect(
+      new PlayFabService({
+        playFabCustomId: 'custom',
+        fetch: malformed.fetchMock,
+      }).listGameServers(),
+    ).rejects.toBeInstanceOf(PlayFabApiError);
+
+    const missing = listingFetch({});
+    await expect(
+      new PlayFabService({ playFabCustomId: 'custom', fetch: missing.fetchMock }).listGameServers(),
+    ).rejects.toBeInstanceOf(PlayFabApiError);
+
+    const failing = vi.fn<typeof globalThis.fetch>(() =>
+      Promise.resolve(playFabError(500, 1123, 'ServiceUnavailable', 'Try again')),
+    );
+    await expect(
+      new PlayFabService({ playFabCustomId: 'custom', fetch: failing }).listGameServers(),
+    ).rejects.toBeInstanceOf(PlayFabApiError);
+  });
+
+  it('needs the custom ID even when a secret key is set', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>();
+    const service = new PlayFabService({ playFabSecretKey: 'secret', fetch: fetchMock });
+
+    await expect(service.listGameServers()).rejects.toBeInstanceOf(PlayFabConfigError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("Mordhau title's client profile constraints (#206)", () => {
   const knight = { playFabId: PLAYFAB_16, displayName: 'SirKnight', steamId: STEAM_1 };
 

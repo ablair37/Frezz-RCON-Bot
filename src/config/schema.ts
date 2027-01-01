@@ -395,6 +395,34 @@ const serverSchema = z.strictObject({
     })
     .prefault({}),
 
+  /**
+   * Alerts (in `serverDown.channel`, pinging `serverDown.pingRoles`) when the server browser
+   * lists this server with fewer mods than expected, i.e. it booted without its mods (#212).
+   */
+  modWatch: z
+    .strictObject({
+      enabled: z.boolean().default(false),
+      /** Game (not RCON) public IPv4 address, as the server browser lists it. */
+      gameHost: z.ipv4().optional(),
+      /** Game (not RCON) port. */
+      gamePort: z.number().int().min(1).max(65535).optional(),
+      /** Alert when the listing shows fewer mods than this. */
+      expectedMods: positiveInt.optional(),
+    })
+    .refine((watch) => !watch.enabled || watch.gameHost !== undefined, {
+      message: 'gameHost is required when the mod watch is enabled',
+      path: ['gameHost'],
+    })
+    .refine((watch) => !watch.enabled || watch.gamePort !== undefined, {
+      message: 'gamePort is required when the mod watch is enabled',
+      path: ['gamePort'],
+    })
+    .refine((watch) => !watch.enabled || watch.expectedMods !== undefined, {
+      message: 'expectedMods is required when the mod watch is enabled',
+      path: ['expectedMods'],
+    })
+    .optional(),
+
   logChannels: z
     .strictObject({
       chat: snowflake.optional(),
@@ -492,6 +520,13 @@ export const configSchema = z
       }
       ids.add(server.id);
       names.add(server.name);
+      if (server.modWatch?.enabled && !server.serverDown.channel) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['servers', index, 'serverDown', 'channel'],
+          message: 'is required when the mod watch is enabled (its alerts are posted there)',
+        });
+      }
     });
     const roleNames = new Set<string>();
     config.discord.roles.forEach((r, roleIndex) => {
