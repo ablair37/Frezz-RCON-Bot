@@ -1091,6 +1091,36 @@ describe('AdminGuard', () => {
     guard.stop();
   });
 
+  it('reports a rollback unban refused with a "No player" reply as failed', async () => {
+    const { guard, manager, alerts } = setup({
+      rollbackAdmins: true,
+      servers: [
+        makeServer({
+          id: 'eu_1',
+          adminGuard: {
+            punishmentGraceMs: 0,
+            punishmentDebounceMs: 0,
+            rollbackCooldownMs: 0,
+          },
+        }),
+      ],
+    });
+    manager.setServerState('eu_1', { admins: [ADMIN_1], lastConnectedAt: new Date(0) });
+    manager.setSendHandler('eu_1', () => `No player with id ${TARGET}`);
+    guard.start();
+
+    manager.emit('punishment', makePunishment({ adminId: NON_ADMIN, action: 'ban' }));
+    await flush();
+    expect(manager.sent).toEqual([{ serverId: 'eu_1', command: `unban ${TARGET}` }]);
+    expect(alerts[0]?.rollback).toMatchObject({
+      attempted: true,
+      succeeded: false,
+      commands: [`unban ${TARGET}`],
+      errors: [expect.stringContaining('No player')],
+    });
+    guard.stop();
+  });
+
   it('stays inactive when server adminListSaving is disabled', async () => {
     const { guard, manager, alerts } = setup({
       rollbackAdmins: true,
